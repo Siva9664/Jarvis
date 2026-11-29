@@ -1,0 +1,62 @@
+import unittest
+import tempfile
+from pathlib import Path
+from jarvis.coding.runner import ProjectRunner
+from jarvis.coding.fixer import AutonomousFixer
+
+class TestCodingEngine(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.project_path = Path(self.temp_dir.name)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_project_detection(self):
+        # Create a sample python script
+        script_file = self.project_path / "main.py"
+        script_file.write_text("print('hello world')")
+
+        runner = ProjectRunner(str(self.project_path))
+        meta = runner.detect_project_type()
+        self.assertEqual(meta["type"], "python")
+        self.assertEqual(meta["default_command"], "python3 main.py")
+
+        res = runner.run()
+        self.assertTrue(res.success)
+        self.assertIn("hello world", res.stdout)
+
+    def test_error_capture(self):
+        broken_file = self.project_path / "broken.py"
+        broken_file.write_text("def divide():\n    return 10 / 0\ndivide()\n")
+
+        runner = ProjectRunner(str(self.project_path))
+        res = runner.run(command="python3 broken.py")
+        self.assertFalse(res.success)
+        self.assertIsNotNone(res.error_summary)
+        self.assertIn("ZeroDivisionError", res.error_summary)
+
+    def test_autonomous_fixer_flow(self):
+        # Create a mock client that returns the fixed code
+        class MockLLMClient:
+            model = "mock-model"
+            def chat(self, messages, **kwargs):
+                return {
+                    "message": {
+                        "role": "assistant",
+                        "content": "```python\ndef divide():\n    return 10 / 2\nif __name__ == '__main__':\n    print(divide())\n```"
+                    }
+                }
+
+        broken_file = self.project_path / "calc.py"
+        broken_file.write_text("def divide():\n    return 10 / 0\nif __name__ == '__main__':\n    print(divide())\n")
+
+        fixer = AutonomousFixer(str(self.project_path), client=MockLLMClient())
+        result = fixer.fix_and_verify(command="python3 calc.py", max_iterations=2, verbose=False)
+
+        self.assertTrue(result["success"])
+        self.assertIn("5.0", result["final_output"])
+        self.assertEqual(len(result["changes"]), 1)
+
+if __name__ == "__main__":
+    unittest.main()

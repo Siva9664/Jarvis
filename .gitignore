@@ -1,0 +1,33 @@
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / React
+node_modules/
+.vite/
+dist/
+
+# Android
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+
+# Databases & local state
+*.db
+*.db-journal
+*.db-wal
+.jarvis/
+.jarvis_central/
+.env
+
+# Logs
+*.log

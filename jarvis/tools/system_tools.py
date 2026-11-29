@@ -1,0 +1,151 @@
+"""
+System & OS Control Tools for Jarvis.
+Enables command execution, app launching, file manipulation, and memory management.
+"""
+
+import os
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from jarvis.tools.registry import register_tool
+from jarvis.memory.sqlite_memory import SQLiteMemory
+
+memory = SQLiteMemory()
+
+@register_tool(
+    name="run_shell_command",
+    description="Run a terminal shell command on the host computer and return stdout, stderr, and returncode. Use for running scripts, git commands, system checks, or building projects.",
+    dangerous=True,
+    confirm_prompt="Run terminal command",
+)
+def run_shell_command(command: str, timeout: int = 60, cwd: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Executes a shell command.
+    """
+    try:
+        process = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=cwd or os.getcwd(),
+        )
+        return {
+            "stdout": process.stdout.strip(),
+            "stderr": process.stderr.strip(),
+            "exit_code": process.returncode,
+            "success": process.returncode == 0,
+        }
+    except subprocess.TimeoutExpired:
+        return {"error": f"Command timed out after {timeout} seconds", "exit_code": -1, "success": False}
+    except Exception as e:
+        return {"error": str(e), "exit_code": -1, "success": False}
+
+
+@register_tool(
+    name="open_application",
+    description="Open an application on the user's computer (e.g. 'code', 'firefox', 'vlc', or any file/url with system default handler).",
+    dangerous=False,
+)
+def open_application(app_or_path: str) -> str:
+    """
+    Opens an application or URL using xdg-open on Linux or direct binary.
+    """
+    try:
+        # Check if direct executable exists in PATH
+        which_run = subprocess.run(["which", app_or_path], capture_output=True, text=True)
+        if which_run.returncode == 0:
+            subprocess.Popen([app_or_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return f"Successfully launched {app_or_path}"
+        
+        # Fallback to xdg-open
+        subprocess.Popen(["xdg-open", app_or_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Triggered open for '{app_or_path}' via system default handler."
+    except Exception as e:
+        return f"Failed to open {app_or_path}: {str(e)}"
+
+
+@register_tool(
+    name="read_file",
+    description="Read the text content of a file from the filesystem.",
+    dangerous=False,
+)
+def read_file(file_path: str, max_lines: int = 500) -> str:
+    path = Path(file_path).expanduser().resolve()
+    if not path.exists():
+        return f"Error: File '{file_path}' does not exist."
+    if not path.is_file():
+        return f"Error: '{file_path}' is not a file."
+    
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [f.readline() for _ in range(max_lines)]
+            content = "".join(lines)
+            return content
+    except Exception as e:
+        return f"Error reading file '{file_path}': {str(e)}"
+
+
+@register_tool(
+    name="write_file",
+    description="Write content to a file. Overwrites the file if it already exists, and creates parent directories if needed.",
+    dangerous=True,
+    confirm_prompt="Write/modify file",
+)
+def write_file(file_path: str, content: str) -> str:
+    path = Path(file_path).expanduser().resolve()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"Successfully wrote {len(content)} characters to {file_path}"
+    except Exception as e:
+        return f"Error writing file '{file_path}': {str(e)}"
+
+
+@register_tool(
+    name="list_directory",
+    description="List contents of a directory (files and subdirectories).",
+    dangerous=False,
+)
+def list_directory(directory_path: str = ".") -> List[Dict[str, Any]]:
+    path = Path(directory_path).expanduser().resolve()
+    if not path.exists():
+        return [{"error": f"Directory '{directory_path}' does not exist."}]
+    if not path.is_dir():
+        return [{"error": f"'{directory_path}' is not a directory."}]
+
+    results = []
+    try:
+        for entry in sorted(path.iterdir()):
+            results.append({
+                "name": entry.name,
+                "is_dir": entry.is_dir(),
+                "size_bytes": entry.stat().st_size if entry.is_file() else None,
+            })
+    except Exception as e:
+        results.append({"error": str(e)})
+    return results
+
+
+@register_tool(
+    name="remember_fact",
+    description="Store an important fact, user preference, or project rule into long-term memory.",
+    dangerous=False,
+)
+def remember_fact(key: str, value: str, category: str = "general") -> str:
+    memory.set_fact(key=key, value=value, category=category)
+    return f"Saved to long-term memory: [{category}] {key} -> {value}"
+
+
+@register_tool(
+    name="recall_facts",
+    description="Search long-term memory for previously remembered facts or user preferences.",
+    dangerous=False,
+)
+def recall_facts(query: str = "") -> Dict[str, Any]:
+    if not query:
+        return {"all_facts": memory.get_all_facts()}
+    matches = memory.search_facts(query)
+    return {"matches": matches}
