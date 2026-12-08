@@ -4,12 +4,14 @@ Manages distributed task states, approval challenges, device dispatch, and resul
 """
 
 import uuid
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
 from backend.app.db.models import DBManager
-from backend.app.router.registry import get_connection_manager
 from backend.app.router.device_router import get_device_router
-from shared.constants import TaskStatus, ActionType, EventType
-from shared.protocols import TaskCreateRequest, TaskDispatchMessage
+from backend.app.router.registry import get_connection_manager
+from shared.constants import ActionType, EventType, TaskStatus
+from shared.protocols import TaskCreateRequest
+
 
 class TaskService:
     def __init__(self):

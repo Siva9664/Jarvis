@@ -3,11 +3,13 @@ Live Device Connection Registry and WebSocket Manager.
 Tracks active WebSocket connections from Device Agents, Web Dashboard, and Android app.
 """
 
-import asyncio
 import json
-from typing import Dict, Set, Optional, Any
+from typing import Any, Dict, Set
+
 from fastapi import WebSocket
+
 from backend.app.db.models import DBManager
+
 
 class ConnectionManager:
     def __init__(self):

@@ -2,10 +2,12 @@
 Memory REST API router.
 """
 
-from typing import List, Dict, Any
+from typing import Any, Dict, List
+
 from fastapi import APIRouter
-from backend.app.db.models import DBManager
 from pydantic import BaseModel
+
+from backend.app.db.models import DBManager
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 db = DBManager()

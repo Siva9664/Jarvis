@@ -2,12 +2,13 @@
 Base Operating System Adapter for Distributed JARVIS Agents.
 """
 
-from abc import ABC, abstractmethod
-from typing import Dict, Any, List, Optional, Tuple
 import os
 import platform
-import shutil
+from abc import ABC, abstractmethod
+from typing import Any, Dict, List, Optional, Tuple
+
 import psutil
+
 
 class BaseOSAdapter(ABC):
     @abstractmethod
@@ -25,7 +26,7 @@ class BaseOSAdapter(ABC):
         disk = psutil.disk_usage(os.path.expanduser("~"))
         mem = psutil.virtual_memory()
         has_gpu, gpu_name = self.get_gpu_info()
-        
+
         return {
             "os_name": platform.system(),
             "os_version": platform.release(),

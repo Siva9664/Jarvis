@@ -7,7 +7,9 @@ import os
 import shutil
 import subprocess
 from typing import List, Optional, Tuple
+
 from agent.jarvis_agent.adapters.base_adapter import BaseOSAdapter
+
 
 class WaylandEndeavourAdapter(BaseOSAdapter):
     def __init__(self):

@@ -3,7 +3,8 @@ Browser Automation Engine for JARVIS using Playwright.
 Supports headless/headed browser sessions, page navigation, form interactions, and screenshots.
 """
 
-from typing import Dict, Any, Optional
+from typing import Any, Dict
+
 
 class BrowserController:
     def __init__(self, headless: bool = True):
@@ -12,7 +13,7 @@ class BrowserController:
 
     def _check_playwright(self) -> bool:
         try:
-            import playwright
+            import playwright  # noqa: F401  (availability check; a real import catches broken installs)
             return True
         except ImportError:
             return False
@@ -24,7 +25,7 @@ class BrowserController:
                 "success": False,
                 "error": "Playwright is not installed. Run 'pip install playwright && playwright install' to enable browser automation."
             }
-        
+
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:

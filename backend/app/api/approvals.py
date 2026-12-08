@@ -2,8 +2,10 @@
 Interactive Approval Challenges REST API Router.
 """
 
-from typing import List, Dict, Any
+from typing import Any, Dict, List
+
 from fastapi import APIRouter, HTTPException
+
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
 from shared.protocols import ApprovalResolution

@@ -6,7 +6,8 @@ Uses native Wayland tools (ydotool, wtype, grim, wl-clipboard) with capability c
 import os
 import shutil
 import subprocess
-from typing import Optional, Dict, Any
+from typing import Any, Dict
+
 
 class WaylandDesktopControl:
     def __init__(self):
@@ -65,7 +66,7 @@ class WaylandDesktopControl:
                 return {"success": True, "path": output_path, "tool": "grim"}
             except Exception as e:
                 return {"success": False, "error": str(e)}
-        
+
         # Fallback to spectacle (KDE Plasma default)
         if shutil.which("spectacle"):
             try:

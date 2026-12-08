@@ -3,26 +3,26 @@ JARVIS Shared Module
 """
 
 from shared.constants import (
-    TaskStatus,
-    DeviceStatus,
     ActionType,
-    RiskLevel,
     ApprovalStatus,
+    DeviceStatus,
     EventType,
+    RiskLevel,
+    TaskStatus,
 )
 from shared.protocols import (
-    DeviceRegistrationRequest,
-    DeviceRegistrationResponse,
-    DeviceHeartbeat,
-    DeviceMetrics,
-    TaskCreateRequest,
-    TaskDispatchMessage,
-    TaskOutputStream,
-    TaskStatusUpdate,
     ApprovalChallenge,
     ApprovalResolution,
     ChatMessage,
     ChatRequest,
+    DeviceHeartbeat,
+    DeviceMetrics,
+    DeviceRegistrationRequest,
+    DeviceRegistrationResponse,
+    TaskCreateRequest,
+    TaskDispatchMessage,
+    TaskOutputStream,
+    TaskStatusUpdate,
 )
 
 __all__ = [

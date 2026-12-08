@@ -2,8 +2,8 @@
 Wake Word Detection Engine for JARVIS using openWakeWord with Push-To-Talk fallback.
 """
 
-from typing import Optional, Callable
 import logging
+from typing import Callable
 
 logger = logging.getLogger("WakeWord")
 
@@ -15,7 +15,7 @@ class WakeWordDetector:
 
     def _check_installed(self) -> bool:
         try:
-            import openwakeword
+            import openwakeword  # noqa: F401  (availability check; a real import catches broken installs)
             return True
         except ImportError:
             return False
@@ -30,8 +30,8 @@ class WakeWordDetector:
             return
 
         try:
-            import pyaudio
             import numpy as np
+            import pyaudio
             from openwakeword.model import Model
 
             oww_model = Model(wakeword_models=[self.wake_word], inference_framework="onnx")

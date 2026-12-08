@@ -3,12 +3,13 @@ Universal Multi-Language Project Runner and Environment Inspector.
 Detects language, framework, dependencies, virtual environments, and startup commands.
 """
 
-import os
-import subprocess
 import re
+import subprocess
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Optional
+
 from pydantic import BaseModel
+
 
 class ProjectInspection(BaseModel):
     project_path: str
@@ -42,7 +43,7 @@ class UniversalProjectRunner:
             )
 
         has_git = (self.project_path / ".git").exists()
-        
+
         # 1. Python ecosystem
         if (self.project_path / "manage.py").exists():
             return ProjectInspection(
@@ -250,7 +251,7 @@ class UniversalProjectRunner:
 
         # Compiler errors (Rust, Go, GCC, Maven)
         lines = combined.splitlines()
-        diag = [l for l in lines if any(k in l.lower() for k in ["error[", "error:", "syntaxerror", "cannot find", "failed to build"])]
+        diag = [line for line in lines if any(k in line.lower() for k in ["error[", "error:", "syntaxerror", "cannot find", "failed to build"])]
         if diag:
             return "\n".join(diag[-15:])
 

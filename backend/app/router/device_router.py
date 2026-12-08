@@ -3,9 +3,11 @@ Intelligent Multi-Attribute Device Router for JARVIS.
 Scores and selects the best execution node based on capability, resources, GPU, locality, and active workloads.
 """
 
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
+
 
 class DeviceRouter:
     def __init__(self):

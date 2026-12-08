@@ -3,12 +3,11 @@ Semantic Long-Term Memory Store for JARVIS.
 Provides vector similarity retrieval with zero-leak credential scrubbing.
 """
 
-import os
-import re
 import json
+import re
 import sqlite3
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
 try:
     import numpy as np
@@ -74,7 +73,7 @@ class SemanticMemoryStore:
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute("SELECT * FROM semantic_memories").fetchall()
-            
+
             scored = []
             for r in rows:
                 item = dict(r)

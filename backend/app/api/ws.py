@@ -3,7 +3,9 @@ Unified WebSocket Hub for Distributed Device Agents, Web Dashboard, and Android 
 """
 
 import json
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
+
+from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+
 from backend.app.core.auth import decode_token
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
@@ -107,8 +109,8 @@ async def websocket_client_endpoint(websocket: WebSocket, token: str = Query(def
         }))
 
         while True:
-            # Keep listening for client pings or interactive commands
-            data = await websocket.receive_text()
+            # Keep the socket open; client pings/commands are not handled yet
+            await websocket.receive_text()
 
     except WebSocketDisconnect:
         conn_mgr.unregister_client_socket(websocket)

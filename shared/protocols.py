@@ -4,8 +4,11 @@ Used across Central Brain, Distributed Agents, Dashboard, and Android app.
 """
 
 from typing import Any, Dict, List, Optional
+
 from pydantic import BaseModel, Field
-from shared.constants import TaskStatus, DeviceStatus, ActionType, RiskLevel, ApprovalStatus
+
+from shared.constants import ActionType, TaskStatus
+
 
 # --- Device Registration & Telemetry ---
 class DeviceRegistrationRequest(BaseModel):

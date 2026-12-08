@@ -2,9 +2,11 @@
 Device management REST API endpoints.
 """
 
-from typing import List, Dict, Any
-from fastapi import APIRouter, HTTPException, Depends, Header
-from backend.app.core.auth import verify_cluster_secret, create_device_token, decode_token
+from typing import Any, Dict, List
+
+from fastapi import APIRouter, HTTPException
+
+from backend.app.core.auth import create_device_token, verify_cluster_secret
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
 from shared.protocols import DeviceRegistrationRequest, DeviceRegistrationResponse
@@ -18,7 +20,7 @@ def register_device(req: DeviceRegistrationRequest):
     if not verify_cluster_secret(req.cluster_secret):
         raise HTTPException(status_code=401, detail="Invalid cluster secret.")
 
-    dev = db.register_or_update_device(req)
+    db.register_or_update_device(req)
     token = create_device_token(req.device_id, role="agent")
     return DeviceRegistrationResponse(
         success=True,

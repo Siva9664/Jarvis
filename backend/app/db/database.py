@@ -6,6 +6,7 @@ Enables WAL mode and foreign keys for high-concurrency async operations.
 import sqlite3
 from pathlib import Path
 from typing import Optional
+
 from backend.app.core.config import get_config
 
 SCHEMA_SQL = """

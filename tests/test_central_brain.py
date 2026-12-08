@@ -1,11 +1,14 @@
-import unittest
 import tempfile
+import unittest
 from pathlib import Path
+
 from fastapi.testclient import TestClient
-from backend.app.main import app
+
 from backend.app.core.config import get_config
 from backend.app.db.database import Database
 from backend.app.db.models import DBManager
+from backend.app.main import app
+
 
 class TestCentralBrain(unittest.TestCase):
     @classmethod
@@ -16,7 +19,7 @@ class TestCentralBrain(unittest.TestCase):
         config = get_config()
         config.data_dir = Path(cls.temp_dir.name)
         config.db_name = "test_brain.db"
-        
+
         cls.db = Database(cls.test_db_path)
         cls.manager = DBManager()
         cls.manager.db = cls.db

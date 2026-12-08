@@ -1,9 +1,11 @@
-import unittest
 import tempfile
+import unittest
 from pathlib import Path
-from backend.app.memory.semantic_store import SemanticMemoryStore, scrub_sensitive_credentials
-from agent.jarvis_agent.automation.wayland_control import WaylandDesktopControl
+
 from agent.jarvis_agent.automation.browser_control import BrowserController
+from agent.jarvis_agent.automation.wayland_control import WaylandDesktopControl
+from backend.app.memory.semantic_store import SemanticMemoryStore, scrub_sensitive_credentials
+
 
 class TestAutomationAndMemory(unittest.TestCase):
     def setUp(self):

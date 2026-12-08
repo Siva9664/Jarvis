@@ -2,8 +2,10 @@
 Tasks REST API Router.
 """
 
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List
+
 from fastapi import APIRouter, HTTPException
+
 from backend.app.db.models import DBManager
 from backend.app.services.task_service import get_task_service
 from shared.constants import TaskStatus

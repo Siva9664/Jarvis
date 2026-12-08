@@ -3,9 +3,12 @@ Local AI Model Manager for Ollama integration.
 Discovers local models, tests availability, handles streaming, and dynamic fallbacks.
 """
 
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
+
 import requests
+
 from backend.app.core.config import get_config
+
 
 class ModelManager:
     def __init__(self):

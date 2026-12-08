@@ -2,10 +2,12 @@
 Chat & Conversational Intelligence REST API router.
 """
 
-from typing import Dict, Any
+from typing import Any, Dict
+
 from fastapi import APIRouter
-from backend.app.models.model_manager import get_model_manager
+
 from backend.app.db.models import DBManager
+from backend.app.models.model_manager import get_model_manager
 from shared.protocols import ChatRequest
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])

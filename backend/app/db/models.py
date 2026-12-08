@@ -5,9 +5,11 @@ Database access layer and CRUD operations for Central Brain.
 import json
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
+
 from backend.app.db.database import get_db
-from shared.constants import TaskStatus, DeviceStatus, ApprovalStatus
-from shared.protocols import DeviceRegistrationRequest, DeviceHeartbeat
+from shared.constants import ApprovalStatus, TaskStatus
+from shared.protocols import DeviceHeartbeat, DeviceRegistrationRequest
+
 
 class DBManager:
     def __init__(self):
