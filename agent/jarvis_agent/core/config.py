@@ -6,16 +6,20 @@ import os
 import platform
 import socket
 from pathlib import Path
+from typing import Optional
+
 from pydantic import BaseModel, Field
+
 
 class AgentConfig(BaseModel):
     brain_url: str = Field(default_factory=lambda: os.getenv("JARVIS_BRAIN_URL", "http://localhost:8000"))
     brain_ws_url: str = Field(default_factory=lambda: os.getenv("JARVIS_BRAIN_WS_URL", "ws://localhost:8000/ws/agent"))
-    cluster_secret: str = Field(default_factory=lambda: os.getenv("JARVIS_CLUSTER_SECRET", "jarvis-super-secure-cluster-secret-2026"))
-    
+    # No default: the agent cannot register without the hub's secret.
+    cluster_secret: Optional[str] = Field(default_factory=lambda: os.getenv("JARVIS_CLUSTER_SECRET") or None)
+
     device_id: str = Field(default_factory=lambda: os.getenv("JARVIS_DEVICE_ID", f"{socket.gethostname().lower()}-{platform.system().lower()}"))
     device_name: str = Field(default_factory=lambda: os.getenv("JARVIS_DEVICE_NAME", f"{socket.gethostname()} ({platform.system()})"))
-    
+
     heartbeat_interval_seconds: int = 10
     reconnect_delay_seconds: int = 5
     work_dir: Path = Field(default_factory=lambda: Path(os.getenv("JARVIS_AGENT_WORK_DIR", Path.home() / "Projects")))

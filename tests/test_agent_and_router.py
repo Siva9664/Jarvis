@@ -1,12 +1,15 @@
-import unittest
+import os
 import tempfile
+import unittest
 from pathlib import Path
+
+from agent.jarvis_agent.adapters.ubuntu_adapter import UbuntuComputeAdapter
+from agent.jarvis_agent.adapters.wayland_adapter import WaylandEndeavourAdapter
 from backend.app.db.database import Database
 from backend.app.db.models import DBManager
 from backend.app.router.device_router import DeviceRouter
 from shared.protocols import DeviceRegistrationRequest
-from agent.jarvis_agent.adapters.wayland_adapter import WaylandEndeavourAdapter
-from agent.jarvis_agent.adapters.ubuntu_adapter import UbuntuComputeAdapter
+
 
 class TestAgentAndRouter(unittest.TestCase):
     def setUp(self):
@@ -31,7 +34,7 @@ class TestAgentAndRouter(unittest.TestCase):
             has_gpu=False,
             disk_free_gb=150.0,
             capabilities=["shell", "file_io", "project_runner", "wayland_desktop", "wayland_clipboard"],
-            cluster_secret="test_secret",
+            cluster_secret=os.environ["JARVIS_CLUSTER_SECRET"],
         )
         self.manager.register_or_update_device(self.pc1_req)
 
@@ -49,7 +52,7 @@ class TestAgentAndRouter(unittest.TestCase):
             gpu_name="NVIDIA GeForce RTX 5070",
             disk_free_gb=500.0,
             capabilities=["shell", "file_io", "project_runner", "nvidia_gpu", "cuda_acceleration", "docker_container_runner"],
-            cluster_secret="test_secret",
+            cluster_secret=os.environ["JARVIS_CLUSTER_SECRET"],
         )
         self.manager.register_or_update_device(self.pc2_req)
 

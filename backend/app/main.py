@@ -4,18 +4,32 @@ Runs on PC-2 (Ubuntu 24.04 / RTX 5070) coordinating distributed agents and inter
 """
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.app.db.models import DBManager
-from backend.app.api.devices import router as devices_router
-from backend.app.api.tasks import router as tasks_router
-from backend.app.api.approvals import router as approvals_router
-from backend.app.api.models import router as models_router
-from backend.app.api.memory import router as memory_router
-from backend.app.api.chat import router as chat_router
-from backend.app.api.ws import router as ws_router
+from backend.app.core.config import ConfigError, get_config
+
+# Validate secrets/CORS before anything touches the DB or opens a socket.
+# Raises ConfigError (with a clear message) if the environment is unsafe.
+try:
+    config = get_config()
+except ConfigError as exc:
+    if __name__ == "__main__":
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+    raise
+
+from backend.app.api.approvals import router as approvals_router  # noqa: E402
+from backend.app.api.chat import router as chat_router  # noqa: E402
+from backend.app.api.devices import router as devices_router  # noqa: E402
+from backend.app.api.memory import router as memory_router  # noqa: E402
+from backend.app.api.models import router as models_router  # noqa: E402
+from backend.app.api.tasks import router as tasks_router  # noqa: E402
+from backend.app.api.ws import router as ws_router  # noqa: E402
+from backend.app.db.models import DBManager  # noqa: E402
 
 db = DBManager()
 
@@ -49,13 +63,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS for React Web Dashboard and Android Client
+# CORS: only the explicit origins from JARVIS_ALLOWED_ORIGINS (dashboard, phone PWA).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=config.allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Include Routers
@@ -74,3 +88,14 @@ def health_check():
         "service": "JARVIS Central Brain",
         "version": "1.0.0",
     }
+
+
+def run() -> None:
+    """Entry point for `python -m backend.app.main` / `jarvis-brain`."""
+    import uvicorn
+
+    uvicorn.run(app, host=config.host, port=config.port)
+
+
+if __name__ == "__main__":
+    run()

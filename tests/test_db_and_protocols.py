@@ -1,10 +1,13 @@
-import unittest
+import os
 import tempfile
+import unittest
 from pathlib import Path
+
 from backend.app.db.database import Database
 from backend.app.db.models import DBManager
 from shared.constants import TaskStatus
-from shared.protocols import DeviceRegistrationRequest, DeviceHeartbeat, DeviceMetrics
+from shared.protocols import DeviceHeartbeat, DeviceMetrics, DeviceRegistrationRequest
+
 
 class TestDBAndProtocols(unittest.TestCase):
     def setUp(self):
@@ -30,7 +33,7 @@ class TestDBAndProtocols(unittest.TestCase):
             has_gpu=False,
             disk_free_gb=150.0,
             capabilities=["shell", "wayland_gui", "project_runner"],
-            cluster_secret="test_secret",
+            cluster_secret=os.environ["JARVIS_CLUSTER_SECRET"],
         )
         dev = self.manager.register_or_update_device(req)
         self.assertEqual(dev["device_id"], "pc1-endeavour")
@@ -64,7 +67,7 @@ class TestDBAndProtocols(unittest.TestCase):
             cpu_cores=8,
             ram_total_mb=16384,
             disk_free_gb=100.0,
-            cluster_secret="test_secret",
+            cluster_secret=os.environ["JARVIS_CLUSTER_SECRET"],
         )
         self.manager.register_or_update_device(req)
 
