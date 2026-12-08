@@ -1,8 +1,10 @@
-import unittest
 import tempfile
+import unittest
 from pathlib import Path
-from jarvis.coding.runner import ProjectRunner
-from jarvis.coding.fixer import AutonomousFixer
+
+from agent.jarvis_agent.coding.fixer import AutonomousFixer
+from agent.jarvis_agent.coding.runner import ProjectRunner
+
 
 class TestCodingEngine(unittest.TestCase):
     def setUp(self):

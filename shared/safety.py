@@ -1,21 +1,18 @@
 """
-Safety Guardrails and Interactive Confirmation System for Jarvis.
-Ensures destructive operations (terminal commands, file writes/deletions, GUI automation)
-are vetted or require explicit user confirmation.
+Safety guardrails shared by the hub (brain) and device agents.
+
+Classifies a tool call as SAFE, CONFIRMATION_REQUIRED or BLOCKED. How a
+confirmation is obtained is up to the caller (CLI prompt, phone approval card,
+...): pass a `confirmation_hook`. Without one, confirmation requests are denied
+(fail closed), so a headless process never silently runs a risky action.
 """
 
 import re
 from typing import Any, Callable, Dict, Optional, Tuple
-from enum import Enum
-from rich.prompt import Confirm
-from rich.console import Console
 
-console = Console()
+from shared.constants import RiskLevel
 
-class RiskLevel(Enum):
-    SAFE = "safe"
-    CONFIRMATION_REQUIRED = "confirmation_required"
-    BLOCKED = "blocked"
+ConfirmationHook = Callable[[str, Dict[str, Any]], bool]
 
 # Highly dangerous patterns that should be outright blocked or strictly confirmed
 BLOCKED_PATTERNS = [
@@ -36,23 +33,15 @@ SENSITIVE_PATHS = [
     "~/.zshrc",
 ]
 
-class SafetyManager:
-    def __init__(self, mode: str = "standard", confirmation_hook: Optional[Callable[[str, Dict[str, Any]], bool]] = None):
-        self.mode = mode
-        # Optional custom confirmation hook (e.g., for GUI or voice confirmation)
-        self.confirmation_hook = confirmation_hook or self._default_cli_confirm
+def deny_all(tool_name: str, arguments: Dict[str, Any]) -> bool:
+    """Default confirmation hook: refuse anything that needs a human."""
+    return False
 
-    def _default_cli_confirm(self, tool_name: str, arguments: Dict[str, Any]) -> bool:
-        console.print(f"\n[bold yellow]⚠️  SAFETY CONFIRMATION REQUIRED[/bold yellow]")
-        console.print(f"Tool: [bold cyan]{tool_name}[/bold cyan]")
-        console.print("Arguments:")
-        for k, v in arguments.items():
-            str_v = str(v)
-            if len(str_v) > 200:
-                str_v = str_v[:200] + "... [truncated]"
-            console.print(f"  • [bold]{k}[/bold]: {str_v}")
-        
-        return Confirm.ask("[bold red]Do you want Jarvis to proceed with this action?[/bold red]", default=False)
+
+class SafetyManager:
+    def __init__(self, mode: str = "standard", confirmation_hook: Optional[ConfirmationHook] = None):
+        self.mode = mode
+        self.confirmation_hook: ConfirmationHook = confirmation_hook or deny_all
 
     def evaluate(self, tool_name: str, arguments: Dict[str, Any], is_dangerous_flag: bool = False) -> Tuple[RiskLevel, str]:
         """Evaluates whether the tool execution is safe, requires confirmation, or is blocked."""
@@ -91,15 +80,15 @@ class SafetyManager:
     def authorize(self, tool_name: str, arguments: Dict[str, Any], is_dangerous_flag: bool = False) -> Tuple[bool, str]:
         """Evaluates and either permits, confirms, or denies execution."""
         risk, reason = self.evaluate(tool_name, arguments, is_dangerous_flag)
-        
+
         if risk == RiskLevel.BLOCKED:
             return False, f"Action blocked for safety reasons: {reason}"
-        
+
         if risk == RiskLevel.CONFIRMATION_REQUIRED:
             confirmed = self.confirmation_hook(tool_name, arguments)
             if confirmed:
                 return True, "User confirmed action."
             else:
                 return False, "User declined the confirmation request."
-                
+
         return True, "Action is pre-authorized as safe."

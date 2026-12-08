@@ -1,22 +1,40 @@
 """
-Jarvis - Main CLI Entry Point.
-Run interactive chat, voice mode, or autonomous project repair.
+JARVIS developer CLI.
+
+Runs the single-machine agent loop locally (chat, voice, or autonomous project
+repair) for development. Production deployments run the hub (backend/) and
+device agents (agent/) instead.
 """
 
 import argparse
-import sys
+from typing import Any, Dict, Optional
+
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.status import Status
 
-from jarvis.config.settings import get_settings
-from jarvis.core.agent import JarvisAgent
-from jarvis.coding.fixer import AutonomousFixer
-from jarvis.voice.stt import SpeechToText
-from jarvis.voice.tts import TextToSpeech
+from agent.jarvis_agent.coding.fixer import AutonomousFixer
+from agent.jarvis_agent.core.local_agent import JarvisAgent
+from agent.jarvis_agent.core.settings import get_settings
+from agent.jarvis_agent.voice.stt import SpeechToText
+from agent.jarvis_agent.voice.tts import TextToSpeech
 
 console = Console()
+
+
+def cli_confirm(tool_name: str, arguments: Dict[str, Any]) -> bool:
+    """Interactive confirmation for actions the safety layer flags."""
+    console.print("\n[bold yellow]⚠️  SAFETY CONFIRMATION REQUIRED[/bold yellow]")
+    console.print(f"Tool: [bold cyan]{tool_name}[/bold cyan]")
+    console.print("Arguments:")
+    for k, v in arguments.items():
+        str_v = str(v)
+        if len(str_v) > 200:
+            str_v = str_v[:200] + "... [truncated]"
+        console.print(f"  • [bold]{k}[/bold]: {str_v}")
+    return Confirm.ask("[bold red]Do you want Jarvis to proceed with this action?[/bold red]", default=False)
+
 
 def run_chat_loop(agent: JarvisAgent):
     console.print(
@@ -52,8 +70,8 @@ def run_chat_loop(agent: JarvisAgent):
             console.print(f"\n[bold red]Error:[/] {str(e)}")
 
 
-def run_code_fixer(project_path: str, command: str = None, model: str = None):
-    console.print(f"[bold cyan]🤖 Jarvis Autonomous Code Fixer[/bold cyan]")
+def run_code_fixer(project_path: str, command: Optional[str] = None, model: Optional[str] = None):
+    console.print("[bold cyan]🤖 Jarvis Autonomous Code Fixer[/bold cyan]")
     console.print(f"Target Directory: [bold]{project_path}[/bold]")
     if command:
         console.print(f"Execution Command: [bold]{command}[/bold]")
@@ -72,7 +90,7 @@ def run_code_fixer(project_path: str, command: str = None, model: str = None):
 def run_voice_loop(agent: JarvisAgent):
     stt = SpeechToText()
     tts = TextToSpeech()
-    
+
     if not stt.is_available():
         console.print("[bold red]Voice input (faster-whisper) is not installed.[/bold red]")
         console.print("To enable voice mode, run: pip install faster-whisper sounddevice numpy")
@@ -104,8 +122,8 @@ def main():
     parser.add_argument("--mode", choices=["chat", "fix", "voice"], default="chat", help="Execution mode")
     parser.add_argument("--path", type=str, default=".", help="Target project path for '--mode fix'")
     parser.add_argument("--cmd", type=str, default=None, help="Custom command for '--mode fix'")
-    parser.add_argument("--model", type=str, default=None, help="Ollama model to use (default: qwen3:8b)")
-    parser.add_argument("--safety", choices=["strict", "standard", "permissive"], default="standard", help="Safety mode")
+    parser.add_argument("--model", type=str, default=None, help="Ollama model to use (default: $JARVIS_MODEL or qwen3:4b)")
+    parser.add_argument("--safety", choices=["strict", "standard", "permissive"], default=None, help="Safety mode (default: $JARVIS_SAFETY_MODE or standard)")
 
     args = parser.parse_args()
 
@@ -113,12 +131,13 @@ def main():
     if args.model:
         settings.default_model = args.model
 
-    agent = JarvisAgent(model=args.model, safety_mode=args.safety)
+    if args.mode == "fix":
+        run_code_fixer(project_path=args.path, command=args.cmd, model=args.model)
+        return
 
+    agent = JarvisAgent(model=args.model, safety_mode=args.safety or settings.safety_mode, confirmation_hook=cli_confirm)
     if args.mode == "chat":
         run_chat_loop(agent)
-    elif args.mode == "fix":
-        run_code_fixer(project_path=args.path, command=args.cmd, model=args.model)
     elif args.mode == "voice":
         run_voice_loop(agent)
 

@@ -4,15 +4,16 @@ Iteratively executes projects/tests, parses failures, queries local LLM for code
 patches the code, and re-verifies until tests pass.
 """
 
-import os
 import re
 from pathlib import Path
-from typing import Dict, Any, List, Optional
-from jarvis.coding.runner import ProjectRunner, ExecutionResult
-from jarvis.core.llm import OllamaClient
-from jarvis.memory.sqlite_memory import SQLiteMemory
-from jarvis.tools.registry import register_tool
+from typing import Any, Dict, List, Optional
+
 from rich.console import Console
+
+from agent.jarvis_agent.coding.runner import ExecutionResult, ProjectRunner
+from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
+from agent.jarvis_agent.tools.registry import register_tool
+from backend.app.models.ollama_client import OllamaClient
 
 console = Console()
 
@@ -40,7 +41,7 @@ class AutonomousFixer:
                         found.append(p)
                 except ValueError:
                     pass
-        
+
         # If no file identified via traceback, check all python files in project
         if not found:
             py_files = list(self.project_path.glob("*.py"))
@@ -65,7 +66,7 @@ class AutonomousFixer:
         for iteration in range(1, max_iterations + 1):
             if verbose:
                 console.print(f"\n[bold yellow]─── Iteration {iteration}/{max_iterations} ───[/]")
-            
+
             result: ExecutionResult = self.runner.run(command=command)
 
             if result.success:
@@ -136,7 +137,7 @@ Rules:
             )
 
             assistant_msg = response.get("message", {}).get("content", "")
-            
+
             # Extract code block
             code_match = re.search(r"```(?:python)?\s*([\s\S]*?)```", assistant_msg)
             if code_match:
@@ -147,7 +148,7 @@ Rules:
             if new_code.strip() and new_code.strip() != original_code.strip():
                 with open(target_file, "w", encoding="utf-8") as f:
                     f.write(new_code)
-                
+
                 change_entry = {
                     "iteration": iteration,
                     "file": str(target_file),

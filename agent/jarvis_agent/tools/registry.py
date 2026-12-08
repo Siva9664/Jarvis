@@ -5,8 +5,7 @@ type parsing, and safety metadata.
 """
 
 import inspect
-import json
-from typing import Any, Callable, Dict, List, Optional, get_type_hints, get_origin, get_args
+from typing import Any, Callable, Dict, List, Optional, get_args, get_origin, get_type_hints
 
 PYTHON_TO_JSON_TYPE = {
     str: "string",
@@ -71,8 +70,6 @@ class ToolDefinition:
             param_type = hints.get(param_name, str)
             prop = self._python_type_to_schema(param_type)
 
-            # Extract docstring info for parameter description if available
-            doc = inspect.getdoc(self.func) or ""
             # Parameter default check
             if param.default is inspect.Parameter.empty:
                 required.append(param_name)

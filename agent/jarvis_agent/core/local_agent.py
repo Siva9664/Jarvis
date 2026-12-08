@@ -7,18 +7,20 @@ and Ollama LLM interactions.
 import json
 import uuid
 from typing import Any, Callable, Dict, List, Optional
+
 from rich.console import Console
 
-from jarvis.config.settings import get_settings
-from jarvis.core.llm import OllamaClient
-from jarvis.core.safety import SafetyManager
-from jarvis.memory.sqlite_memory import SQLiteMemory
-from jarvis.tools.registry import default_registry
-
-# Import tool modules to ensure all decorators are executed
-import jarvis.tools.system_tools
-import jarvis.tools.gui_tools
-import jarvis.coding.fixer
+# Side-effect imports: importing these modules runs their @register_tool
+# decorators, which populate default_registry. Without them the agent has no
+# tools (see tests/test_tools.py::test_dev_cli_registry_is_populated).
+import agent.jarvis_agent.coding.fixer  # noqa: F401  (registers run_and_fix_project)
+import agent.jarvis_agent.tools.gui_tools  # noqa: F401  (registers GUI tools)
+import agent.jarvis_agent.tools.system_tools  # noqa: F401  (registers shell/file/memory tools)
+from agent.jarvis_agent.core.settings import get_settings
+from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
+from agent.jarvis_agent.tools.registry import default_registry
+from backend.app.models.ollama_client import OllamaClient
+from shared.safety import SafetyManager
 
 console = Console()
 
@@ -32,7 +34,11 @@ class JarvisAgent:
     ):
         self.session_id = session_id or str(uuid.uuid4())
         self.settings = get_settings()
-        self.client = OllamaClient(model=model or self.settings.default_model)
+        self.client = OllamaClient(
+            base_url=self.settings.ollama_base_url,
+            model=model or self.settings.default_model,
+            temperature=self.settings.temperature,
+        )
         self.memory = SQLiteMemory()
         self.safety = SafetyManager(mode=safety_mode, confirmation_hook=confirmation_hook)
         self.registry = default_registry
@@ -40,7 +46,7 @@ class JarvisAgent:
     def _build_system_prompt(self) -> str:
         facts = self.memory.get_all_facts()
         facts_summary = "\n".join([f"- {k}: {v}" for k, v in facts.items()]) if facts else "None recorded yet."
-        
+
         return f"""You are Jarvis, an intelligent, helpful, and highly capable local personal AI assistant running directly on the user's computer.
 
 CORE PRINCIPLES:
@@ -102,7 +108,7 @@ Once tools have finished executing, summarize the result clearly and concisely.
                 fn = tc.get("function", {})
                 name = fn.get("name")
                 raw_args = fn.get("arguments", {})
-                
+
                 # Parse arguments if string
                 if isinstance(raw_args, str):
                     try:
@@ -120,7 +126,7 @@ Once tools have finished executing, summarize the result clearly and concisely.
 
                 # Safety authorization
                 authorized, reason = self.safety.authorize(name, args, is_dangerous_flag=is_dangerous)
-                
+
                 if not authorized:
                     result_output = f"Execution rejected by safety guardrail: {reason}"
                     if on_status_update:

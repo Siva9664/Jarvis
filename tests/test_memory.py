@@ -1,7 +1,9 @@
-import unittest
 import tempfile
+import unittest
 from pathlib import Path
-from jarvis.memory.sqlite_memory import SQLiteMemory
+
+from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
+
 
 class TestSQLiteMemory(unittest.TestCase):
     def setUp(self):

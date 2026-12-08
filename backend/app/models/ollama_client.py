@@ -1,19 +1,34 @@
 """
-Local-first LLM Client for Ollama / OpenAI-compatible APIs.
+Local-first LLM client for Ollama.
 Supports chat completions, streaming, and native tool-calling JSON schemas.
+
+Deliberately free of backend config imports so that agents and the dev CLI can
+use it without the hub's secrets being present. Defaults come from env.
 """
 
 import json
+import os
 from typing import Any, Dict, Generator, List, Optional
+
 import requests
-from jarvis.config.settings import get_settings
+
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_MODEL = "qwen3:4b"
+DEFAULT_TEMPERATURE = 0.2
+
 
 class OllamaClient:
-    def __init__(self, base_url: Optional[str] = None, model: Optional[str] = None):
-        settings = get_settings()
-        self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
-        self.model = model or settings.default_model
-        self.timeout = 180
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: float = DEFAULT_TEMPERATURE,
+        timeout: int = 180,
+    ):
+        self.base_url = (base_url or os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL)).rstrip("/")
+        self.model = model or os.getenv("JARVIS_MODEL", DEFAULT_MODEL)
+        self.temperature = temperature
+        self.timeout = timeout
 
     def is_available(self) -> bool:
         """Checks if the local Ollama instance is reachable."""
@@ -45,7 +60,6 @@ class OllamaClient:
         Sends a chat request to Ollama.
         If tools are provided, stream is forced to False so that tool_calls can be parsed cleanly.
         """
-        settings = get_settings()
         url = f"{self.base_url}/api/chat"
 
         # If tools are present, disable streaming to ensure atomic tool_call payload
@@ -56,7 +70,7 @@ class OllamaClient:
             "messages": messages,
             "stream": should_stream,
             "options": {
-                "temperature": temperature if temperature is not None else settings.temperature,
+                "temperature": temperature if temperature is not None else self.temperature,
             },
         }
 
@@ -88,14 +102,13 @@ class OllamaClient:
         temperature: Optional[float] = None,
     ) -> Generator[str, None, None]:
         """Streams text chunks from Ollama for fluid conversation."""
-        settings = get_settings()
         url = f"{self.base_url}/api/chat"
         payload = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             "options": {
-                "temperature": temperature if temperature is not None else settings.temperature,
+                "temperature": temperature if temperature is not None else self.temperature,
             },
         }
 

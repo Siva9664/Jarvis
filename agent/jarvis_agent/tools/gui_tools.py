@@ -4,14 +4,18 @@ Provides mouse clicking, mouse movement, keyboard typing, hotkeys, and screensho
 Uses pyautogui with graceful fallbacks.
 """
 
-from typing import Dict, Any, Optional
-from jarvis.tools.registry import register_tool
+from typing import Optional
+
+from agent.jarvis_agent.tools.registry import register_tool
 
 pyautogui = None
 PYAUTOGUI_AVAILABLE = False
 
 try:
-    import tkinter
+    # pyautogui needs a usable display backend; tkinter is a cheap probe that
+    # fails on headless/minimal installs, so GUI tools degrade instead of crashing.
+    import tkinter  # noqa: F401  (availability check only)
+
     import pyautogui
     pyautogui.FAILSAFE = True
     PYAUTOGUI_AVAILABLE = True

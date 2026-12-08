@@ -1,5 +1,7 @@
 import unittest
-from jarvis.tools.registry import ToolRegistry
+
+from agent.jarvis_agent.tools.registry import ToolRegistry
+
 
 class TestToolRegistry(unittest.TestCase):
     def setUp(self):
@@ -31,5 +33,24 @@ class TestToolRegistry(unittest.TestCase):
         res = self.registry.execute("non_existent", {})
         self.assertTrue("Error: Tool 'non_existent' not found" in res)
 
-if __name__ == "__main__":
-    unittest.main()
+
+
+def test_dev_cli_registry_is_populated():
+    """Importing the dev CLI must register the agent's tools.
+
+    Registration happens through side-effect imports in local_agent.py; if a
+    linter or refactor drops them, the CLI silently runs with zero tools.
+    """
+    import main  # noqa: F401  (the dev CLI entry module)
+    from agent.jarvis_agent.tools.registry import default_registry
+
+    tools = set(default_registry.list_tools())
+    expected = {
+        "run_shell_command", "read_file", "write_file", "list_directory",  # system_tools
+        "remember_fact", "recall_facts",
+        "mouse_click", "type_text", "take_screenshot",  # gui_tools
+        "run_and_fix_project",  # coding.fixer
+    }
+    missing = expected - tools
+    assert not missing, f"tools not registered: {sorted(missing)}"
+    assert len(default_registry.get_schemas()) == len(tools)

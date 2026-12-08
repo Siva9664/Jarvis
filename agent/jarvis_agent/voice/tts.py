@@ -3,10 +3,9 @@ Text-to-Speech (TTS) Module for Jarvis.
 Provides local voice generation using Piper, Kokoro, or fallback system speech engines.
 """
 
-import subprocess
 import shutil
-from typing import Optional
-from pathlib import Path
+import subprocess
+
 
 class TextToSpeech:
     def __init__(self, voice_model: str = "en_US-lessac-medium"):
@@ -18,7 +17,7 @@ class TextToSpeech:
     def speak(self, text: str):
         """Speaks the text aloud using the best available local engine."""
         clean_text = text.replace('"', '\\"').replace("`", "")
-        
+
         # 1. Check if Piper CLI is available
         if self.piper_bin:
             try:

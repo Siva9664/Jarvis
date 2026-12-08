@@ -3,20 +3,21 @@ Autonomous Multi-Language Debugger with Recovery Checkpoints.
 Safely inspects code, creates backups, applies local model corrections, and verifies.
 """
 
-import os
 import re
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Optional
-from agent.jarvis_agent.coding.multi_runner import UniversalProjectRunner, ExecutionOutcome
-from jarvis.core.llm import OllamaClient
+from typing import Any, Dict, List, Optional
+
+from agent.jarvis_agent.coding.multi_runner import ExecutionOutcome, UniversalProjectRunner
+from backend.app.models.ollama_client import OllamaClient
+
 
 class AutonomousDebuggerEngine:
     def __init__(self, project_path: str, model: Optional[str] = None):
         self.project_path = Path(project_path).expanduser().resolve()
         self.runner = UniversalProjectRunner(str(self.project_path))
-        self.client = OllamaClient(model=model or "qwen3:4b")
+        self.client = OllamaClient(model=model)
         self.backup_dir: Optional[Path] = None
 
     def create_recovery_checkpoint(self) -> Path:
@@ -24,7 +25,7 @@ class AutonomousDebuggerEngine:
         ts = int(time.time())
         backup_name = f".jarvis_checkpoint_{ts}"
         self.backup_dir = self.project_path.parent / backup_name
-        
+
         # Exclude giant directories like venv, node_modules, .git
         shutil.copytree(
             self.project_path,

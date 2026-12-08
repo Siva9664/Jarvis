@@ -1,5 +1,7 @@
 import unittest
-from jarvis.core.safety import SafetyManager, RiskLevel
+
+from shared.safety import RiskLevel, SafetyManager
+
 
 class TestSafetyManager(unittest.TestCase):
     def setUp(self):

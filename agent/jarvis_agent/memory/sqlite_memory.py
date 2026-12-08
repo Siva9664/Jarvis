@@ -3,12 +3,13 @@ SQLite-backed long-term memory for Jarvis.
 Stores conversational sessions, structured user preferences/facts, and task history.
 """
 
-import sqlite3
 import json
-from datetime import datetime
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from jarvis.config.settings import get_settings
+
+from agent.jarvis_agent.core.settings import get_settings
+
 
 class SQLiteMemory:
     def __init__(self, db_path: Optional[Path] = None):
@@ -24,7 +25,7 @@ class SQLiteMemory:
     def _init_db(self):
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            
+
             # Conversations table
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS messages (

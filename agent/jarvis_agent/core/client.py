@@ -10,18 +10,18 @@ import logging
 import os
 import platform
 import socket
-import sys
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
 import httpx
 import websockets
 
-from agent.jarvis_agent.core.config import get_agent_config, AgentConfig
-from agent.jarvis_agent.adapters.wayland_adapter import WaylandEndeavourAdapter
-from agent.jarvis_agent.adapters.ubuntu_adapter import UbuntuComputeAdapter
 from agent.jarvis_agent.adapters.base_adapter import BaseOSAdapter
-from jarvis.coding.fixer import AutonomousFixer
-from jarvis.tools.system_tools import run_shell_command
-from jarvis.core.safety import SafetyManager, RiskLevel
+from agent.jarvis_agent.adapters.ubuntu_adapter import UbuntuComputeAdapter
+from agent.jarvis_agent.adapters.wayland_adapter import WaylandEndeavourAdapter
+from agent.jarvis_agent.coding.fixer import AutonomousFixer
+from agent.jarvis_agent.core.config import AgentConfig, get_agent_config
+from agent.jarvis_agent.tools.system_tools import run_shell_command
+from shared.safety import RiskLevel, SafetyManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("JarvisAgent")
@@ -47,7 +47,7 @@ class DeviceAgentDaemon:
         """Registers device with Central Brain REST API and receives JWT token."""
         vitals = self.adapter.get_system_vitals()
         caps = self.adapter.get_capabilities()
-        
+
         reg_payload = {
             "device_id": self.config.device_id,
             "name": self.config.device_name,
@@ -181,7 +181,7 @@ class DeviceAgentDaemon:
             appr_id = f"appr-{task_id[-6:]}"
             event = asyncio.Event()
             self.pending_approvals[appr_id] = event
-            
+
             await ws.send(json.dumps({
                 "type": "approval.challenge",
                 "approval_id": appr_id,
@@ -235,7 +235,7 @@ class DeviceAgentDaemon:
                     await self._stream_output(ws, task_id, "stdout", res["stdout"] + "\n")
                 if res.get("stderr"):
                     await self._stream_output(ws, task_id, "stderr", res["stderr"] + "\n")
-                
+
                 await ws.send(json.dumps({
                     "type": "task.completed",
                     "task_id": task_id,

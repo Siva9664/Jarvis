@@ -3,8 +3,8 @@ Speech-to-Text (STT) Module for Jarvis.
 Provides local audio transcription using Faster-Whisper or Whisper.cpp.
 """
 
-from typing import Optional
 from pathlib import Path
+
 
 class SpeechToText:
     def __init__(self, model_size: str = "base.en", device: str = "auto"):
@@ -15,7 +15,7 @@ class SpeechToText:
 
     def _check_availability(self) -> bool:
         try:
-            import faster_whisper
+            import faster_whisper  # noqa: F401  (availability check; a real import catches broken installs)
             return True
         except ImportError:
             return False
@@ -42,12 +42,13 @@ class SpeechToText:
     def listen_and_transcribe(self, duration_seconds: int = 5) -> str:
         """Records from microphone for duration and transcribes."""
         try:
-            import sounddevice as sd
-            import numpy as np
             import tempfile
             import wave
-        except ImportError:
-            raise RuntimeError("Audio recording dependencies missing. Install 'sounddevice' and 'numpy'.")
+
+            import numpy  # noqa: F401  (sounddevice returns numpy arrays; fail early if missing)
+            import sounddevice as sd
+        except ImportError as exc:
+            raise RuntimeError("Audio recording dependencies missing. Install 'sounddevice' and 'numpy'.") from exc
 
         sample_rate = 16000
         recording = sd.rec(int(duration_seconds * sample_rate), samplerate=sample_rate, channels=1, dtype='int16')

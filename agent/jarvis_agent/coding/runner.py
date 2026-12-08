@@ -3,12 +3,13 @@ Project runner and error diagnostics detector for Jarvis.
 Identifies project type, runs commands/tests, and isolates errors & tracebacks.
 """
 
-import os
-import subprocess
 import re
+import subprocess
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
 from pydantic import BaseModel
+
 
 class ExecutionResult(BaseModel):
     command: str
@@ -78,7 +79,7 @@ class ProjectRunner:
                 timeout=timeout,
                 cwd=str(self.project_path),
             )
-            
+
             stdout = process.stdout
             stderr = process.stderr
             success = process.returncode == 0
@@ -116,12 +117,12 @@ class ProjectRunner:
 
     def _extract_error_summary(self, stdout: str, stderr: str) -> str:
         combined = (stderr + "\n" + stdout).strip()
-        
+
         # Look for Python traceback
         if "Traceback (most recent call last):" in combined:
             parts = combined.split("Traceback (most recent call last):")
             return "Traceback (most recent call last):" + parts[-1].split("\n\n")[0]
-        
+
         # Look for pytest / assertion errors
         match = re.search(r"FAILED\s+.*", combined)
         if match:
@@ -129,7 +130,7 @@ class ProjectRunner:
 
         # Look for compiler or syntax errors
         lines = combined.splitlines()
-        error_lines = [l for l in lines if any(err in l.lower() for err in ["error:", "failed", "exception", "syntaxerror", "importerror", "nameerror", "typeerror"])]
+        error_lines = [line for line in lines if any(err in line.lower() for err in ["error:", "failed", "exception", "syntaxerror", "importerror", "nameerror", "typeerror"])]
         if error_lines:
             return "\n".join(error_lines[-10:])
 

@@ -7,8 +7,9 @@ import os
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from jarvis.tools.registry import register_tool
-from jarvis.memory.sqlite_memory import SQLiteMemory
+
+from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
+from agent.jarvis_agent.tools.registry import register_tool
 
 memory = SQLiteMemory()
 
@@ -58,7 +59,7 @@ def open_application(app_or_path: str) -> str:
         if which_run.returncode == 0:
             subprocess.Popen([app_or_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return f"Successfully launched {app_or_path}"
-        
+
         # Fallback to xdg-open
         subprocess.Popen(["xdg-open", app_or_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return f"Triggered open for '{app_or_path}' via system default handler."
@@ -77,7 +78,7 @@ def read_file(file_path: str, max_lines: int = 500) -> str:
         return f"Error: File '{file_path}' does not exist."
     if not path.is_file():
         return f"Error: '{file_path}' is not a file."
-    
+
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             lines = [f.readline() for _ in range(max_lines)]

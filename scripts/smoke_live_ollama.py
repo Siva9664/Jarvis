@@ -2,8 +2,9 @@
 Live integration test with local Ollama service.
 """
 
-from jarvis.core.agent import JarvisAgent
-from jarvis.config.settings import get_settings
+from agent.jarvis_agent.core.local_agent import JarvisAgent
+from agent.jarvis_agent.core.settings import get_settings
+
 
 def test_live_agent():
     print("Testing Jarvis with local Ollama...")
