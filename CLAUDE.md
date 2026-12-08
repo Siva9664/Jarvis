@@ -21,3 +21,4 @@ Phone: "Hey Jarvis, en app-a build panni APK anuppu, apram light-a off pannu."
 - Commits: `feat(phase-<N>): <what>`. One phase at a time; stop and report at the end of a phase.
 - Phase plans go in `docs/phases/phase-<N>.md`.
 - Phase prompts live in `docs/prompts/`.
+- No Claude co-author lines in commits and no 'Generated with Claude Code' line in PR descriptions.
