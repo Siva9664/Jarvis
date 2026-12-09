@@ -184,7 +184,7 @@ class DeviceAgentDaemon:
             }))
             return
 
-        if risk == RiskLevel.CONFIRMATION_REQUIRED:
+        if risk in (RiskLevel.CONFIRM, RiskLevel.CONFIRM_PIN):
             # Issue approval challenge to UI
             appr_id = f"appr-{task_id[-6:]}"
             event = asyncio.Event()

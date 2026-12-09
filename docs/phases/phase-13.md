@@ -22,7 +22,7 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
 
 - **Safety is fail-closed.** `shared.safety.SafetyManager` no longer prompts on the terminal. Without a
   `confirmation_hook`, anything needing confirmation is denied. The dev CLI passes a Rich prompt hook.
-  It reuses `shared.constants.RiskLevel` (SAFE / CONFIRMATION_REQUIRED / BLOCKED).
+  It reuses `shared.constants.RiskLevel` (SAFE / CONFIRM / CONFIRM_PIN / BLOCKED).
 - **The Ollama client is env-driven** and imports nothing from the hub config, so agents and the dev CLI can use
   it without hub secrets.
 - **Secrets have no defaults.** The hub raises `ConfigError` before touching storage. Tests generate random
@@ -37,7 +37,8 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
 
 - `/ws/client` accepts any connection, and REST endpoints other than device registration are unauthenticated.
   Addressed by pairing and scopes in phase 14.
-- `RiskLevel` has no `CONFIRM_PIN` yet. `CLAUDE.md` names SAFE / CONFIRM / CONFIRM_PIN / BLOCKED.
+- `CONFIRM_PIN` has a PIN-check interface only (`backend/app/policy/pin.py`); the stub rejects every PIN,
+  so CONFIRM_PIN approvals cannot pass yet. Approval resolution does not call it yet.
 - `agent/` imports `backend.app.models.ollama_client`, as the prompt specified. Agents therefore ship the backend
   package. Revisit if agents should call the hub's model API instead of Ollama directly.
 - Importing `agent.jarvis_agent.tools.system_tools` creates the dev-CLI SQLite DB at import time

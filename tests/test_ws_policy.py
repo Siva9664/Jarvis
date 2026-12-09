@@ -12,6 +12,7 @@ from backend.app.policy.mapping import (
     build_operation_payload,
     operation_for,
 )
+from shared.constants import RiskLevel
 
 
 def _make_task(task_id: str, device_id: str) -> None:
@@ -117,3 +118,37 @@ def test_mappable_challenge_creates_pending_approval():
     assert appr["status"] == "PENDING"
     assert appr["operation_hash"]
     assert appr["policy_version"] == "v1.0"
+
+
+def test_blocked_challenge_is_rejected_and_socket_stays_open():
+    device_id = "ws-policy-dev-blocked"
+    _make_task("task-blk-1", device_id)
+    client = TestClient(app)
+    with client.websocket_connect(_agent_url(device_id)) as sock:
+        sock.send_text(json.dumps({
+            "type": "approval.challenge",
+            "approval_id": "appr-blk-1",
+            "task_id": "task-blk-1",
+            "action_type": "ADMIN_OP",
+            "tool_name": "run_shell_command",
+            "payload": {"command": "ls"},
+        }))
+        # shell_command is CONFIRM, so this one is stored as PENDING; now force BLOCKED.
+        from backend.app.policy import engine
+
+        engine.DEFAULT_POLICY["shell_command"], saved = RiskLevel.BLOCKED, engine.DEFAULT_POLICY["shell_command"]
+        try:
+            sock.send_text(json.dumps({
+                "type": "approval.challenge",
+                "approval_id": "appr-blk-2",
+                "task_id": "task-blk-1",
+                "tool_name": "run_shell_command",
+                "payload": {"command": "ls"},
+            }))
+            err = json.loads(sock.receive_text())
+        finally:
+            engine.DEFAULT_POLICY["shell_command"] = saved
+        assert err["code"] == "policy_blocked"
+        assert json.loads(sock.receive_text())["approved"] is False
+    assert ws_module.db.get_approval("appr-blk-1")["status"] == "PENDING"
+    assert ws_module.db.get_approval("appr-blk-2")["status"] == "REJECTED"

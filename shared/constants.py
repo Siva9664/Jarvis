@@ -31,9 +31,11 @@ class ActionType(str, Enum):
     ADMIN_OP = "ADMIN_OP"
 
 class RiskLevel(str, Enum):
-    SAFE = "SAFE"
-    CONFIRMATION_REQUIRED = "CONFIRMATION_REQUIRED"
-    BLOCKED = "BLOCKED"
+    """The one risk scale used by the hub policy engine, agents and UIs."""
+    SAFE = "SAFE"                # runs without asking
+    CONFIRM = "CONFIRM"          # one approval tap on the phone
+    CONFIRM_PIN = "CONFIRM_PIN"  # approval plus the owner's PIN
+    BLOCKED = "BLOCKED"          # never runs
 
 class ApprovalStatus(str, Enum):
     PENDING = "PENDING"

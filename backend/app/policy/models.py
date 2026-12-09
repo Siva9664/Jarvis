@@ -1,15 +1,12 @@
 """Policy models and enums for Balanced Autonomy"""
 
-from enum import Enum
 from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from shared.constants import RiskLevel
 
-class RiskLevel(str, Enum):
-    LEVEL_1 = "LEVEL_1"
-    LEVEL_2 = "LEVEL_2"
-    LEVEL_3 = "LEVEL_3"
+__all__ = ["RiskLevel"]  # re-exported: the policy engine uses the shared scale
 
 class BaseOperation(BaseModel):
     """Base class for all operation schemas"""
@@ -82,6 +79,7 @@ OPERATION_MODEL_MAP: Dict[str, Any] = {
 class PolicyDecision(BaseModel):
     allow: bool = Field(..., description="Whether the operation may proceed automatically")
     requires_approval: bool = Field(..., description="Whether user approval is required")
+    requires_pin: bool = Field(False, description="Whether the approval must also pass a PIN check")
     risk_level: RiskLevel = Field(..., description="Risk classification of the operation")
     policy_version: str = Field(..., description="Version of the policy that produced this decision")
     operation_hash: str = Field(..., description="Hash of the operation payload for approval binding")

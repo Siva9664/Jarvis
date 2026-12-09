@@ -17,7 +17,7 @@ class TestSafetyManager(unittest.TestCase):
 
     def test_confirmation_required_for_dangerous_command(self):
         risk, reason = self.safety.evaluate("run_shell_command", {"command": "rm file.txt"}, is_dangerous_flag=True)
-        self.assertEqual(risk, RiskLevel.CONFIRMATION_REQUIRED)
+        self.assertEqual(risk, RiskLevel.CONFIRM)
 
     def test_safe_read_evaluation(self):
         risk, reason = self.safety.evaluate("read_file", {"file_path": "hello.txt"}, is_dangerous_flag=False)

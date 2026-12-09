@@ -13,6 +13,7 @@ from backend.app.policy.engine import evaluate as policy_evaluate
 from backend.app.policy.mapping import build_operation_payload
 from backend.app.router.registry import get_connection_manager
 from backend.app.services.task_service import get_task_service
+from shared.constants import RiskLevel
 from shared.protocols import DeviceHeartbeat
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,12 @@ db = DBManager()
 task_service = get_task_service()
 
 async def _reject_challenge(
-    websocket: WebSocket, device_id: str, data: dict, code: str, reason: str
+    websocket: WebSocket,
+    device_id: str,
+    data: dict,
+    code: str,
+    reason: str,
+    risk_level: str = "UNKNOWN",
 ) -> None:
     """Reject one approval challenge without touching the agent socket.
 
@@ -49,8 +55,8 @@ async def _reject_challenge(
         db.record_audit(
             actor=f"agent:{device_id}",
             action="policy_evaluate",
-            risk_level="UNKNOWN",
-            result="error",
+            risk_level=risk_level,
+            result="blocked" if code == "policy_blocked" else "error",
             device_id=device_id,
             details=json.dumps({"approval_id": appr_id, "code": code, "error": reason}),
         )
@@ -97,6 +103,13 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
         )
         return
 
+    if decision.risk_level == RiskLevel.BLOCKED:
+        await _reject_challenge(
+            websocket, device_id, data, "policy_blocked",
+            f"Blocked by policy: {operation['operation']}", RiskLevel.BLOCKED.value,
+        )
+        return
+
     try:
         db.create_approval(
             appr_id,
@@ -127,6 +140,7 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
         "operation_hash": decision.operation_hash,
         "policy_version": decision.policy_version,
         "risk_level": decision.risk_level.value,
+        "requires_pin": decision.requires_pin,
     })
 
 

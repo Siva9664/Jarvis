@@ -1,7 +1,7 @@
 """
 Safety guardrails shared by the hub (brain) and device agents.
 
-Classifies a tool call as SAFE, CONFIRMATION_REQUIRED or BLOCKED. How a
+Classifies a tool call as SAFE, CONFIRM or BLOCKED (CONFIRM_PIN is treated as CONFIRM). How a
 confirmation is obtained is up to the caller (CLI prompt, phone approval card,
 ...): pass a `confirmation_hook`. Without one, confirmation requests are denied
 (fail closed), so a headless process never silently runs a risky action.
@@ -57,11 +57,11 @@ class SafetyManager:
 
             # Any shell execution in strict/standard mode requires review if marked dangerous
             if is_dangerous_flag or self.mode == "strict":
-                return RiskLevel.CONFIRMATION_REQUIRED, f"Executing system shell command: '{cmd}'"
+                return RiskLevel.CONFIRM, f"Executing system shell command: '{cmd}'"
 
             # Check for file modification / removal commands
             if any(term in cmd.split() for term in ["rm", "sudo", "mv", "chmod", "chown", "curl", "wget"]):
-                return RiskLevel.CONFIRMATION_REQUIRED, f"Shell command involves potential modification: '{cmd}'"
+                return RiskLevel.CONFIRM, f"Shell command involves potential modification: '{cmd}'"
 
         # Check file operations on sensitive paths
         if tool_name in ("write_file", "delete_file", "run_shell_command"):
@@ -69,11 +69,11 @@ class SafetyManager:
                 val = str(arguments.get(path_arg, ""))
                 for sens in SENSITIVE_PATHS:
                     if sens in val:
-                        return RiskLevel.CONFIRMATION_REQUIRED, f"Operation accesses sensitive system path: {val}"
+                        return RiskLevel.CONFIRM, f"Operation accesses sensitive system path: {val}"
 
         # If tool itself is flagged as dangerous
         if is_dangerous_flag:
-            return RiskLevel.CONFIRMATION_REQUIRED, f"Tool '{tool_name}' is marked as high-impact."
+            return RiskLevel.CONFIRM, f"Tool '{tool_name}' is marked as high-impact."
 
         return RiskLevel.SAFE, "Safe action."
 
@@ -84,7 +84,7 @@ class SafetyManager:
         if risk == RiskLevel.BLOCKED:
             return False, f"Action blocked for safety reasons: {reason}"
 
-        if risk == RiskLevel.CONFIRMATION_REQUIRED:
+        if risk in (RiskLevel.CONFIRM, RiskLevel.CONFIRM_PIN):
             confirmed = self.confirmation_hook(tool_name, arguments)
             if confirmed:
                 return True, "User confirmed action."
