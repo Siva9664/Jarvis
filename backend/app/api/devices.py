@@ -4,18 +4,21 @@ Device management REST API endpoints.
 
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from backend.app.core.auth import create_device_token, verify_cluster_secret
+from backend.app.core.owner_auth import require_owner
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
 from shared.protocols import DeviceRegistrationRequest, DeviceRegistrationResponse
 
-router = APIRouter(prefix="/api/devices", tags=["devices"])
+# Agents register with the cluster secret (no owner session); everything else is operator-only.
+registration_router = APIRouter(prefix="/api/devices", tags=["devices"])
+router = APIRouter(prefix="/api/devices", tags=["devices"], dependencies=[Depends(require_owner)])
 db = DBManager()
 conn_mgr = get_connection_manager()
 
-@router.post("/register", response_model=DeviceRegistrationResponse)
+@registration_router.post("/register", response_model=DeviceRegistrationResponse)
 def register_device(req: DeviceRegistrationRequest):
     if not verify_cluster_secret(req.cluster_secret):
         raise HTTPException(status_code=401, detail="Invalid cluster secret.")

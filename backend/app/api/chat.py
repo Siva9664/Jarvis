@@ -4,13 +4,14 @@ Chat & Conversational Intelligence REST API router.
 
 from typing import Any, Dict
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from backend.app.core.owner_auth import require_owner
 from backend.app.db.models import DBManager
 from backend.app.models.model_manager import get_model_manager
 from shared.protocols import ChatRequest
 
-router = APIRouter(prefix="/api/chat", tags=["chat"])
+router = APIRouter(prefix="/api/chat", tags=["chat"], dependencies=[Depends(require_owner)])
 model_mgr = get_model_manager()
 db = DBManager()
 

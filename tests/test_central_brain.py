@@ -2,12 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 from backend.app.core.config import get_config
 from backend.app.db.database import Database
 from backend.app.db.models import DBManager
-from backend.app.main import app
+from tests.conftest import make_owner_client
 
 
 class TestCentralBrain(unittest.TestCase):
@@ -23,7 +21,8 @@ class TestCentralBrain(unittest.TestCase):
         cls.db = Database(cls.test_db_path)
         cls.manager = DBManager()
         cls.manager.db = cls.db
-        cls.client = TestClient(app)
+        cls.client, csrf = make_owner_client()
+        cls.client.headers["X-CSRF-Token"] = csrf
 
     @classmethod
     def tearDownClass(cls):

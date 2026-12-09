@@ -4,13 +4,14 @@ Model management REST API router.
 
 from typing import Any, Dict
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from backend.app.core.config import get_config
+from backend.app.core.owner_auth import require_owner
 from backend.app.models.model_manager import get_model_manager
 
-router = APIRouter(prefix="/api/models", tags=["models"])
+router = APIRouter(prefix="/api/models", tags=["models"], dependencies=[Depends(require_owner)])
 model_mgr = get_model_manager()
 
 class ModelSwitchRequest(BaseModel):

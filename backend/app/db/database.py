@@ -144,6 +144,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
         is_admin BOOLEAN NOT NULL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    -- Owner dashboard sessions (only a SHA-256 of the cookie value is stored)
+    CREATE TABLE IF NOT EXISTS owner_sessions (
+        token_hash TEXT PRIMARY KEY,
+        csrf_token TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        revoked_at REAL
+    );
     CREATE TABLE IF NOT EXISTS token_blacklist (
         token TEXT PRIMARY KEY,
         expires_at TIMESTAMP NOT NULL

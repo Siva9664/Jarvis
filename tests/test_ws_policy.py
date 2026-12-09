@@ -20,8 +20,11 @@ def _make_task(task_id: str, device_id: str) -> None:
         ws_module.db.create_task(task_id, "sess-ws-policy", task_id)
 
 
-def _agent_url(device_id: str) -> str:
-    return f"/ws/agent?token={create_device_token(device_id, role='agent')}"
+AGENT_URL = "/ws/agent"
+
+
+def _agent_headers(device_id: str) -> dict:
+    return {"Authorization": f"Bearer {create_device_token(device_id, role='agent')}"}
 
 
 def test_operation_mapping_prefers_tool_name():
@@ -54,7 +57,7 @@ def test_challenge_without_operation_keeps_socket_open():
     device_id = "ws-policy-dev"
     _make_task("task-bad-1", device_id)
     client = TestClient(app)
-    with client.websocket_connect(_agent_url(device_id)) as sock:
+    with client.websocket_connect(AGENT_URL, headers=_agent_headers(device_id)) as sock:
         # Raw agent payload: no "operation" field, and an action the policy can't map.
         sock.send_text(json.dumps({
             "type": "approval.challenge",
@@ -95,7 +98,7 @@ def test_mappable_challenge_creates_pending_approval():
     device_id = "ws-policy-dev-ok"
     _make_task("task-ok-1", device_id)
     client = TestClient(app)
-    with client.websocket_connect(_agent_url(device_id)) as sock:
+    with client.websocket_connect(AGENT_URL, headers=_agent_headers(device_id)) as sock:
         sock.send_text(json.dumps({
             "type": "approval.challenge",
             "approval_id": "appr-ok-1",
@@ -124,7 +127,7 @@ def test_blocked_challenge_is_rejected_and_socket_stays_open():
     device_id = "ws-policy-dev-blocked"
     _make_task("task-blk-1", device_id)
     client = TestClient(app)
-    with client.websocket_connect(_agent_url(device_id)) as sock:
+    with client.websocket_connect(AGENT_URL, headers=_agent_headers(device_id)) as sock:
         sock.send_text(json.dumps({
             "type": "approval.challenge",
             "approval_id": "appr-blk-1",

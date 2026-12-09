@@ -4,13 +4,14 @@ Interactive Approval Challenges REST API Router.
 
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from backend.app.core.owner_auth import require_owner
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
 from shared.protocols import ApprovalResolution
 
-router = APIRouter(prefix="/api/approvals", tags=["approvals"])
+router = APIRouter(prefix="/api/approvals", tags=["approvals"], dependencies=[Depends(require_owner)])
 db = DBManager()
 conn_mgr = get_connection_manager()
 

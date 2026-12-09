@@ -47,3 +47,37 @@ def jarvis_env(monkeypatch):
 @pytest.fixture
 def cluster_secret() -> str:
     return os.environ["JARVIS_CLUSTER_SECRET"]
+
+
+OWNER_USERNAME = "owner"
+OWNER_PASSWORD = "correct horse battery staple"
+
+
+def make_owner_client(login: bool = True):
+    """TestClient over https (so the Secure cookie is sent), with the owner provisioned.
+
+    Returns (client, csrf_token or None). State-changing calls must send
+    {"X-CSRF-Token": csrf} like the dashboard does.
+    """
+    from fastapi.testclient import TestClient
+
+    from backend.app.core import owner_auth
+    from backend.app.main import app
+
+    if owner_auth.get_owner() is None:
+        owner_auth.set_owner_password(OWNER_USERNAME, OWNER_PASSWORD)
+    owner_auth.login_limiter.reset()
+    client = TestClient(app, base_url="https://testserver")
+    csrf = None
+    if login:
+        resp = client.post("/auth/login", json={"username": OWNER_USERNAME, "password": OWNER_PASSWORD})
+        assert resp.status_code == 200, resp.text
+        csrf = resp.json()["csrf_token"]
+    return client, csrf
+
+
+@pytest.fixture
+def owner_client():
+    client, csrf = make_owner_client()
+    client.headers["X-CSRF-Token"] = csrf
+    return client

@@ -5,9 +5,10 @@ Unified WebSocket Hub for Distributed Device Agents, Web Dashboard, and Android 
 import json
 import logging
 
-from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from backend.app.core.auth import decode_token
+from backend.app.core.owner_auth import SESSION_COOKIE, lookup_session, origin_allowed
 from backend.app.db.models import DBManager
 from backend.app.policy.engine import evaluate as policy_evaluate
 from backend.app.policy.mapping import build_operation_payload
@@ -144,9 +145,16 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
     })
 
 
+def _bearer_token(websocket: WebSocket) -> str:
+    """Agent JWT from the `Authorization: Bearer` header (never the URL, which ends up in logs)."""
+    auth = websocket.headers.get("authorization", "")
+    scheme, _, token = auth.partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
 @router.websocket("/ws/agent")
-async def websocket_agent_endpoint(websocket: WebSocket, token: str = Query(...)):
-    payload = decode_token(token)
+async def websocket_agent_endpoint(websocket: WebSocket):
+    payload = decode_token(_bearer_token(websocket))
     if not payload or payload.get("role") != "agent":
         await websocket.close(code=1008) # Policy violation
         return
@@ -195,13 +203,21 @@ async def websocket_agent_endpoint(websocket: WebSocket, token: str = Query(...)
             "status": "offline",
         })
     except Exception:
+        logger.exception("Agent socket for %s failed", device_id)
         conn_mgr.unregister_agent_socket(device_id)
 
 
 @router.websocket("/ws/client")
-async def websocket_client_endpoint(websocket: WebSocket, token: str = Query(default="")):
-    # Allow client connection (e.g. Dashboard, Android)
-    await conn_mgr.register_client_socket(websocket)
+async def websocket_client_endpoint(websocket: WebSocket):
+    # Dashboard / phone: the browser Origin must be allowed and the owner session
+    # cookie valid *before* the handshake completes, so nothing is ever sent to an
+    # anonymous or cross-site socket. Closing before accept answers HTTP 403.
+    session = lookup_session(websocket.cookies.get(SESSION_COOKIE))
+    if not origin_allowed(websocket.headers.get("origin")) or session is None:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    conn_mgr.register_client_socket(websocket, session.token_hash)
 
     try:
         # Send initial snapshot of devices, tasks, and pending approvals

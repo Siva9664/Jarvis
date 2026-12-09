@@ -4,14 +4,15 @@ Tasks REST API Router.
 
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from backend.app.core.owner_auth import require_owner
 from backend.app.db.models import DBManager
 from backend.app.services.task_service import get_task_service
 from shared.constants import TaskStatus
 from shared.protocols import TaskCreateRequest
 
-router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+router = APIRouter(prefix="/api/tasks", tags=["tasks"], dependencies=[Depends(require_owner)])
 db = DBManager()
 task_service = get_task_service()
 

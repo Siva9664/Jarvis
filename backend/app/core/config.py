@@ -51,6 +51,14 @@ class BrainConfig(BaseModel):
     reasoning_model: str = Field(default_factory=lambda: os.getenv("JARVIS_REASONING_MODEL", "qwen3:8b"))
     timeout_seconds: int = 180
 
+    # Owner (dashboard) sessions: HttpOnly cookie, server-side session row.
+    session_ttl_hours: float = Field(default_factory=lambda: float(os.getenv("JARVIS_SESSION_TTL_HOURS", "12")))
+    # Secure cookies by default (HTTPS via `tailscale serve`; browsers also accept
+    # Secure cookies on http://localhost). Set JARVIS_COOKIE_SECURE=0 only for plain-HTTP dev on another host.
+    cookie_secure: bool = Field(default_factory=lambda: os.getenv("JARVIS_COOKIE_SECURE", "1") != "0")
+    # Built dashboard served by the hub (same origin as the API). Empty = don't serve.
+    dashboard_dir: str = Field(default_factory=lambda: os.getenv("JARVIS_DASHBOARD_DIR", ""))
+
     # Safety & permissions
     strict_approvals: bool = True
     approval_timeout_seconds: int = 300

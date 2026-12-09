@@ -4,12 +4,13 @@ Memory REST API router.
 
 from typing import Any, Dict, List
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
+from backend.app.core.owner_auth import require_owner
 from backend.app.db.models import DBManager
 
-router = APIRouter(prefix="/api/memory", tags=["memory"])
+router = APIRouter(prefix="/api/memory", tags=["memory"], dependencies=[Depends(require_owner)])
 db = DBManager()
 
 class FactRequest(BaseModel):
