@@ -91,10 +91,15 @@ class DeviceAgentDaemon:
                     await asyncio.sleep(self.config.reconnect_delay_seconds)
                     continue
 
-            ws_url = f"{self.config.brain_ws_url}?token={self.auth_token}"
             try:
                 logger.info("Connecting to Central Brain WebSocket at %s", self.config.brain_ws_url)
-                async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                # Token in a header, never in the URL (URLs end up in access logs).
+                async with websockets.connect(
+                    self.config.brain_ws_url,
+                    additional_headers={"Authorization": f"Bearer {self.auth_token}"},
+                    ping_interval=20,
+                    ping_timeout=20,
+                ) as ws:
                     logger.info("Connected to Central Brain WebSocket.")
                     heartbeat_task = asyncio.create_task(self._heartbeat_loop(ws))
                     receiver_task = asyncio.create_task(self._receiver_loop(ws))
@@ -106,6 +111,11 @@ class DeviceAgentDaemon:
                     for task in pending:
                         task.cancel()
 
+            except websockets.exceptions.InvalidStatus as e:
+                # Hub refused the handshake (e.g. expired token): register again for a fresh one.
+                logger.warning("Hub refused the agent socket (%s); re-registering.", e)
+                self.auth_token = None
+                await asyncio.sleep(self.config.reconnect_delay_seconds)
             except (websockets.exceptions.ConnectionClosed, ConnectionRefusedError, OSError) as e:
                 logger.warning("WebSocket disconnected: %s. Reconnecting in %ss...", str(e), self.config.reconnect_delay_seconds)
                 await asyncio.sleep(self.config.reconnect_delay_seconds)

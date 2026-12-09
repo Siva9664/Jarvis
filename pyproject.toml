@@ -17,7 +17,7 @@ dependencies = [
     "requests>=2.31",
     # Agent (agent/)
     "httpx>=0.27",
-    "websockets>=12",
+    "websockets>=14",  # header-based auth uses the asyncio client (additional_headers)
     "psutil>=5.9",
     # Dev CLI (main.py) and agent console output
     "rich>=13",
