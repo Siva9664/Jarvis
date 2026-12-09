@@ -70,11 +70,29 @@ python -m backend.app.main        # or: jarvis-brain
 # or with reload: uvicorn backend.app.main:app --reload
 ```
 
-The hub listens on `127.0.0.1:8000` by default (`GET /health` to check). API docs: <http://127.0.0.1:8000/docs>.
+The hub listens on `127.0.0.1:8000` by default (`GET /health` to check). The OpenAPI docs are off;
+set `JARVIS_ENABLE_DOCS=1` for <http://127.0.0.1:8000/docs> on a dev machine.
+
+### 2a. Owner account (dashboard sign-in)
+
+JARVIS has one operator account. Create it once on the hub, in a shell where the hub's environment is
+set (same `JARVIS_*` variables, in particular the same `JARVIS_DATA_DIR`):
+
+```bash
+python -m backend.app.owner_cli set-password --username owner
+# prompts twice for the password (min. 12 characters, not echoed)
+python -m backend.app.owner_cli status       # -> Owner account: owner
+```
+
+The password is never accepted as a command-line argument. For scripts, pipe it in:
+`printf '%s\n' "$PW" | python -m backend.app.owner_cli set-password --username owner --password-stdin`.
+Only an scrypt hash is stored (`users` table in the hub DB).
 
 ### 3. Agent
 
-In another shell, with the **same** `JARVIS_CLUSTER_SECRET` exported:
+In another shell, with the **same** `JARVIS_CLUSTER_SECRET` exported. The agent registers with the
+cluster secret and gets a device token, which it sends in the `Authorization` header of `/ws/agent`.
+A device token never grants dashboard (operator) access.
 
 ```bash
 export JARVIS_BRAIN_URL="http://127.0.0.1:8000"
@@ -90,7 +108,98 @@ npm ci
 npm run dev                       # http://localhost:3000
 ```
 
-The dashboard talks to `http://localhost:8000` unless `VITE_API_BASE` / `VITE_WS_BASE` are set.
+Open <http://localhost:3000>. You get the sign-in screen; sign in with the owner account. The Vite dev
+server proxies `/api`, `/auth`, `/health` and `/ws` to the hub, so the browser sees one origin.
+That origin (`http://localhost:3000`) must be in `JARVIS_ALLOWED_ORIGINS`. If the hub is not on
+`localhost:8000`, start Vite with `JARVIS_HUB_DEV_URL=http://localhost:8001 npm run dev`.
+
+The session cookie is `Secure`. Chrome and Firefox accept Secure cookies on `http://localhost`. If your
+browser does not (Safari), set `JARVIS_COOKIE_SECURE=0` on the hub, **for local development only**.
+
+Sign out with **Sign out** in the top bar. That ends the session on the hub, clears the cookie, closes
+the live socket and drops all dashboard data from the page.
+
+## Sign-in and sessions
+
+- **Login:** `POST /auth/login` with `{"username", "password"}` in the JSON body. On success the hub sets
+  `jarvis_session`, an opaque random value in an `HttpOnly; SameSite=Strict; Secure` cookie. The hub DB
+  stores only its SHA-256. The response returns a CSRF token, which the dashboard keeps in memory only
+  (never in `localStorage`, `sessionStorage` or the URL).
+- **Session lookup:** `GET /auth/session`. **Logout:** `POST /auth/logout`. Logout invalidates the session
+  on the hub, so a copied cookie stops working, and it closes that session's open dashboard sockets.
+- **Expiry:** sessions last `JARVIS_SESSION_TTL_HOURS` (default 12). After that every request answers
+  401, and the hub closes open dashboard sockets within a few seconds (close code 4401). The dashboard
+  then shows the sign-in screen with "Your session ended" and does not try to reconnect.
+- **CSRF:** every `POST`/`PUT`/`PATCH`/`DELETE` with the session cookie needs the `X-CSRF-Token` header.
+  If the browser sends an `Origin`, it must be in `JARVIS_ALLOWED_ORIGINS`. Login requires an allowed
+  `Origin` as well.
+- **Brute force:** 5 failed logins per client address in 15 minutes, or 30 in total, answer `429` with
+  `Retry-After`. Behind `tailscale serve` every request comes from 127.0.0.1, so in practice this is one
+  shared limit of 5. A locked-out owner waits 15 minutes or restarts the hub.
+- **WebSockets:** `/ws/client` (dashboard) needs a valid session cookie **and** an allowed `Origin` before
+  the handshake completes, so nothing is sent to an anonymous socket. `/ws/agent` needs a device token
+  in `Authorization: Bearer …`. Tokens in the URL are refused, because URLs end up in logs.
+- **Public routes:** only `GET /health`, `POST /auth/login` and `POST /api/devices/register` (agents,
+  cluster secret). Everything else needs the owner session. `tests/test_owner_auth.py` walks all routes
+  to enforce this.
+
+### Reset the password or sign out everywhere
+
+On the hub, with its environment loaded:
+
+```bash
+python -m backend.app.owner_cli set-password --username owner   # new password; signs out every session
+python -m backend.app.owner_cli revoke-sessions                  # keep the password, sign out everywhere
+```
+
+If you have lost the password, the same `set-password` command replaces it. Shell access to the hub is
+the recovery path.
+
+## Phone access over Tailscale (HTTPS, hub stays private)
+
+The hub keeps listening on `127.0.0.1` only and also serves the built dashboard, so the page and the API
+share one origin. `tailscale serve` publishes it **inside your tailnet only**, over HTTPS, with a real
+`*.ts.net` certificate. Do **not** use `tailscale funnel`, which would put it on the public internet.
+
+One-time on the Tailscale admin console: enable **MagicDNS** and **HTTPS certificates**
+(DNS page → "Enable HTTPS").
+
+On the hub (Ubuntu). Replace `jarvis-hub.tail1234.ts.net` with the name `tailscale status` shows for
+this machine.
+
+```bash
+cd ~/Jarvis
+(cd dashboard && npm ci && npm run build)
+
+export JARVIS_DASHBOARD_DIR="$PWD/dashboard/dist"
+export JARVIS_ALLOWED_ORIGINS="https://jarvis-hub.tail1234.ts.net"
+# JARVIS_HOST stays 127.0.0.1 (the default); JARVIS_COOKIE_SECURE stays on (default).
+python -m backend.app.main
+
+# in another shell: HTTPS on the tailnet -> http://127.0.0.1:8000
+sudo tailscale serve --bg 8000
+tailscale serve status
+```
+
+Agents in other cities use the same HTTPS name:
+`JARVIS_BRAIN_URL=https://jarvis-hub.tail1234.ts.net` and
+`JARVIS_BRAIN_WS_URL=wss://jarvis-hub.tail1234.ts.net/ws/agent`.
+
+### Sign in from the phone
+
+1. Install Tailscale on the phone, sign in to the same tailnet and switch it on.
+2. Open `https://jarvis-hub.tail1234.ts.net` in the phone browser. You get the JARVIS sign-in screen,
+   with a valid certificate and no warning.
+3. Sign in as `owner`. The overview loads, and the Devices/Tasks pages show "Connected" for the live socket.
+4. Tap **Sign out**. You are back at the sign-in screen, and reloading does not bring the data back.
+5. Optional: switch Tailscale off on the phone and reload. The page must not load at all, which shows
+   the hub is not reachable outside the tailnet.
+
+### Browser smoke test
+
+`scripts/smoke_dashboard_login.py` drives Chrome through sign-in, page restore, the live socket, revoke,
+sign-out and the no-reconnect check against a running hub (needs `pip install playwright`). See the
+script header for how to run it.
 
 ### Dev CLI (no hub needed)
 
@@ -122,10 +231,14 @@ On deployed machines these live in `/etc/jarvis/jarvis.env` (mode 600). Never co
 | --- | --- | --- | --- |
 | `JARVIS_CLUSTER_SECRET` | **yes** (≥ 32 chars) | — | Shared secret agents present when they register. |
 | `JARVIS_JWT_SECRET` | **yes** (≥ 32 chars) | — | Signs device tokens. |
-| `JARVIS_ALLOWED_ORIGINS` | no | *(none)* | Comma-separated browser origins allowed by CORS. `*` is rejected. |
-| `JARVIS_HOST` | no | `127.0.0.1` | Bind address. On machines, set it to the Tailscale IPv4. |
+| `JARVIS_ALLOWED_ORIGINS` | no | *(none)* | Comma-separated browser origins allowed for CORS, login, CSRF and the dashboard socket. `*` is rejected. Without it, nobody can sign in from a browser. |
+| `JARVIS_HOST` | no | `127.0.0.1` | Bind address. Keep loopback and publish with `tailscale serve` (see above). |
 | `JARVIS_PORT` | no | `8000` | Bind port. |
-| `JARVIS_DATA_DIR` | no | `~/.jarvis_central` | SQLite database location. |
+| `JARVIS_DATA_DIR` | no | `~/.jarvis_central` | SQLite database location (also holds the owner account and sessions). |
+| `JARVIS_SESSION_TTL_HOURS` | no | `12` | Owner session lifetime. |
+| `JARVIS_COOKIE_SECURE` | no | `1` | `0` drops the `Secure` cookie flag, for plain-HTTP local dev only. |
+| `JARVIS_DASHBOARD_DIR` | no | *(off)* | Serve this built dashboard (`dashboard/dist`) from the hub, on the same origin. |
+| `JARVIS_ENABLE_DOCS` | no | *(off)* | `1` enables `/docs` and `/openapi.json`. |
 | `OLLAMA_BASE_URL` | no | `http://localhost:11434` | Ollama endpoint. |
 | `JARVIS_MODEL` | no | `qwen3:4b` | Default chat model. |
 | `JARVIS_REASONING_MODEL` | no | `qwen3:8b` | Fallback / reasoning model. |
@@ -154,5 +267,6 @@ On deployed machines these live in `/etc/jarvis/jarvis.env` (mode 600). Never co
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `VITE_API_BASE` | `http://localhost:8000` | Hub REST URL. |
-| `VITE_WS_BASE` | `ws://localhost:8000` | Hub WebSocket URL. |
+| `VITE_API_BASE` | *(same origin)* | Hub REST URL. Leave unset: the dev proxy and the hub-served build are same-origin. |
+| `VITE_WS_BASE` | *(same origin, ws/wss)* | Hub WebSocket URL. Leave unset. |
+| `JARVIS_HUB_DEV_URL` | `http://localhost:8000` | Where `npm run dev` proxies API and socket traffic. |
