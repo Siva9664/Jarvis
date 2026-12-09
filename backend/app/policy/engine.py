@@ -12,6 +12,13 @@ DEFAULT_POLICY = {
     "read_info": {"risk": RiskLevel.LEVEL_1, "allow": True},
     "install_package": {"risk": RiskLevel.LEVEL_2, "allow": False},
     "disk_format": {"risk": RiskLevel.LEVEL_3, "allow": False},
+    "file_read": {"risk": RiskLevel.LEVEL_1, "allow": True},
+    "shell_command": {"risk": RiskLevel.LEVEL_2, "allow": False},
+    "file_write": {"risk": RiskLevel.LEVEL_2, "allow": False},
+    "project_run": {"risk": RiskLevel.LEVEL_2, "allow": False},
+    "gui_action": {"risk": RiskLevel.LEVEL_2, "allow": False},
+    "file_delete": {"risk": RiskLevel.LEVEL_3, "allow": False},
+    "admin_op": {"risk": RiskLevel.LEVEL_3, "allow": False},
     # Add more operation mappings as needed
 }
 

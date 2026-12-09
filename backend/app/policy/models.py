@@ -33,11 +33,50 @@ class DiskFormatOperation(BaseOperation):
     device_path: str = Field(..., description="Path to the device to format, e.g. /dev/sda")
     filesystem: str = Field(..., description="Filesystem type, e.g. ext4")
 
+class AgentActionOperation(BaseOperation):
+    """An action an agent wants to run (shell, file, project, GUI, admin).
+
+    The agent's raw tool arguments are kept under `arguments` so the operation
+    hash binds the approval to exactly what will run.
+    """
+    action_type: Optional[str] = Field(None, description="shared.constants.ActionType value")
+    tool_name: Optional[str] = Field(None, description="Agent tool that will run")
+    arguments: Dict[str, Any] = Field(default_factory=dict, description="Raw tool arguments")
+
+
+class ShellCommandOperation(AgentActionOperation):
+    operation: Literal["shell_command"] = "shell_command"
+
+class FileReadOperation(AgentActionOperation):
+    operation: Literal["file_read"] = "file_read"
+
+class FileWriteOperation(AgentActionOperation):
+    operation: Literal["file_write"] = "file_write"
+
+class FileDeleteOperation(AgentActionOperation):
+    operation: Literal["file_delete"] = "file_delete"
+
+class ProjectRunOperation(AgentActionOperation):
+    operation: Literal["project_run"] = "project_run"
+
+class GuiActionOperation(AgentActionOperation):
+    operation: Literal["gui_action"] = "gui_action"
+
+class AdminOperation(AgentActionOperation):
+    operation: Literal["admin_op"] = "admin_op"
+
 # Mapping of operation name to model class – used by the engine to validate payloads
 OPERATION_MODEL_MAP: Dict[str, Any] = {
     "read_info": ReadInfoOperation,
     "install_package": InstallPackageOperation,
     "disk_format": DiskFormatOperation,
+    "shell_command": ShellCommandOperation,
+    "file_read": FileReadOperation,
+    "file_write": FileWriteOperation,
+    "file_delete": FileDeleteOperation,
+    "project_run": ProjectRunOperation,
+    "gui_action": GuiActionOperation,
+    "admin_op": AdminOperation,
 }
 
 class PolicyDecision(BaseModel):

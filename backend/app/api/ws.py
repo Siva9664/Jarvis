@@ -3,19 +3,132 @@ Unified WebSocket Hub for Distributed Device Agents, Web Dashboard, and Android 
 """
 
 import json
+import logging
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
 from backend.app.core.auth import decode_token
 from backend.app.db.models import DBManager
+from backend.app.policy.engine import evaluate as policy_evaluate
+from backend.app.policy.mapping import build_operation_payload
 from backend.app.router.registry import get_connection_manager
 from backend.app.services.task_service import get_task_service
 from shared.protocols import DeviceHeartbeat
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["websockets"])
 conn_mgr = get_connection_manager()
 db = DBManager()
 task_service = get_task_service()
+
+async def _reject_challenge(
+    websocket: WebSocket, device_id: str, data: dict, code: str, reason: str
+) -> None:
+    """Reject one approval challenge without touching the agent socket.
+
+    Best effort: store the approval as REJECTED and audit it (a DB failure here,
+    e.g. an unknown task_id, is logged, not raised), then tell the agent with a
+    structured error plus a negative `approval.resolved` so its waiting task ends.
+    """
+    appr_id = data.get("approval_id")
+    task_id = data.get("task_id")
+    try:
+        db.create_approval(
+            appr_id,
+            task_id,
+            device_id,
+            data.get("action_type") or "UNKNOWN",
+            data.get("description", ""),
+            data.get("payload") or {},
+            data.get("diff"),
+        )
+        db.resolve_approval(appr_id, False)
+    except Exception:
+        logger.exception("Could not store rejected approval %s", appr_id)
+    try:
+        db.record_audit(
+            actor=f"agent:{device_id}",
+            action="policy_evaluate",
+            risk_level="UNKNOWN",
+            result="error",
+            device_id=device_id,
+            details=json.dumps({"approval_id": appr_id, "code": code, "error": reason}),
+        )
+    except Exception:
+        logger.exception("Could not audit rejected approval %s", appr_id)
+
+    await websocket.send_text(json.dumps({
+        "type": "error",
+        "code": code,
+        "approval_id": appr_id,
+        "task_id": task_id,
+        "message": reason,
+    }))
+    resolved = {"type": "approval.resolved", "approval_id": appr_id, "approved": False, "reason": reason}
+    await websocket.send_text(json.dumps(resolved))
+    await conn_mgr.broadcast_to_clients(resolved)
+
+
+async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data: dict) -> None:
+    """Record an agent's approval challenge after a policy check.
+
+    Any failure (unmapped action, invalid payload, engine or DB error) rejects
+    only this action; the agent socket stays open.
+    """
+    appr_id = data.get("approval_id")
+    task_id = data.get("task_id")
+    action_type = data.get("action_type")
+    desc = data.get("description", "")
+    pld = data.get("payload") or {}
+    diff = data.get("diff")
+
+    try:
+        operation = build_operation_payload(
+            action_type=action_type,
+            tool_name=data.get("tool_name"),
+            arguments=pld,
+            device_id=device_id,
+            user_id=f"agent:{device_id}",
+        )
+        decision = policy_evaluate(operation)
+    except Exception as exc:
+        await _reject_challenge(
+            websocket, device_id, data, "policy_evaluation_failed", f"Policy evaluation failed: {exc}"
+        )
+        return
+
+    try:
+        db.create_approval(
+            appr_id,
+            task_id,
+            device_id,
+            action_type,
+            desc,
+            pld,
+            diff,
+            operation_hash=decision.operation_hash,
+            policy_version=decision.policy_version,
+        )
+    except Exception as exc:
+        await _reject_challenge(
+            websocket, device_id, data, "approval_store_failed", f"Could not store approval: {exc}"
+        )
+        return
+
+    await conn_mgr.broadcast_to_clients({
+        "type": "approval.challenge",
+        "approval_id": appr_id,
+        "task_id": task_id,
+        "device_id": device_id,
+        "action_type": action_type,
+        "description": desc,
+        "payload": pld,
+        "diff": diff,
+        "operation_hash": decision.operation_hash,
+        "policy_version": decision.policy_version,
+        "risk_level": decision.risk_level.value,
+    })
+
 
 @router.websocket("/ws/agent")
 async def websocket_agent_endpoint(websocket: WebSocket, token: str = Query(...)):
@@ -57,40 +170,7 @@ async def websocket_agent_endpoint(websocket: WebSocket, token: str = Query(...)
                 await task_service.handle_agent_completion(task_id, success, result, error)
 
             elif msg_type == "approval.challenge":
-                # Agent generated a challenge that requires user confirmation
-                appr_id = data.get("approval_id")
-                task_id = data.get("task_id")
-                action_type = data.get("action_type")
-                desc = data.get("description", "")
-                pld = data.get("payload", {})
-                diff = data.get("diff")
-                # Evaluate policy for this operation payload
-                from backend.app.policy.engine import evaluate as policy_evaluate
-                decision = policy_evaluate(pld)
-                # Create approval with hash and policy version from decision
-                db.create_approval(
-                    appr_id,
-                    task_id,
-                    device_id,
-                    action_type,
-                    desc,
-                    pld,
-                    diff,
-                    operation_hash=decision.operation_hash,
-                    policy_version=decision.policy_version,
-                )
-                await conn_mgr.broadcast_to_clients({
-                    "type": "approval.challenge",
-                    "approval_id": appr_id,
-                    "task_id": task_id,
-                    "device_id": device_id,
-                    "action_type": action_type,
-                    "description": desc,
-                    "payload": pld,
-                    "diff": diff,
-                    "operation_hash": decision.operation_hash,
-                    "policy_version": decision.policy_version,
-                })
+                await _handle_approval_challenge(websocket, device_id, data)
 
     except WebSocketDisconnect:
         conn_mgr.unregister_agent_socket(device_id)

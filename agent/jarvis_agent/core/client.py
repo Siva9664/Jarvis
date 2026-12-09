@@ -152,6 +152,14 @@ class DeviceAgentDaemon:
                         self.approval_results[appr_id] = approved
                         self.pending_approvals[appr_id].set()
 
+                elif msg_type == "error":
+                    logger.warning(
+                        "Hub rejected %s: [%s] %s",
+                        data.get("approval_id") or data.get("task_id"),
+                        data.get("code"),
+                        data.get("message"),
+                    )
+
             except Exception as e:
                 logger.error("Error processing incoming message: %s", str(e))
 
@@ -187,6 +195,7 @@ class DeviceAgentDaemon:
                 "approval_id": appr_id,
                 "task_id": task_id,
                 "action_type": data.get("action_type", "SHELL_COMMAND"),
+                "tool_name": tool_name,
                 "description": f"Execution of {tool_name} requires confirmation: {reason}",
                 "payload": args,
             }))
