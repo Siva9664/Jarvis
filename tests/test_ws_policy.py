@@ -64,17 +64,11 @@ def test_challenge_without_operation_keeps_socket_open():
             "description": "unmappable",
             "payload": {"command": "echo hi"},
         }))
-        err = json.loads(sock.receive_text())
-        assert err["type"] == "error"
-        assert err["code"] == "policy_evaluation_failed"
-        assert err["approval_id"] == "appr-bad-1"
-        resolved = json.loads(sock.receive_text())
-        assert resolved == {
-            "type": "approval.resolved",
-            "approval_id": "appr-bad-1",
-            "approved": False,
-            "reason": resolved["reason"],
-        }
+        rejected = json.loads(sock.receive_text())
+        assert rejected["type"] == "approval.rejected"
+        assert rejected["code"] == "policy_evaluation_failed"
+        assert rejected["approval_id"] == "appr-bad-1"
+        assert rejected["reason"]
 
         appr = ws_module.db.get_approval("appr-bad-1")
         assert appr is not None
@@ -116,6 +110,7 @@ def test_mappable_challenge_creates_pending_approval():
 
     appr = ws_module.db.get_approval("appr-ok-1")
     assert appr["status"] == "PENDING"
+    assert appr["risk_level"] == "CONFIRM"
     assert appr["operation_hash"]
     assert appr["policy_version"] == "v1.0"
 
@@ -133,7 +128,10 @@ def test_blocked_challenge_is_rejected_and_socket_stays_open():
             "tool_name": "run_shell_command",
             "payload": {"command": "ls"},
         }))
-        # shell_command is CONFIRM, so this one is stored as PENDING; now force BLOCKED.
+        # shell_command is CONFIRM, so this one is stored as PENDING. Round-trip a probe
+        # so the server has handled it before the policy is forced to BLOCKED.
+        sock.send_text(json.dumps({"type": "approval.challenge", "approval_id": "appr-blk-probe", "action_type": "NOPE"}))
+        assert json.loads(sock.receive_text())["approval_id"] == "appr-blk-probe"
         from backend.app.policy import engine
 
         engine.DEFAULT_POLICY["shell_command"], saved = RiskLevel.BLOCKED, engine.DEFAULT_POLICY["shell_command"]
@@ -148,7 +146,27 @@ def test_blocked_challenge_is_rejected_and_socket_stays_open():
             err = json.loads(sock.receive_text())
         finally:
             engine.DEFAULT_POLICY["shell_command"] = saved
+        assert err["type"] == "approval.rejected"
         assert err["code"] == "policy_blocked"
-        assert json.loads(sock.receive_text())["approved"] is False
     assert ws_module.db.get_approval("appr-blk-1")["status"] == "PENDING"
     assert ws_module.db.get_approval("appr-blk-2")["status"] == "REJECTED"
+
+
+def test_mapped_file_delete_creates_pending_pin_approval():
+    device_id = "ws-policy-dev-del"
+    _make_task("task-del-1", device_id)
+    client = TestClient(app)
+    with client.websocket_connect(_agent_url(device_id)) as sock:
+        sock.send_text(json.dumps({
+            "type": "approval.challenge",
+            "approval_id": "appr-del-1",
+            "task_id": "task-del-1",
+            "action_type": "FILE_DELETE",
+            "description": "delete a file",
+            "payload": {"file_path": "/tmp/old.log"},
+        }))
+        sock.send_text(json.dumps({"type": "approval.challenge", "approval_id": "appr-del-probe", "action_type": "NOPE"}))
+        assert json.loads(sock.receive_text())["approval_id"] == "appr-del-probe"
+    appr = ws_module.db.get_approval("appr-del-1")
+    assert appr["status"] == "PENDING"
+    assert appr["risk_level"] == "CONFIRM_PIN"

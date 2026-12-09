@@ -152,13 +152,12 @@ class DeviceAgentDaemon:
                         self.approval_results[appr_id] = approved
                         self.pending_approvals[appr_id].set()
 
-                elif msg_type == "error":
-                    logger.warning(
-                        "Hub rejected %s: [%s] %s",
-                        data.get("approval_id") or data.get("task_id"),
-                        data.get("code"),
-                        data.get("message"),
-                    )
+                elif msg_type == "approval.rejected":
+                    appr_id = data.get("approval_id")
+                    logger.warning("Hub rejected %s: [%s] %s", appr_id, data.get("code"), data.get("reason"))
+                    if appr_id in self.pending_approvals:
+                        self.approval_results[appr_id] = False
+                        self.pending_approvals[appr_id].set()
 
             except Exception as e:
                 logger.error("Error processing incoming message: %s", str(e))
