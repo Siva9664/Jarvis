@@ -13,7 +13,7 @@ from rich.console import Console
 from agent.jarvis_agent.coding.runner import ExecutionResult, ProjectRunner
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
-from backend.app.models.ollama_client import OllamaClient
+from shared.llm.ollama_client import OllamaClient
 
 console = Console()
 

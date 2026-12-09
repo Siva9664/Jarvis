@@ -19,7 +19,7 @@ import agent.jarvis_agent.tools.system_tools  # noqa: F401  (registers shell/fil
 from agent.jarvis_agent.core.settings import get_settings
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import default_registry
-from backend.app.models.ollama_client import OllamaClient
+from shared.llm.ollama_client import OllamaClient
 from shared.safety import SafetyManager
 
 console = Console()

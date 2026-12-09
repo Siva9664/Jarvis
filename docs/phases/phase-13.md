@@ -7,7 +7,7 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
 | Old | New |
 | --- | --- |
 | `jarvis/core/safety.py` | `shared/safety.py` |
-| `jarvis/core/llm.py` | `backend/app/models/ollama_client.py` |
+| `jarvis/core/llm.py` | `shared/llm/ollama_client.py` (first moved to `backend/app/models/`) |
 | `jarvis/core/agent.py` | `agent/jarvis_agent/core/local_agent.py` |
 | `jarvis/config/settings.py` | `agent/jarvis_agent/core/settings.py` |
 | `jarvis/tools/*` | `agent/jarvis_agent/tools/*` |
@@ -25,6 +25,8 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
   It reuses `shared.constants.RiskLevel` (SAFE / CONFIRM / CONFIRM_PIN / BLOCKED).
 - **The Ollama client is env-driven** and imports nothing from the hub config, so agents and the dev CLI can use
   it without hub secrets.
+- **The Ollama client lives in `shared/llm/`**, so `agent/` never imports `backend`.
+  `tests/test_agent_imports.py` fails if any file under `agent/` imports `backend`.
 - **Secrets have no defaults.** The hub raises `ConfigError` before touching storage. Tests generate random
   secrets per run in `tests/conftest.py`, and CI generates them per run too.
 - **CORS** comes only from `JARVIS_ALLOWED_ORIGINS`. `*` is rejected, and there are no origins by default.
@@ -39,7 +41,5 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
   Addressed by pairing and scopes in phase 14.
 - `CONFIRM_PIN` has a PIN-check interface only (`backend/app/policy/pin.py`); the stub rejects every PIN,
   so CONFIRM_PIN approvals cannot pass yet. Approval resolution does not call it yet.
-- `agent/` imports `backend.app.models.ollama_client`, as the prompt specified. Agents therefore ship the backend
-  package. Revisit if agents should call the hub's model API instead of Ollama directly.
 - Importing `agent.jarvis_agent.tools.system_tools` creates the dev-CLI SQLite DB at import time
   (`~/.jarvis` unless `JARVIS_DATA_DIR` is set). This was already the case before this phase.

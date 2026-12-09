@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.jarvis_agent.coding.multi_runner import ExecutionOutcome, UniversalProjectRunner
-from backend.app.models.ollama_client import OllamaClient
+from shared.llm.ollama_client import OllamaClient
 
 
 class AutonomousDebuggerEngine:
