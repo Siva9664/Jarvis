@@ -64,7 +64,21 @@ async def websocket_agent_endpoint(websocket: WebSocket, token: str = Query(...)
                 desc = data.get("description", "")
                 pld = data.get("payload", {})
                 diff = data.get("diff")
-                db.create_approval(appr_id, task_id, device_id, action_type, desc, pld, diff)
+                # Evaluate policy for this operation payload
+                from backend.app.policy.engine import evaluate as policy_evaluate
+                decision = policy_evaluate(pld)
+                # Create approval with hash and policy version from decision
+                db.create_approval(
+                    appr_id,
+                    task_id,
+                    device_id,
+                    action_type,
+                    desc,
+                    pld,
+                    diff,
+                    operation_hash=decision.operation_hash,
+                    policy_version=decision.policy_version,
+                )
                 await conn_mgr.broadcast_to_clients({
                     "type": "approval.challenge",
                     "approval_id": appr_id,
@@ -74,6 +88,8 @@ async def websocket_agent_endpoint(websocket: WebSocket, token: str = Query(...)
                     "description": desc,
                     "payload": pld,
                     "diff": diff,
+                    "operation_hash": decision.operation_hash,
+                    "policy_version": decision.policy_version,
                 })
 
     except WebSocketDisconnect:
