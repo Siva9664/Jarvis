@@ -128,7 +128,10 @@ def test_blocked_challenge_is_rejected_and_socket_stays_open():
             "tool_name": "run_shell_command",
             "payload": {"command": "ls"},
         }))
-        # shell_command is CONFIRM, so this one is stored as PENDING; now force BLOCKED.
+        # shell_command is CONFIRM, so this one is stored as PENDING. Round-trip a probe
+        # so the server has handled it before the policy is forced to BLOCKED.
+        sock.send_text(json.dumps({"type": "approval.challenge", "approval_id": "appr-blk-probe", "action_type": "NOPE"}))
+        assert json.loads(sock.receive_text())["approval_id"] == "appr-blk-probe"
         from backend.app.policy import engine
 
         engine.DEFAULT_POLICY["shell_command"], saved = RiskLevel.BLOCKED, engine.DEFAULT_POLICY["shell_command"]
