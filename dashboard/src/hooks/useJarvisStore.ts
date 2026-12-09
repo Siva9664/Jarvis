@@ -51,7 +51,6 @@ export function useJarvisStore(): JarvisStore {
   // WebSocket live updates
   useEffect(() => {
     const cleanup = createClientWebSocket((msg: WSMessage) => {
-      setWsConnected(true)
       switch (msg.type) {
         case 'snapshot':
           setDevices(msg.devices)
@@ -88,7 +87,7 @@ export function useJarvisStore(): JarvisStore {
           setPendingApprovals(prev => prev.filter(a => a.approval_id !== msg.approval_id))
           break
       }
-    })
+    }, setWsConnected)
     wsCleanupRef.current = cleanup
     return () => {
       setWsConnected(false)

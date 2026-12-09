@@ -1,8 +1,33 @@
 // JARVIS Dashboard — API Service & WebSocket Client
 // Communicates with the Central Brain FastAPI backend.
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000'
-const WS_BASE = import.meta.env.VITE_WS_BASE || 'ws://localhost:8000'
+// Same origin by default: the Vite dev server proxies /api, /auth and /ws to the hub,
+// and in production the hub serves this build itself (behind `tailscale serve`).
+const API_BASE = import.meta.env.VITE_API_BASE || ''
+
+function wsBase(): string {
+  if (import.meta.env.VITE_WS_BASE) return import.meta.env.VITE_WS_BASE
+  const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${scheme}://${window.location.host}`
+}
+
+// --- Session state (memory only) ---
+// The session itself is an HttpOnly cookie the page cannot read. The CSRF token
+// is kept in this module variable only: never in localStorage/sessionStorage/URL.
+let csrfToken: string | null = null
+let onUnauthorized: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  onUnauthorized = handler
+}
+
+export class UnauthorizedError extends Error {}
+
+export interface SessionInfo {
+  username: string
+  csrf_token: string
+  expires_at: number
+}
 
 // --- Types ---
 export interface Device {
@@ -77,20 +102,74 @@ export interface OllamaStatus {
 }
 
 // --- REST API calls ---
-async function apiGet<T>(path: string): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`)
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string>) }
+  if (init.method && init.method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken
+  const resp = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: 'include', cache: 'no-store' })
+  if (resp.status === 401) {
+    csrfToken = null
+    onUnauthorized?.()
+    throw new UnauthorizedError('Signed out')
+  }
   if (!resp.ok) throw new Error(`API error ${resp.status}: ${path}`)
   return resp.json()
 }
 
+async function apiGet<T>(path: string): Promise<T> {
+  return request<T>(path)
+}
+
 async function apiPost<T>(path: string, body: unknown): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`, {
+  return request<T>(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!resp.ok) throw new Error(`API error ${resp.status}: ${path}`)
-  return resp.json()
+}
+
+export const auth = {
+  /** Current session, or null when signed out. Never triggers the unauthorized handler. */
+  async session(): Promise<SessionInfo | null> {
+    const resp = await fetch(`${API_BASE}/auth/session`, { credentials: 'include', cache: 'no-store' })
+    if (resp.status === 401) {
+      csrfToken = null
+      return null
+    }
+    if (!resp.ok) throw new Error(`API error ${resp.status}: /auth/session`)
+    const info = (await resp.json()) as SessionInfo
+    csrfToken = info.csrf_token
+    return info
+  },
+
+  /** Throws Error with a user-facing message on failure. */
+  async login(username: string, password: string): Promise<SessionInfo> {
+    const resp = await fetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    })
+    if (resp.status === 401) throw new Error('Invalid username or password.')
+    if (resp.status === 429) throw new Error('Too many failed attempts. Try again later.')
+    if (!resp.ok) throw new Error(`Sign-in failed (${resp.status}).`)
+    const info = (await resp.json()) as SessionInfo
+    csrfToken = info.csrf_token
+    return info
+  },
+
+  async logout(): Promise<void> {
+    try {
+      await fetch(`${API_BASE}/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
+      })
+    } finally {
+      csrfToken = null
+    }
+  },
 }
 
 export const api = {
@@ -147,13 +226,58 @@ export type WSMessage =
   | { type: 'approval.challenge'; approval_id: string; task_id: string; description: string; diff?: string }
   | { type: 'approval.resolved'; approval_id: string; approved: boolean }
 
-export function createClientWebSocket(onMessage: (msg: WSMessage) => void): () => void {
+// Close code the hub uses when the owner session ended (logout or expiry).
+const WS_SESSION_ENDED = 4401
+const WS_MAX_BACKOFF_MS = 30000
+
+/**
+ * Live dashboard socket. Authenticated by the session cookie (sent by the browser
+ * on the handshake); the hub also checks the page's Origin.
+ * Reconnects with capped exponential backoff while the session is still valid,
+ * and stops for good once the hub says the session ended.
+ */
+export function createClientWebSocket(
+  onMessage: (msg: WSMessage) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
   let ws: WebSocket | null = null
   let retryTimeout: ReturnType<typeof setTimeout> | null = null
   let stopped = false
+  let attempt = 0
+
+  function stop() {
+    stopped = true
+    if (retryTimeout) clearTimeout(retryTimeout)
+    ws?.close()
+  }
+
+  async function scheduleReconnect() {
+    if (stopped) return
+    // A failed handshake looks the same as a network error to the browser, so
+    // ask the hub whether we are still signed in before trying again.
+    try {
+      const session = await auth.session()
+      if (!session) {
+        stop()
+        onUnauthorized?.()
+        return
+      }
+    } catch {
+      // Hub unreachable: keep backing off.
+    }
+    if (stopped) return
+    const delay = Math.min(WS_MAX_BACKOFF_MS, 1000 * 2 ** attempt) * (0.5 + Math.random() / 2)
+    attempt += 1
+    retryTimeout = setTimeout(connect, delay)
+  }
 
   function connect() {
-    ws = new WebSocket(`${WS_BASE}/ws/client`)
+    if (stopped) return
+    ws = new WebSocket(`${wsBase()}/ws/client`)
+    ws.onopen = () => {
+      attempt = 0
+      onStatus?.(true)
+    }
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as WSMessage
@@ -162,19 +286,20 @@ export function createClientWebSocket(onMessage: (msg: WSMessage) => void): () =
         // ignore parse errors
       }
     }
-    ws.onclose = () => {
-      if (!stopped) {
-        retryTimeout = setTimeout(connect, 3000)
+    ws.onclose = (event) => {
+      onStatus?.(false)
+      if (stopped) return
+      if (event.code === WS_SESSION_ENDED) {
+        stop()
+        csrfToken = null
+        onUnauthorized?.()
+        return
       }
+      void scheduleReconnect()
     }
     ws.onerror = () => ws?.close()
   }
 
   connect()
-
-  return () => {
-    stopped = true
-    if (retryTimeout) clearTimeout(retryTimeout)
-    ws?.close()
-  }
+  return stop
 }
