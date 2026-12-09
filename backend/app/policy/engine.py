@@ -19,6 +19,8 @@ DEFAULT_POLICY: Dict[str, RiskLevel] = {
     "gui_action": RiskLevel.CONFIRM,
     "file_delete": RiskLevel.CONFIRM_PIN,
     "admin_op": RiskLevel.CONFIRM_PIN,
+    "home_lock": RiskLevel.CONFIRM_PIN,
+    "home_camera": RiskLevel.CONFIRM_PIN,
     "disk_format": RiskLevel.BLOCKED,
 }
 

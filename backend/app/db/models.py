@@ -218,6 +218,7 @@ class DBManager:
         expires_seconds: int = 300,
         operation_hash: Optional[str] = None,
         policy_version: Optional[str] = None,
+        risk_level: Optional[str] = None,
     ) -> Dict[str, Any]:
         expires_at = datetime.utcnow() + timedelta(seconds=expires_seconds)
         with self.db.get_connection() as conn:
@@ -225,8 +226,8 @@ class DBManager:
                 """
                 INSERT INTO approvals (
                     approval_id, task_id, device_id, action_type, description,
-                    payload, diff, status, expires_at, operation_hash, policy_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                    payload, diff, status, expires_at, operation_hash, policy_version, risk_level
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -239,6 +240,7 @@ class DBManager:
                     expires_at.strftime("%Y-%m-%d %H:%M:%S"),
                     operation_hash,
                     policy_version,
+                    risk_level,
                 ),
             )
             conn.commit()
