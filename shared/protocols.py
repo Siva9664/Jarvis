@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from shared.constants import ActionType, TaskStatus
+from shared.constants import ActionType, CancelOutcome, TaskStatus
 
 
 # --- Device Registration & Telemetry ---
@@ -73,6 +73,28 @@ class TaskStatusUpdate(BaseModel):
     task_id: str
     status: TaskStatus
     device_id: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+# --- Cancellation (per task) ---
+class TaskCancelRequest(BaseModel):
+    """Hub -> assigned agent: stop this task. Safe to resend; the agent answers every copy."""
+    type: str = "task.cancel"
+    task_id: str
+    cancel_id: str
+
+
+class TaskCancelAck(BaseModel):
+    """Agent -> hub: the outcome of a stop request. Accepted only from the task's assigned device."""
+    type: str = "task.cancel_ack"
+    task_id: str
+    cancel_id: Optional[str] = None
+    outcome: CancelOutcome
+    detail: str = ""
+    # Processes the agent signalled and verified as exited (empty if nothing was running).
+    pids: List[int] = Field(default_factory=list)
+    # Set for ALREADY_FINISHED: the task's real result.
+    success: Optional[bool] = None
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
 

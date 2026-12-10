@@ -4,7 +4,7 @@ Database access layer and CRUD operations for Central Brain.
 
 import json
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from backend.app.db.database import get_db
 from shared.constants import ApprovalStatus, TaskStatus
@@ -165,6 +165,74 @@ class DBManager:
                 (status.value, result_str, error, device_id, completed_at, task_id)
             )
             conn.commit()
+
+    # Columns transition_task() may set alongside the status.
+    _TRANSITION_FIELDS = ("result", "error", "cancel_requested_at", "cancel_sent_at", "cancel_outcome", "cancel_detail")
+
+    def transition_task(
+        self,
+        task_id: str,
+        to_status: TaskStatus,
+        from_statuses: Iterable[TaskStatus],
+        require_cancel_requested: bool = False,
+        **fields: Any,
+    ) -> bool:
+        """Atomically move a task to `to_status` only if it is currently in `from_statuses`.
+
+        Returns False (and changes nothing) otherwise, so concurrent events (stop vs.
+        completion, duplicate acks) cannot overwrite each other. `cancel_requested_at`
+        is only set if it is still empty, keeping the first stop time.
+        """
+        unknown = set(fields) - set(self._TRANSITION_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown task fields: {sorted(unknown)}")
+        sets = ["status = ?", "updated_at = CURRENT_TIMESTAMP"]
+        params: List[Any] = [to_status.value]
+        for name, value in fields.items():
+            if name == "result" and value is not None:
+                value = json.dumps(value)
+            if name == "cancel_requested_at":
+                sets.append("cancel_requested_at = COALESCE(cancel_requested_at, ?)")
+            else:
+                sets.append(f"{name} = ?")
+            params.append(value)
+        if to_status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+            sets.append("completed_at = COALESCE(completed_at, ?)")
+            params.append(datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
+        froms = [s.value for s in from_statuses]
+        where = f"task_id = ? AND status IN ({','.join('?' * len(froms))})"
+        if require_cancel_requested:
+            where += " AND cancel_requested_at IS NOT NULL"
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", (*params, task_id, *froms))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def list_tasks_with_status(
+        self, statuses: Iterable[TaskStatus], device_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        values = [s.value for s in statuses]
+        query = f"SELECT * FROM tasks WHERE status IN ({','.join('?' * len(values))})"
+        params: List[Any] = list(values)
+        if device_id is not None:
+            query += " AND assigned_device_id = ?"
+            params.append(device_id)
+        with self.db.get_connection() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+    def reject_pending_approvals_for_task(self, task_id: str) -> List[str]:
+        """Reject every still-pending approval of a task (used when the task is stopped)."""
+        with self.db.get_connection() as conn:
+            ids = [r["approval_id"] for r in conn.execute(
+                "SELECT approval_id FROM approvals WHERE task_id = ? AND status = 'PENDING'", (task_id,)
+            ).fetchall()]
+            conn.execute(
+                "UPDATE approvals SET status = 'REJECTED', resolved_at = CURRENT_TIMESTAMP "
+                "WHERE task_id = ? AND status = 'PENDING'",
+                (task_id,),
+            )
+            conn.commit()
+        return ids
 
     def add_task_event(self, task_id: str, event_type: str, payload: Dict[str, Any], device_id: Optional[str] = None):
         with self.db.get_connection() as conn:

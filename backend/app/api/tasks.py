@@ -9,7 +9,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from backend.app.core.owner_auth import require_owner
 from backend.app.db.models import DBManager
 from backend.app.services.task_service import get_task_service
-from shared.constants import TaskStatus
 from shared.protocols import TaskCreateRequest
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"], dependencies=[Depends(require_owner)])
@@ -32,10 +31,12 @@ def get_task(task_id: str):
         raise HTTPException(status_code=404, detail="Task not found.")
     return task
 
-@router.post("/{task_id}/cancel")
+@router.post("/{task_id}/cancel", response_model=Dict[str, Any])
 async def cancel_task(task_id: str):
-    task = db.get_task(task_id)
-    if not task:
+    """Stop a task. Returns the task; it is CANCELLED only once its device confirms
+    (CANCELLING meanwhile, CANCEL_UNCONFIRMED if the device cannot be reached).
+    Owner session + CSRF are enforced by the router dependency."""
+    task = await task_service.request_cancel(task_id)
+    if task is None:
         raise HTTPException(status_code=404, detail="Task not found.")
-    db.update_task_status(task_id=task_id, status=TaskStatus.CANCELLED)
-    return {"success": True, "message": f"Task {task_id} marked as CANCELLED."}
+    return task

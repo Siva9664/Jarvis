@@ -66,9 +66,30 @@ async def client_session_watchdog():
         except Exception:
             pass
 
+CANCEL_SWEEP_SECONDS = 5
+
+
+async def cancel_confirmation_watchdog():
+    """Stops the device never confirmed become "Stop unconfirmed" instead of hanging in "Stopping"."""
+    from backend.app.services.task_service import get_task_service
+
+    service = get_task_service()
+    while True:
+        try:
+            await asyncio.sleep(CANCEL_SWEEP_SECONDS)
+            await service.sweep_unconfirmed_cancels()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    tasks = [asyncio.create_task(stale_device_monitor()), asyncio.create_task(client_session_watchdog())]
+    tasks = [
+        asyncio.create_task(stale_device_monitor()),
+        asyncio.create_task(client_session_watchdog()),
+        asyncio.create_task(cancel_confirmation_watchdog()),
+    ]
     yield
     for task in tasks:
         task.cancel()

@@ -14,7 +14,7 @@ from backend.app.policy.engine import evaluate as policy_evaluate
 from backend.app.policy.mapping import build_operation_payload
 from backend.app.router.registry import get_connection_manager
 from backend.app.services.task_service import get_task_service
-from shared.constants import RiskLevel
+from shared.constants import RiskLevel, TaskStatus
 from shared.protocols import DeviceHeartbeat
 
 logger = logging.getLogger(__name__)
@@ -89,6 +89,13 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
     pld = data.get("payload") or {}
     diff = data.get("diff")
 
+    # A stopped (or stopping) task must never be started by a fresh approval.
+    task = db.get_task(task_id) if task_id else None
+    if task and task["status"] in (TaskStatus.CANCELLING.value, TaskStatus.CANCEL_UNCONFIRMED.value,
+                                   TaskStatus.CANCELLED.value):
+        await _reject_challenge(websocket, device_id, data, "task_cancelled", "The task was stopped.")
+        return
+
     try:
         operation = build_operation_payload(
             action_type=action_type,
@@ -129,6 +136,7 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
         )
         return
 
+    db.transition_task(task_id, TaskStatus.WAITING_FOR_APPROVAL, (TaskStatus.EXECUTING,))
     await conn_mgr.broadcast_to_clients({
         "type": "approval.challenge",
         "approval_id": appr_id,
@@ -161,6 +169,8 @@ async def websocket_agent_endpoint(websocket: WebSocket):
 
     device_id = payload.get("sub")
     await conn_mgr.register_agent_socket(device_id, websocket)
+    # Reconcile: any stop still awaiting this device's confirmation is re-sent (never a rerun).
+    await task_service.on_agent_connected(device_id)
 
     try:
         while True:
@@ -189,22 +199,29 @@ async def websocket_agent_endpoint(websocket: WebSocket):
                 success = data.get("success", False)
                 result = data.get("result", {})
                 error = data.get("error")
-                await task_service.handle_agent_completion(task_id, success, result, error)
+                await task_service.handle_agent_completion(task_id, success, result, error, device_id=device_id)
+
+            elif msg_type == "task.cancel_ack":
+                await task_service.handle_cancel_ack(device_id, data)
 
             elif msg_type == "approval.challenge":
                 await _handle_approval_challenge(websocket, device_id, data)
 
     except WebSocketDisconnect:
-        conn_mgr.unregister_agent_socket(device_id)
+        conn_mgr.unregister_agent_socket(device_id, websocket)
         # Mark offline
         await conn_mgr.broadcast_to_clients({
             "type": "device.status_changed",
             "device_id": device_id,
             "status": "offline",
         })
+        if not conn_mgr.is_agent_connected(device_id):  # not already replaced by a reconnect
+            await task_service.on_agent_disconnected(device_id)
     except Exception:
         logger.exception("Agent socket for %s failed", device_id)
-        conn_mgr.unregister_agent_socket(device_id)
+        conn_mgr.unregister_agent_socket(device_id, websocket)
+        if not conn_mgr.is_agent_connected(device_id):  # not already replaced by a reconnect
+            await task_service.on_agent_disconnected(device_id)
 
 
 @router.websocket("/ws/client")

@@ -174,6 +174,15 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
     );
 """
 
+# (table, column, declaration) added to existing databases by Database._migrate.
+MIGRATION_COLUMNS = [
+    # Per-task stop: when it was first requested, last sent to the device, and what the device reported.
+    ("tasks", "cancel_requested_at", "TEXT"),
+    ("tasks", "cancel_sent_at", "REAL"),
+    ("tasks", "cancel_outcome", "TEXT"),
+    ("tasks", "cancel_detail", "TEXT"),
+]
+
 class Database:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = db_path or get_config().db_path
@@ -188,7 +197,16 @@ class Database:
     def _init_db(self):
         with self.get_connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate(conn)
             conn.commit()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after a table was first created (idempotent)."""
+        for table, column, decl in MIGRATION_COLUMNS:
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 _db_instance = None
 

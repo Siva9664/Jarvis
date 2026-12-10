@@ -4,7 +4,7 @@ Tracks active WebSocket connections from Device Agents, Web Dashboard, and Andro
 """
 
 import json
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 from fastapi import WebSocket
 
@@ -32,8 +32,11 @@ class ConnectionManager:
             "status": "online",
         })
 
-    def unregister_agent_socket(self, device_id: str):
-        if device_id in self.active_agents:
+    def unregister_agent_socket(self, device_id: str, websocket: Optional[WebSocket] = None):
+        """Forget a device's socket. With `websocket`, only if it is still the current one,
+        so a stale disconnect cannot unregister the socket of a newer reconnect."""
+        current = self.active_agents.get(device_id)
+        if current is not None and (websocket is None or current is websocket):
             del self.active_agents[device_id]
 
     def register_client_socket(self, websocket: WebSocket, session_hash: str):

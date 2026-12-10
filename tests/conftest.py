@@ -81,3 +81,30 @@ def owner_client():
     client, csrf = make_owner_client()
     client.headers["X-CSRF-Token"] = csrf
     return client
+
+
+@pytest.fixture
+def live_hub():
+    """The hub on a real uvicorn server (one event loop, as in production)."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    from backend.app.main import app
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+    yield port
+    server.should_exit = True
+    thread.join(timeout=10)
