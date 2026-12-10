@@ -241,3 +241,45 @@ def test_timeout_still_reports_a_result(timeout_cmd):
         assert not _alive(tracked.proc.pid)
 
     asyncio.run(scenario())
+
+
+def test_restarted_agent_stops_processes_left_by_the_previous_run(tmp_path):
+    state = tmp_path / "running_tasks.json"
+
+    async def scenario():
+        before = TaskTracker(state_path=state)  # the agent instance that started the task...
+        tracked = before.start("t-orphan")
+        job = asyncio.ensure_future(run_shell(tracked, "sleep 60 & sleep 60; wait", _noop_output,
+                                              timeout=120, state=before.state))
+        for _ in range(100):
+            if tracked.proc is not None and len(psutil.Process(tracked.proc.pid).children()) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        pids = [tracked.proc.pid, *(c.pid for c in psutil.Process(tracked.proc.pid).children())]
+        assert (state.stat().st_mode & 0o777) == 0o600
+
+        after = TaskTracker(state_path=state)  # ...and a fresh one after a crash/restart
+        ack = await after.cancel("t-orphan")
+        assert ack["outcome"] == CancelOutcome.STOPPED.value and "earlier agent run" in ack["detail"]
+        assert set(pids) <= set(ack["pids"])
+        assert not any(_alive(p) for p in pids)
+        assert "t-orphan" not in json.loads(state.read_text())
+        # Asking again gets the same truthful answer, without touching anything.
+        assert (await after.cancel("t-orphan"))["outcome"] == CancelOutcome.STOPPED.value
+        await job
+
+    asyncio.run(scenario())
+
+
+def test_state_entry_for_a_finished_process_is_not_running(tmp_path):
+    state = tmp_path / "running_tasks.json"
+
+    async def scenario():
+        proc = await asyncio.create_subprocess_shell("true", start_new_session=True)
+        await proc.wait()
+        state.write_text(json.dumps({"t-gone": {"pgid": proc.pid, "create_time": 1.0}}))
+        ack = await TaskTracker(state_path=state).cancel("t-gone")
+        assert ack["outcome"] == CancelOutcome.NOT_RUNNING.value
+        assert json.loads(state.read_text()) == {}
+
+    asyncio.run(scenario())

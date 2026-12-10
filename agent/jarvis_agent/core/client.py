@@ -40,7 +40,7 @@ class DeviceAgentDaemon:
         self.pending_approvals: Dict[str, asyncio.Event] = {}
         self.approval_results: Dict[str, bool] = {}
         # Work tracked by task ID (running or awaiting approval); survives reconnects.
-        self.tracker = TaskTracker()
+        self.tracker = TaskTracker(state_path=self.config.state_dir / "running_tasks.json")
         # Current hub socket (None while disconnected) and messages that could not be sent yet.
         self.ws: Optional[Any] = None
         self.outbox: Deque[str] = deque(maxlen=OUTBOX_LIMIT)
@@ -298,7 +298,7 @@ class DeviceAgentDaemon:
         async def forward(stream: str, text: str) -> None:
             await self._stream_output(task_id, stream, text)
 
-        return await run_shell(tracked, cmd, forward, timeout=timeout)
+        return await run_shell(tracked, cmd, forward, timeout=timeout, state=self.tracker.state)
 
     async def _await_approval(
         self, tracked: TrackedTask, data: Dict[str, Any], tool_name: str, args: Dict[str, Any], reason: str

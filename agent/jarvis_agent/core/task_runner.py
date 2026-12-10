@@ -18,11 +18,13 @@ Per-task execution tracking on the device, so a task can be stopped by ID.
 """
 
 import asyncio
+import json
 import os
 import signal
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import psutil
@@ -85,43 +87,120 @@ async def _wait_gone(pids: Set[int], timeout: float) -> Set[int]:
         await asyncio.sleep(0.05)
 
 
+def _group_members(pgid: int) -> Set[int]:
+    """Live processes in process group `pgid` (works even after the group leader exited)."""
+    members = set()
+    for proc in psutil.process_iter(["pid"]):
+        try:
+            if os.getpgid(proc.pid) == pgid and _alive(proc.pid):
+                members.add(proc.pid)
+        except (ProcessLookupError, PermissionError, psutil.Error):
+            continue
+    return members
+
+
 async def terminate_process_tree(
-    proc: asyncio.subprocess.Process,
+    proc: Optional[asyncio.subprocess.Process] = None,
     grace: Optional[float] = None,
     kill_wait: Optional[float] = None,
+    pgid: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """SIGTERM the process group + descendants, wait `grace`, SIGKILL leftovers, verify exit.
+    """SIGTERM a task's process group + descendants, wait `grace`, SIGKILL leftovers, verify exit.
 
+    Pass `proc` for a subprocess this agent started (it leads its own group), or
+    only `pgid` for a group recorded by an earlier agent instance.
     Returns {"all_exited": bool, "pids": [...], "still_alive": [...], "returncode": int|None}.
     """
     grace = SIGTERM_GRACE_SECONDS if grace is None else grace
     kill_wait = SIGKILL_WAIT_SECONDS if kill_wait is None else kill_wait
-    pgid = proc.pid  # started with start_new_session=True, so it leads its own group
-    pids = {proc.pid, *_descendants(proc.pid)}
+    if pgid is None:
+        assert proc is not None
+        pgid = proc.pid  # started with start_new_session=True, so it leads its own group
+    leader = proc.pid if proc is not None else pgid
+    pids = {leader, *_descendants(leader), *_group_members(pgid)}
+    pids = {p for p in pids if p == leader or _alive(p)}
     _signal_all(pgid, pids, signal.SIGTERM)
     alive = await _wait_gone(pids, grace)
     # Pick up children spawned during the grace period, too.
-    pids |= {d for p in list(alive) for d in _descendants(p)}
+    pids |= {d for p in list(alive) for d in _descendants(p)} | _group_members(pgid)
     alive = {p for p in pids if _alive(p)}
     if alive:
         _signal_all(pgid, alive, signal.SIGKILL)
         alive = await _wait_gone(alive, kill_wait)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=kill_wait)  # reap our direct child
-    except asyncio.TimeoutError:
-        alive.add(proc.pid)
+    if proc is not None:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=kill_wait)  # reap our direct child
+        except asyncio.TimeoutError:
+            alive.add(proc.pid)
+    alive |= _group_members(pgid)
     return {
         "all_exited": not alive,
         "pids": sorted(pids),
         "still_alive": sorted(alive),
-        "returncode": proc.returncode,
+        "returncode": proc.returncode if proc is not None else None,
     }
 
 
+class RunningStateFile:
+    """task_id -> {pgid, create_time} of shell tasks in flight, on disk (mode 600).
+
+    Lets a restarted agent find and stop processes an earlier instance started
+    (e.g. when not run under systemd, whose cgroup would kill them anyway).
+    """
+
+    def __init__(self, path: Optional[Path]):
+        self.path = path
+
+    def _load(self) -> Dict[str, Dict[str, float]]:
+        if not self.path or not self.path.exists():
+            return {}
+        try:
+            return json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, data: Dict[str, Dict[str, float]]) -> None:
+        if not self.path:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+    def record(self, task_id: str, pid: int) -> None:
+        data = self._load()
+        try:
+            created = psutil.Process(pid).create_time()
+        except psutil.NoSuchProcess:
+            return
+        data[task_id] = {"pgid": pid, "create_time": created}
+        self._save(data)
+
+    def remove(self, task_id: str) -> None:
+        data = self._load()
+        if data.pop(task_id, None) is not None:
+            self._save(data)
+
+    def live_group(self, task_id: str) -> Optional[int]:
+        """The task's process group if anything from it is still running, else None."""
+        entry = self._load().get(task_id)
+        if not entry:
+            return None
+        pgid = int(entry["pgid"])
+        try:  # same leader still running? (guards against PID reuse)
+            if abs(psutil.Process(pgid).create_time() - entry["create_time"]) < 0.01 and _alive(pgid):
+                return pgid
+        except psutil.NoSuchProcess:
+            pass
+        return pgid if _group_members(pgid) else None
+
+
 class TaskTracker:
-    def __init__(self) -> None:
+    def __init__(self, state_path: Optional[Path] = None) -> None:
         self.running: Dict[str, TrackedTask] = {}
         self.finished: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self.state = RunningStateFile(state_path)
 
     @property
     def active_count(self) -> int:
@@ -139,6 +218,7 @@ class TaskTracker:
         return tracked
 
     def finish(self, task_id: str, record: Dict[str, Any]) -> None:
+        self.state.remove(task_id)
         tracked = self.running.pop(task_id, None)
         self.finished[task_id] = record
         self.finished.move_to_end(task_id)
@@ -151,16 +231,36 @@ class TaskTracker:
         """Stop a task and report the verified outcome (a `task.cancel_ack` body without type/ids)."""
         tracked = self.running.get(task_id)
         if tracked is None:
+            if task_id not in self.finished:
+                orphan = await self._stop_orphan(task_id)
+                if orphan is not None:
+                    return orphan
             return self._outcome_for_finished(task_id)
         if tracked.stop_result is None:  # duplicate requests share one stop
             tracked.stop_result = asyncio.ensure_future(self._stop(tracked))
         return await asyncio.shield(tracked.stop_result)
 
+    async def _stop_orphan(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Stop processes of this task left by an earlier agent instance, if any."""
+        pgid = self.state.live_group(task_id)
+        if pgid is None:
+            self.state.remove(task_id)
+            return None
+        report = await terminate_process_tree(pgid=pgid)
+        if not report["all_exited"]:
+            return {"outcome": CancelOutcome.KILL_FAILED.value, "pids": report["pids"],
+                    "detail": f"Processes from an earlier agent run survived SIGKILL: {report['still_alive']}."}
+        self.state.remove(task_id)
+        self.finished[task_id] = {"cancelled": True, "pids": report["pids"],
+                                  "cancel_detail": "Stopped processes left by an earlier agent run."}
+        return {"outcome": CancelOutcome.STOPPED.value, "pids": report["pids"],
+                "detail": "Stopped processes left running by an earlier agent run (agent had restarted)."}
+
     def _outcome_for_finished(self, task_id: str) -> Dict[str, Any]:
         record = self.finished.get(task_id)
         if record is None:
             return {"outcome": CancelOutcome.NOT_RUNNING.value,
-                    "detail": "This device has no record of the task; nothing is running for it."}
+                    "detail": "This device has no record of the task and no process of it is running."}
         if record.get("cancelled"):
             return {"outcome": CancelOutcome.STOPPED.value, "detail": record.get("cancel_detail", "Stopped."),
                     "pids": record.get("pids", [])}
@@ -214,6 +314,7 @@ async def run_shell(
     on_output: OutputCallback,
     timeout: float = 300.0,
     cwd: Optional[str] = None,
+    state: Optional[RunningStateFile] = None,
 ) -> Dict[str, Any]:
     """Run a shell command for a tracked task, streaming output.
 
@@ -229,6 +330,8 @@ async def run_shell(
     )
     tracked.proc = proc
     tracked.state = "running"
+    if state is not None:
+        state.record(tracked.task_id, proc.pid)
     stop_report: Optional[Dict[str, Any]] = None
     if tracked.cancel_requested.is_set():  # stop arrived while the process was being spawned
         tracked.signalled = True

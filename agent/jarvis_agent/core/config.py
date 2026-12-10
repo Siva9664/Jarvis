@@ -22,6 +22,9 @@ class AgentConfig(BaseModel):
 
     heartbeat_interval_seconds: int = 10
     reconnect_delay_seconds: int = 5
+    # Where the agent records processes of running tasks, so a restarted agent can still stop them.
+    state_dir: Path = Field(default_factory=lambda: Path(os.getenv(
+        "JARVIS_AGENT_STATE_DIR", Path.home() / ".local" / "state" / "jarvis")))
     work_dir: Path = Field(default_factory=lambda: Path(os.getenv("JARVIS_AGENT_WORK_DIR", Path.home() / "Projects")))
 
 _agent_config = None
