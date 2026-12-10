@@ -195,6 +195,56 @@ Agents in other cities use the same HTTPS name:
 5. Optional: switch Tailscale off on the phone and reload. The page must not load at all, which shows
    the hub is not reachable outside the tailnet.
 
+## Stopping a task (per-task Stop)
+
+Every task card on the **Tasks** page has a **Stop** button while the task is not finished. The labels mean:
+
+| Label | Hub status | Meaning |
+| --- | --- | --- |
+| Running / Waiting for approval | `EXECUTING` / `WAITING_FOR_APPROVAL` | The task is on its device. |
+| **Stopping…** | `CANCELLING` | The stop is saved on the hub and was sent to the task's device. Waiting for the device to confirm. |
+| **Stop unconfirmed** | `CANCEL_UNCONFIRMED` | The device could not be reached, lost contact, did not answer within 30 s, or said its runner cannot be interrupted (the detail line says which). Tap **Retry stop**; the hub also re-sends the stop when the device reconnects. |
+| **Stopped** | `CANCELLED` | The device confirmed that nothing is executing any more, or the task never reached a device. |
+
+What the agent does:
+- **Shell tasks** run in their own process group. Stop sends SIGTERM to the group and to every child it
+  knows about, waits up to 5 s, then sends SIGKILL to anything left. It confirms only after checking that
+  the shell and all its children have exited; the PIDs are listed in the task's detail line.
+- **A task waiting for approval** ends without running. A late approval cannot start it: the hub rejects
+  the pending approval and refuses new ones for a stopped task.
+- **`run_and_fix_project`** (the autonomous fixer) cannot be interrupted safely. A stop shows
+  "Stop unconfirmed" with that explanation, and the task then reports its real result.
+- **A task that finished just before the stop** keeps its real result (Completed or Failed). Finished
+  tasks never change status.
+
+Only the device assigned to a task can confirm its stop or report its result; messages from any other
+device are ignored and recorded in the audit log. The agent records running shell tasks in
+`$JARVIS_AGENT_STATE_DIR/running_tasks.json` (default `~/.local/state/jarvis`, mode 600), so a restarted
+agent can still find and stop processes it started before.
+
+### Acceptance test from the phone
+
+1. Start the hub and dashboard as in "Phone access over Tailscale", and the agent on the EndeavourOS
+   machine with `JARVIS_BRAIN_URL=https://<hub>.ts.net` and `JARVIS_BRAIN_WS_URL=wss://<hub>.ts.net/ws/agent`.
+2. On the phone, open `https://<hub>.ts.net/devices`, sign in, and note the agent's device ID
+   (it is the card's name unless `JARVIS_DEVICE_NAME` is set; `GET /api/devices` lists `device_id`).
+3. From any machine on the tailnet, start the harmless task. It asks for the owner password and
+   approves the task, which runs `sleep 60 & sleep 60; wait`:
+   ```bash
+   python scripts/start_test_task.py --hub https://<hub>.ts.net --device <device_id>
+   ```
+4. On the phone, open **Tasks**. The new task shows **Running**, and **Devices** shows "Running tasks: 1".
+5. Tap **Stop**. It shows **Stopping…**, then **Stopped** once the device confirms. The detail line
+   reads "Verified exited: PIDs …".
+6. On the EndeavourOS machine, `ps -p <PIDs from step 5>` lists none of them. On the phone, reload:
+   the task still shows **Stopped**, and Devices shows "Running tasks: 0".
+7. Optional failure check: before tapping Stop, run `kill -STOP <agent PID>` on the EndeavourOS machine.
+   The phone shows **Stopping…** and then **Stop unconfirmed** within about 30 s. `kill -CONT <agent PID>`
+   brings it to **Stopped**.
+
+`scripts/smoke_task_stop.py` runs the same check locally in a phone-sized headless Chrome
+(`--freeze-agent` for step 7).
+
 ### Browser smoke test
 
 `scripts/smoke_dashboard_login.py` drives Chrome through sign-in, page restore, the live socket, revoke,
@@ -253,6 +303,7 @@ On deployed machines these live in `/etc/jarvis/jarvis.env` (mode 600). Never co
 | `JARVIS_DEVICE_ID` | no | `<hostname>-<os>` | Stable device identifier. |
 | `JARVIS_DEVICE_NAME` | no | `<hostname> (<OS>)` | Display name. |
 | `JARVIS_AGENT_WORK_DIR` | no | `~/Projects` | Working directory for project tasks. |
+| `JARVIS_AGENT_STATE_DIR` | no | `~/.local/state/jarvis` | Where the agent records running task processes, so a restarted agent can still stop them. |
 
 ### Dev CLI (`main.py`)
 

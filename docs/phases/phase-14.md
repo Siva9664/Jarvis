@@ -68,6 +68,79 @@ to this on 2026-12-09.
 - Sessions are absolute (12 h), with no sliding renewal.
 - The CONFIRM_PIN check (Phase 13 follow-up, PR #2) is not on `main` yet, so this branch does not include it.
 
+## Milestone 2 — device-confirmed per-task Stop (branch `feat/device-confirmed-cancellation`)
+
+Base: `b9c31bc` (owner auth; not yet on `main`).
+
+### Starting point (traced)
+
+- The dashboard had no Stop button. The store's `cancelTask` set the task to CANCELLED locally.
+- `POST /api/tasks/{id}/cancel` only wrote CANCELLED to SQLite. Nothing reached the device.
+- `handle_agent_completion` overwrote any status, including a stopped one, and accepted results from any device.
+- The agent ran shell tasks with a blocking `subprocess.run` inside its event loop, so it could not even
+  receive a stop (or send heartbeats) while a command ran. Nothing tracked running work by task ID, and
+  `active_workloads` counted pending approvals.
+- Task types: `run_shell_command` is a subprocess and can be stopped. Every shell task first waits for
+  approval. `run_and_fix_project` (LLM calls, file edits, nested commands) cannot be interrupted safely.
+
+### Design
+
+- **Protocol** (`shared/protocols.py`): `task.cancel {task_id, cancel_id}` from hub to agent, and
+  `task.cancel_ack {task_id, cancel_id, outcome, detail, pids, success?, result?, error?}` back.
+  The outcomes are `shared.constants.CancelOutcome`.
+- **States**: `CANCELLING` ("Stopping…") and `CANCEL_UNCONFIRMED` ("Stop unconfirmed") are new.
+  `CANCELLED` ("Stopped") is set only after the device confirms, or when the task never reached a device.
+- **Hub** (`TaskService.request_cancel`):
+  - Saves the stop (`cancel_requested_at`, status) before sending it, and rejects pending approvals.
+  - Transitions are compare-and-set (`DBManager.transition_task`), so a stop, a completion and duplicate
+    messages cannot overwrite each other. Terminal states never change.
+  - An acknowledgement or result counts only from `assigned_device_id`; anything else is audited as
+    `rejected_wrong_device`.
+  - The stop becomes unconfirmed on disconnect, or after 30 s without an acknowledgement (5 s sweep).
+  - On reconnect the hub re-sends pending stops and never re-dispatches the task.
+- **Agent** (`agent/jarvis_agent/core/task_runner.py`):
+  - `TaskTracker` holds work by task ID. Shell tasks are asyncio subprocesses with
+    `start_new_session=True`, and their output is streamed.
+  - A stop sends SIGTERM to the group and known descendants, allows 5 s, sends SIGKILL, and verifies exit
+    with psutil. It reports STOPPED only once everything has exited, otherwise KILL_FAILED.
+  - A stop during the approval wait ends the wait, and a late approval finds no waiter.
+  - Duplicate stops share one operation. A known task ID is never started twice.
+  - Recently finished results answer a stop that raced the finish (ALREADY_FINISHED).
+  - Running groups go to a state file, so a restarted agent can still stop them.
+  - Outgoing messages queue while offline and are flushed in order.
+- **Dashboard**:
+  - The Stop / Retry stop button is at least 44 px tall and full width on a phone, with one request at a time.
+  - Labels come from `services/taskStatus.ts`, and `task.updated` events carry the full task. A reload
+    shows the hub's state.
+  - Device cards show "Running tasks: N" from the agent's tracked count.
+
+### Tests
+
+- `tests/test_task_runner.py` (13, real processes):
+  - Normal stop, child processes, a child that ignores SIGTERM (SIGKILL after grace), a child that left
+    the group (`setsid`).
+  - Repeated stops, finish-before-stop, unknown and uninterruptible runners, no double start.
+  - Stop during approval plus a late approval.
+  - The offline outbox, timeouts, and stopping a restarted agent's orphan processes.
+- `tests/test_task_cancel.py` (16, real uvicorn and WebSockets):
+  - Confirmed stop, owner/CSRF, idempotent repeats.
+  - Completion racing the stop, a result carried in the acknowledgement, a late completion after Stopped.
+  - Wrong device, an acknowledgement nobody asked for, an uninterruptible runner.
+  - Stop during approval with a 409 on a late approval, approval back to running.
+  - Offline device then reconnect (no rerun), lost contact, acknowledgement timeout, never dispatched,
+    terminal tasks unchanged.
+- `tests/test_cancel_end_to_end.py`: the real agent daemon, owner approval, `sleep 60` with a child,
+  Stop, both PIDs gone, the workload count going 1 → 0.
+
+### Limits
+
+- `run_and_fix_project` cannot be stopped mid-run; the UI says so (Stop unconfirmed) and it reports its real result.
+- Processes that daemonize and re-parent away before the stop (double fork outside the group) cannot be
+  found. Everything in the task's process group, and every descendant seen, is covered.
+- If the agent restarts, output of the earlier run is lost; the stop itself still works through the state file.
+- A shell task needs owner approval before it runs, and the dashboard has no approvals list yet, so the
+  acceptance test approves through `scripts/start_test_task.py`.
+
 ## Later milestones (not started)
 
 Device pairing (Ed25519 identities, one-time tokens, QR code and 6-digit code, 1 h JWT renewal, scopes, revoke).
