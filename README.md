@@ -226,11 +226,12 @@ agent can still find and stop processes it started before.
 
 1. Start the hub and dashboard as in "Phone access over Tailscale", and the agent on the EndeavourOS
    machine with `JARVIS_BRAIN_URL=https://<hub>.ts.net` and `JARVIS_BRAIN_WS_URL=wss://<hub>.ts.net/ws/agent`.
-2. On the phone, open `https://<hub>.ts.net/devices`, sign in, and note the agent's device ID
-   (it is the card's name unless `JARVIS_DEVICE_NAME` is set; `GET /api/devices` lists `device_id`).
-3. From any machine on the tailnet, start the harmless task. It asks for the owner password and
-   approves the task, which runs `sleep 60 & sleep 60; wait`:
+2. On the phone, open `https://<hub>.ts.net/devices` and sign in; the EndeavourOS card shows "online".
+3. From any machine on the tailnet (in this repo, with the venv active), list the device IDs, then start
+   the harmless task. The script asks for the owner password and approves the task, which runs
+   `sleep 60 & sleep 60; wait`:
    ```bash
+   python scripts/start_test_task.py --hub https://<hub>.ts.net             # lists device_id values
    python scripts/start_test_task.py --hub https://<hub>.ts.net --device <device_id>
    ```
 4. On the phone, open **Tasks**. The new task shows **Running**, and **Devices** shows "Running tasks: 1".

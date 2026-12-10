@@ -23,7 +23,7 @@ COMMAND = "sleep 60 & sleep 60; wait"  # a shell with a child: both must be gone
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--hub", required=True, help="hub URL, e.g. https://jarvis-hub.tail1234.ts.net")
-    parser.add_argument("--device", required=True, help="device_id of the agent to run on")
+    parser.add_argument("--device", help="device_id of the agent to run on (omit to list devices)")
     parser.add_argument("--username", default="owner")
     parser.add_argument("--password-stdin", action="store_true")
     parser.add_argument("--origin", help="Origin header to send (default: the hub URL)")
@@ -39,6 +39,11 @@ def main() -> int:
     headers = {"X-CSRF-Token": login.json()["csrf_token"]}
     if not hub.startswith("https://"):  # Secure cookie is not sent over plain http: pass it explicitly
         headers["cookie"] = f"jarvis_session={login.cookies['jarvis_session']}"
+
+    if not args.device:
+        for dev in http.get("/api/devices", headers=headers).json():
+            print(f"{dev['device_id']}\t{dev['name']}\t{dev['status']}\tconnected={dev['ws_connected']}")
+        return 0
 
     task = http.post("/api/tasks", headers=headers, json={
         "title": "Acceptance test: sleep 60", "command": COMMAND, "target_device_id": args.device,
