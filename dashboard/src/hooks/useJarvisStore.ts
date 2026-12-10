@@ -22,7 +22,7 @@ export interface JarvisStore {
   refreshFacts: () => void
   refreshOllama: () => void
   createTask: (payload: Parameters<typeof api.createTask>[0]) => Promise<Task>
-  cancelTask: (id: string) => Promise<void>
+  cancelTask: (id: string) => Promise<Task>
   resolveApproval: (id: string, approved: boolean) => Promise<void>
   saveFact: (key: string, value: string, category?: string) => Promise<void>
   chat: (message: string) => Promise<string>
@@ -66,7 +66,10 @@ export function useJarvisStore(): JarvisStore {
           setDeviceMetrics(prev => ({ ...prev, [msg.device_id]: msg.metrics }))
           break
         case 'task.created':
-          setTasks(prev => [msg.task, ...prev])
+          setTasks(prev => [msg.task, ...prev.filter(t => t.task_id !== msg.task.task_id)])
+          break
+        case 'task.updated':
+          if (msg.task) setTasks(prev => prev.map(t => (t.task_id === msg.task.task_id ? msg.task : t)))
           break
         case 'task.output_stream':
           setTaskLogs(prev => ({
@@ -122,8 +125,10 @@ export function useJarvisStore(): JarvisStore {
   }, [])
 
   const cancelTask = useCallback(async (id: string) => {
-    await api.cancelTask(id)
-    setTasks(prev => prev.map(t => t.task_id === id ? { ...t, status: 'CANCELLED' } : t))
+    // No optimistic "Stopped": show what the hub reports (Stopping… until the device confirms).
+    const task = await api.cancelTask(id)
+    setTasks(prev => prev.map(t => (t.task_id === id ? task : t)))
+    return task
   }, [])
 
   const resolveApproval = useCallback(async (id: string, approved: boolean) => {

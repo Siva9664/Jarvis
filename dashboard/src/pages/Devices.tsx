@@ -4,7 +4,7 @@ import { useJarvisStore } from '../hooks/useJarvisStore'
 import DeviceCard from '../components/DeviceCard'
 
 export default function Devices() {
-  const { devices, refreshDevices, wsConnected } = useJarvisStore()
+  const { devices, refreshDevices, wsConnected, deviceMetrics } = useJarvisStore()
 
   useEffect(() => {
     refreshDevices()
@@ -18,7 +18,7 @@ export default function Devices() {
       </header>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {devices.map(d => (
-          <DeviceCard key={d.device_id} device={d} />
+          <DeviceCard key={d.device_id} device={d} metrics={deviceMetrics[d.device_id]} />
         ))}
       </div>
     </div>

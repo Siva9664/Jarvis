@@ -71,6 +71,10 @@ export interface Task {
   created_at: string
   updated_at: string
   completed_at?: string
+  // Per-task stop (see services/taskStatus.ts for how these are shown)
+  cancel_requested_at?: string | null
+  cancel_outcome?: string | null
+  cancel_detail?: string | null
 }
 
 export interface Approval {
@@ -191,7 +195,8 @@ export const api = {
     project_path?: string
     command?: string
   }) => apiPost<Task>('/api/tasks', payload),
-  cancelTask: (id: string) => apiPost<{ success: boolean }>(`/api/tasks/${id}/cancel`, {}),
+  /** Request a stop. Returns the task: CANCELLING until the device confirms. */
+  cancelTask: (id: string) => apiPost<Task>(`/api/tasks/${id}/cancel`, {}),
 
   // Approvals
   listPendingApprovals: () => apiGet<Approval[]>('/api/approvals/pending'),
@@ -219,6 +224,7 @@ export type WSMessage =
   | { type: 'device.status_changed'; device_id: string; status: string }
   | { type: 'device.telemetry'; device_id: string; metrics: DeviceMetrics }
   | { type: 'task.created'; task: Task }
+  | { type: 'task.updated'; task: Task }
   | { type: 'task.dispatched'; task_id: string; device_id: string; reasoning: string }
   | { type: 'task.output_stream'; task_id: string; stream: string; content: string; device_id: string }
   | { type: 'task.completed'; task_id: string; status: string; result: unknown }

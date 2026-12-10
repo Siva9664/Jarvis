@@ -88,6 +88,13 @@ export default function DeviceCard({ device, metrics, onClick }: DeviceCardProps
         </span>
       </div>
 
+      {/* Work the agent is tracking right now (running or waiting for approval), from its heartbeat. */}
+      {metrics && isOnline && (
+        <p className="text-xs text-gray-400 mb-1" data-testid="device-workloads">
+          Running tasks: <span className="text-gray-200 font-medium">{metrics.active_workloads}</span>
+        </p>
+      )}
+
       {/* Live Metrics */}
       {metrics && isOnline && (
         <div className="space-y-2 mt-3 pt-3 border-t border-gray-800">
