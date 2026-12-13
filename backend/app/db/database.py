@@ -87,7 +87,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     expires_at TIMESTAMP NOT NULL,
     resolved_at TIMESTAMP,
     operation_hash TEXT,
-    policy_version TEXT
+    policy_version TEXT,
+    risk_level TEXT
 );
 
 -- Facts & User Memory
@@ -166,6 +167,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
     );
 """
 
+# (table, column, declaration) added to existing databases by Database._migrate.
+MIGRATION_COLUMNS = [
+    ("approvals", "risk_level", "TEXT"),
+]
+
 class Database:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = db_path or get_config().db_path
@@ -180,7 +186,16 @@ class Database:
     def _init_db(self):
         with self.get_connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate(conn)
             conn.commit()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after a table was first created (idempotent)."""
+        for table, column, decl in MIGRATION_COLUMNS:
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 _db_instance = None
 

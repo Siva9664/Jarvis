@@ -62,6 +62,12 @@ class GuiActionOperation(AgentActionOperation):
 class AdminOperation(AgentActionOperation):
     operation: Literal["admin_op"] = "admin_op"
 
+class HomeLockOperation(AgentActionOperation):
+    operation: Literal["home_lock"] = "home_lock"
+
+class HomeCameraOperation(AgentActionOperation):
+    operation: Literal["home_camera"] = "home_camera"
+
 # Mapping of operation name to model class – used by the engine to validate payloads
 OPERATION_MODEL_MAP: Dict[str, Any] = {
     "read_info": ReadInfoOperation,
@@ -74,6 +80,8 @@ OPERATION_MODEL_MAP: Dict[str, Any] = {
     "project_run": ProjectRunOperation,
     "gui_action": GuiActionOperation,
     "admin_op": AdminOperation,
+    "home_lock": HomeLockOperation,
+    "home_camera": HomeCameraOperation,
 }
 
 class PolicyDecision(BaseModel):

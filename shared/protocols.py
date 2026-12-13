@@ -91,6 +91,8 @@ class ApprovalResolution(BaseModel):
     approval_id: str
     approved: bool
     reason: Optional[str] = None
+    # Required to approve a CONFIRM_PIN action; ignored otherwise.
+    pin: Optional[str] = None
 
 # --- Chat & Interaction ---
 class ChatMessage(BaseModel):

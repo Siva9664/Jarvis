@@ -52,9 +52,22 @@ def test_unknown_operation_raises():
         evaluate(_op("nonexistent_op"))
 
 
-def test_pin_stub_fails_closed():
+def test_pin_stub_fails_closed(monkeypatch):
+    monkeypatch.delenv(pin.DEV_PIN_ENV, raising=False)
     assert pin.verify_pin("user1", "1234") is False
     assert pin.verify_pin("user1", "") is False
+
+
+def test_pin_stub_accepts_dev_pin_from_env(monkeypatch):
+    monkeypatch.setenv(pin.DEV_PIN_ENV, "2468")
+    assert pin.verify_pin("user1", "2468") is True
+    assert pin.verify_pin("user1", "1357") is False
+
+
+def test_home_lock_and_camera_require_pin():
+    for op in ("home_lock", "home_camera"):
+        decision = evaluate(_op(op, arguments={"entity_id": "lock.front"}))
+        assert decision.risk_level is RiskLevel.CONFIRM_PIN
 
 
 def test_pin_verifier_is_pluggable():

@@ -34,7 +34,8 @@ async def _reject_challenge(
 
     Best effort: store the approval as REJECTED and audit it (a DB failure here,
     e.g. an unknown task_id, is logged, not raised), then tell the agent with a
-    structured error plus a negative `approval.resolved` so its waiting task ends.
+    structured `approval.rejected` message so its waiting task ends; dashboards get
+    a negative `approval.resolved`.
     """
     appr_id = data.get("approval_id")
     task_id = data.get("task_id")
@@ -64,15 +65,15 @@ async def _reject_challenge(
         logger.exception("Could not audit rejected approval %s", appr_id)
 
     await websocket.send_text(json.dumps({
-        "type": "error",
-        "code": code,
+        "type": "approval.rejected",
         "approval_id": appr_id,
         "task_id": task_id,
-        "message": reason,
+        "code": code,
+        "reason": reason,
     }))
-    resolved = {"type": "approval.resolved", "approval_id": appr_id, "approved": False, "reason": reason}
-    await websocket.send_text(json.dumps(resolved))
-    await conn_mgr.broadcast_to_clients(resolved)
+    await conn_mgr.broadcast_to_clients(
+        {"type": "approval.resolved", "approval_id": appr_id, "approved": False, "reason": reason}
+    )
 
 
 async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data: dict) -> None:
@@ -121,6 +122,7 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
             diff,
             operation_hash=decision.operation_hash,
             policy_version=decision.policy_version,
+            risk_level=decision.risk_level.value,
         )
     except Exception as exc:
         await _reject_challenge(
