@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.jarvis_agent.memory.personal import get_personal_memory
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
 
@@ -137,6 +138,10 @@ def list_directory(directory_path: str = ".") -> List[Dict[str, Any]]:
 )
 def remember_fact(key: str, value: str, category: str = "general") -> str:
     memory.set_fact(key=key, value=value, category=category)
+    # Also index it for semantic retrieval; a known key is treated as a correction.
+    kind = "preference" if category.startswith("pref") else "semantic"
+    get_personal_memory().add(f"{key}: {value}", kind=kind, source="user", key=f"fact.{key}",
+                              provenance={"tool": "remember_fact", "category": category})
     return f"Saved to long-term memory: [{category}] {key} -> {value}"
 
 
@@ -149,4 +154,6 @@ def recall_facts(query: str = "") -> Dict[str, Any]:
     if not query:
         return {"all_facts": memory.get_all_facts()}
     matches = memory.search_facts(query)
-    return {"matches": matches}
+    related = [{"content": h.content, "kind": h.kind, "score": round(h.score, 4)}
+               for h in get_personal_memory().search(query, limit=5)]
+    return {"matches": matches, "related_memories": related}

@@ -5,10 +5,16 @@ Stores conversational sessions, structured user preferences/facts, and task hist
 
 import json
 import sqlite3
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from agent.jarvis_agent.core.settings import get_settings
+from intelligence.memory.scrub import scrub_secrets
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class SQLiteMemory:
@@ -17,10 +23,13 @@ class SQLiteMemory:
         self.db_path = db_path or settings.db_path
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+    @contextmanager
+    def _get_connection(self) -> Iterator[sqlite3.Connection]:
+        """Commit on success, roll back on error, and always close the connection."""
+        conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
-        return conn
+        with closing(conn), conn:
+            yield conn
 
     def _init_db(self):
         with self._get_connection() as conn:
@@ -60,7 +69,6 @@ class SQLiteMemory:
                     finished_at TIMESTAMP
                 );
             """)
-            conn.commit()
 
     def add_message(
         self,
@@ -70,6 +78,7 @@ class SQLiteMemory:
         tool_calls: Optional[List[Dict[str, Any]]] = None,
     ):
         tool_calls_str = json.dumps(tool_calls) if tool_calls else None
+        content = scrub_secrets(content or "")
         with self._get_connection() as conn:
             conn.execute(
                 """
@@ -78,21 +87,21 @@ class SQLiteMemory:
                 """,
                 (session_id, role, content, tool_calls_str),
             )
-            conn.commit()
 
     def get_messages(self, session_id: str, limit: int = 30) -> List[Dict[str, Any]]:
+        """The latest `limit` messages of the session, oldest first."""
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 SELECT role, content, tool_calls, created_at
                 FROM messages
                 WHERE session_id = ?
-                ORDER BY id ASC
+                ORDER BY id DESC
                 LIMIT ?
                 """,
                 (session_id, limit),
             )
-            rows = cursor.fetchall()
+            rows = list(reversed(cursor.fetchall()))
             results = []
             for row in rows:
                 item = {
@@ -108,6 +117,7 @@ class SQLiteMemory:
             return results
 
     def set_fact(self, key: str, value: str, category: str = "general"):
+        value = scrub_secrets(value)
         with self._get_connection() as conn:
             conn.execute(
                 """
@@ -120,7 +130,6 @@ class SQLiteMemory:
                 """,
                 (key, value, category),
             )
-            conn.commit()
 
     def get_fact(self, key: str) -> Optional[str]:
         with self._get_connection() as conn:
@@ -138,11 +147,16 @@ class SQLiteMemory:
             cursor = conn.execute(
                 """
                 SELECT key, value, category FROM facts
-                WHERE key LIKE ? OR value LIKE ?
+                WHERE key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\'
                 """,
-                (f"%{keyword}%", f"%{keyword}%"),
+                (f"%{_escape_like(keyword)}%", f"%{_escape_like(keyword)}%"),
             )
             return [dict(row) for row in cursor.fetchall()]
+
+    def recent_messages(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
+        """`intelligence.core.ConversationStore`: user/assistant turns only, latest `limit`, oldest first."""
+        msgs = [m for m in self.get_messages(session_id, limit=limit * 3) if m["role"] in ("user", "assistant")]
+        return [{"role": m["role"], "content": m["content"]} for m in msgs if m["content"]][-limit:]
 
     def log_task(self, title: str, status: str, project_path: str = "", log: str = "") -> int:
         with self._get_connection() as conn:
@@ -153,5 +167,4 @@ class SQLiteMemory:
                 """,
                 (title, status, project_path, log),
             )
-            conn.commit()
             return cursor.lastrowid
