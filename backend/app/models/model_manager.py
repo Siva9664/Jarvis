@@ -1,78 +1,69 @@
 """
-Local AI Model Manager for Ollama integration.
-Discovers local models, tests availability, handles streaming, and dynamic fallbacks.
+Hub model manager: a thin layer over `intelligence.inference.InferenceRouter`.
+
+Fallback order is the active model, then *smaller* local models
+(JARVIS_FALLBACK_MODELS), never a larger one: if the main model timed out, a
+bigger one will not do better. Failures raise; they are never returned as if
+the assistant had said them.
 """
 
+import os
+import threading
 from typing import Any, Dict, List, Optional
 
-import requests
-
 from backend.app.core.config import get_config
+from intelligence.inference.base import ChatResult
+from intelligence.inference.router import InferenceRouter, ModelTarget, build_default_router
 
 
 class ModelManager:
-    def __init__(self):
+    def __init__(self, router: Optional[InferenceRouter] = None):
         self.config = get_config()
+        fallbacks = [m.strip() for m in os.getenv("JARVIS_FALLBACK_MODELS", "qwen3.5:2b,qwen3.5:0.8b").split(",")
+                     if m.strip()]
+        self.router = router or build_default_router(
+            self.config.ollama_url,
+            chat_models=[self.config.default_model] + [m for m in fallbacks if m != self.config.default_model],
+            reasoning_models=[self.config.reasoning_model],
+        )
+        self._lock = threading.Lock()
+
+    @property
+    def active_model(self) -> str:
+        return self.config.default_model
 
     def get_ollama_status(self) -> Dict[str, Any]:
-        try:
-            resp = requests.get(f"{self.config.ollama_url}/api/tags", timeout=5)
-            if resp.status_code == 200:
-                data = resp.json()
-                models = [m.get("name") for m in data.get("models", [])]
-                return {
-                    "online": True,
-                    "url": self.config.ollama_url,
-                    "active_model": self.config.default_model,
-                    "available_models": models,
-                }
-        except Exception as e:
-            return {
-                "online": False,
-                "url": self.config.ollama_url,
-                "error": str(e),
-                "active_model": self.config.default_model,
-                "available_models": [],
-            }
-        return {"online": False, "available_models": []}
+        status = self.router.status()
+        ollama = status["backends"].get("ollama", {})
+        return {
+            "online": bool(ollama.get("online")),
+            "url": self.config.ollama_url,
+            "active_model": self.active_model,
+            "available_models": ollama.get("models", []),
+            "routes": status["routes"],
+            "backends": status["backends"],
+        }
 
     def list_models(self) -> List[str]:
-        status = self.get_ollama_status()
-        return status.get("available_models", [])
+        self.router.invalidate()
+        return self.get_ollama_status()["available_models"]
 
-    def chat_complete(
-        self,
-        messages: List[Dict[str, Any]],
-        model: Optional[str] = None,
-        tools: Optional[List[Dict[str, Any]]] = None,
-        temperature: float = 0.2,
-    ) -> Dict[str, Any]:
-        target_model = model or self.config.default_model
-        payload = {
-            "model": target_model,
-            "messages": messages,
-            "stream": False,
-            "options": {"temperature": temperature},
-        }
-        if tools:
-            payload["tools"] = tools
+    def set_active_model(self, model: str) -> None:
+        """Dynamic switching: the chosen model leads; previous chat targets stay as fallbacks."""
+        with self._lock:
+            self.config.default_model = model
+            rest = [t for t in self.router.routes.get("chat", []) if t.model != model]
+            route = [ModelTarget("ollama", model)] + rest
+            self.router.set_route("chat", route)
+            self.router.set_route("tools", route)
 
-        try:
-            resp = requests.post(f"{self.config.ollama_url}/api/chat", json=payload, timeout=self.config.timeout_seconds)
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
-            # Fallback to secondary model if configured
-            if target_model != self.config.reasoning_model:
-                try:
-                    payload["model"] = self.config.reasoning_model
-                    resp = requests.post(f"{self.config.ollama_url}/api/chat", json=payload, timeout=self.config.timeout_seconds)
-                    return resp.json()
-                except Exception:
-                    pass
-            return {"error": str(e), "message": {"role": "assistant", "content": f"Ollama Error: {str(e)}"}}
+    def chat(self, messages: List[Dict[str, Any]], task: str = "chat",
+             tools: Optional[List[Dict[str, Any]]] = None) -> ChatResult:
+        return self.router.chat(messages, task=task, tools=tools, options={"temperature": 0.2})
+
 
 _model_manager = None
+
 
 def get_model_manager() -> ModelManager:
     global _model_manager

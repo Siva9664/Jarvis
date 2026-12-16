@@ -23,6 +23,7 @@ except ConfigError as exc:
     raise
 
 from backend.app.api.approvals import router as approvals_router  # noqa: E402
+from backend.app.api.auth import router as auth_router  # noqa: E402
 from backend.app.api.chat import router as chat_router  # noqa: E402
 from backend.app.api.devices import router as devices_router  # noqa: E402
 from backend.app.api.memory import router as memory_router  # noqa: E402
@@ -73,6 +74,7 @@ app.add_middleware(
 )
 
 # Include Routers
+app.include_router(auth_router)
 app.include_router(devices_router)
 app.include_router(tasks_router)
 app.include_router(approvals_router)

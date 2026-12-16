@@ -1,12 +1,14 @@
-"""PIN check for CONFIRM_PIN actions — interface only.
+"""PIN check for CONFIRM_PIN approvals.
 
-A CONFIRM_PIN approval must pass `verify_pin()` in addition to the user's tap.
-The real verifier (hashed PIN in the hub DB, rate limiting, lockout) is not
-built yet; until then the stub fails closed, so CONFIRM_PIN actions cannot be
-approved. Install a real verifier with `set_pin_verifier()`.
+A CONFIRM_PIN approval must pass `verify_pin()` in addition to the owner's tap.
+The default verifier checks `JARVIS_OWNER_PIN_HASH` (scrypt, see
+`security.pin`) with per-user rate limiting and lockout. With no hash
+configured, every PIN is rejected (fail closed).
 """
 
-from typing import Protocol
+from typing import Optional, Protocol
+
+from security.pin import HashedPinVerifier
 
 
 class PinVerifier(Protocol):
@@ -16,20 +18,26 @@ class PinVerifier(Protocol):
 
 
 class StubPinVerifier:
-    """Placeholder: rejects every PIN (fail closed)."""
+    """Rejects every PIN (fail closed)."""
 
     def verify(self, user_id: str, pin: str) -> bool:
         return False
 
 
-_verifier: PinVerifier = StubPinVerifier()
+_verifier: Optional[PinVerifier] = None
 
 
 def get_pin_verifier() -> PinVerifier:
+    global _verifier
+    if _verifier is None:
+        from backend.app.core.config import get_config
+
+        _verifier = HashedPinVerifier(get_config().owner_pin_hash)
     return _verifier
 
 
-def set_pin_verifier(verifier: PinVerifier) -> None:
+def set_pin_verifier(verifier: Optional[PinVerifier]) -> None:
+    """Install a verifier; None re-reads the configured hash on next use."""
     global _verifier
     _verifier = verifier
 
@@ -37,4 +45,4 @@ def set_pin_verifier(verifier: PinVerifier) -> None:
 def verify_pin(user_id: str, pin: str) -> bool:
     if not pin:
         return False
-    return _verifier.verify(user_id, pin)
+    return get_pin_verifier().verify(user_id, pin)

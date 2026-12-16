@@ -4,6 +4,7 @@ Enables WAL mode and foreign keys for high-concurrency async operations.
 """
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
@@ -178,9 +179,24 @@ class Database:
         return conn
 
     def _init_db(self):
-        with self.get_connection() as conn:
+        with closing(self.get_connection()) as conn, conn:
             conn.executescript(SCHEMA_SQL)
-            conn.commit()
+            _add_missing_columns(conn)
+
+# Columns added after the first release. CREATE TABLE IF NOT EXISTS does not
+# alter existing hub databases, so add them in place (idempotent).
+MIGRATION_COLUMNS = {
+    "approvals": {"risk_level": "TEXT", "tool_name": "TEXT"},
+    "devices": {"public_key": "TEXT"},
+}
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in MIGRATION_COLUMNS.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 _db_instance = None
 

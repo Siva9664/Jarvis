@@ -25,6 +25,11 @@ class DeviceRegistrationRequest(BaseModel):
     disk_free_gb: float
     capabilities: List[str] = Field(default_factory=list)
     cluster_secret: str
+    # Proof of key possession (security.identity). Optional for legacy agents;
+    # once a device id is bound to a key, it is required.
+    public_key: Optional[str] = None
+    signature: Optional[str] = None
+    signed_at: Optional[float] = None
 
 class DeviceRegistrationResponse(BaseModel):
     success: bool
@@ -88,9 +93,15 @@ class ApprovalChallenge(BaseModel):
     expires_in_seconds: int = 300
 
 class ApprovalResolution(BaseModel):
-    approval_id: str
+    approval_id: Optional[str] = None  # the URL path is authoritative
     approved: bool
     reason: Optional[str] = None
+    pin: Optional[str] = None  # required to approve CONFIRM_PIN actions
+
+
+class ClientTokenRequest(BaseModel):
+    cluster_secret: str
+    client_name: str = Field(default="dashboard", min_length=1, max_length=64)
 
 # --- Chat & Interaction ---
 class ChatMessage(BaseModel):

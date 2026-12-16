@@ -1,37 +1,57 @@
 """
-Live Device Connection Registry and WebSocket Manager.
-Tracks active WebSocket connections from Device Agents, Web Dashboard, and Android app.
+Live connection registry for device agents and owner clients (dashboard / phone).
 """
 
 import json
+import logging
 from typing import Any, Dict, Set
 
 from fastapi import WebSocket
 
-from backend.app.db.models import DBManager
+logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
     def __init__(self):
         # device_id -> WebSocket connection
         self.active_agents: Dict[str, WebSocket] = {}
-        # Set of active dashboard/mobile client WebSockets
         self.active_clients: Set[WebSocket] = set()
-        self.db = DBManager()
+        # Set by /api/tasks/emergency-stop; new tasks are refused while True.
+        self.emergency_stopped = False
 
     async def register_agent_socket(self, device_id: str, websocket: WebSocket):
         await websocket.accept()
+        previous = self.active_agents.get(device_id)
         self.active_agents[device_id] = websocket
-        # Notify dashboard clients that device is online
-        await self.broadcast_to_clients({
-            "type": "device.status_changed",
-            "device_id": device_id,
-            "status": "online",
-        })
+        if previous is not None and previous is not websocket:
+            # A reconnect replaces the old socket; close it so it cannot keep sending.
+            try:
+                await previous.close(code=4000)
+            except Exception:
+                pass
+        await self.broadcast_to_clients({"type": "device.status_changed", "device_id": device_id, "status": "online"})
+        if self.emergency_stopped:
+            await self.send_to_agent(device_id, {"type": "agent.emergency_stop"})
 
-    def unregister_agent_socket(self, device_id: str):
-        if device_id in self.active_agents:
-            del self.active_agents[device_id]
+    def unregister_agent_socket(self, device_id: str, websocket: WebSocket = None) -> bool:
+        """Remove the agent's socket. With `websocket`, only if it is still the current one.
+
+        Returns True if a socket was removed. This stops a stale socket's
+        disconnect handler from dropping the device's newer connection.
+        """
+        current = self.active_agents.get(device_id)
+        if current is None or (websocket is not None and current is not websocket):
+            return False
+        del self.active_agents[device_id]
+        return True
+
+    async def disconnect_agent(self, device_id: str, reason: str = "") -> None:
+        ws = self.active_agents.pop(device_id, None)
+        if ws is not None:
+            try:
+                await ws.close(code=1008, reason=reason[:120])
+            except Exception:
+                pass
 
     async def register_client_socket(self, websocket: WebSocket):
         await websocket.accept()
@@ -41,7 +61,6 @@ class ConnectionManager:
         self.active_clients.discard(websocket)
 
     async def send_to_agent(self, device_id: str, message: Dict[str, Any]) -> bool:
-        """Sends a task or command payload to a specific connected agent."""
         ws = self.active_agents.get(device_id)
         if not ws:
             return False
@@ -49,14 +68,20 @@ class ConnectionManager:
             await ws.send_text(json.dumps(message))
             return True
         except Exception:
-            self.unregister_agent_socket(device_id)
+            self.unregister_agent_socket(device_id, ws)
             return False
 
+    async def broadcast_to_agents(self, message: Dict[str, Any]) -> int:
+        sent = 0
+        for device_id in list(self.active_agents):
+            if await self.send_to_agent(device_id, message):
+                sent += 1
+        return sent
+
     async def broadcast_to_clients(self, message: Dict[str, Any]):
-        """Broadcasts event (e.g. log stream, approval challenge, status change) to all dashboards/mobiles."""
         payload = json.dumps(message)
         stale = set()
-        for client in self.active_clients:
+        for client in list(self.active_clients):
             try:
                 await client.send_text(payload)
             except Exception:
@@ -67,7 +92,9 @@ class ConnectionManager:
     def is_agent_connected(self, device_id: str) -> bool:
         return device_id in self.active_agents
 
+
 _connection_manager = None
+
 
 def get_connection_manager() -> ConnectionManager:
     global _connection_manager

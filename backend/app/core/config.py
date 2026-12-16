@@ -40,6 +40,11 @@ class BrainConfig(BaseModel):
     cluster_secret: str
     jwt_secret: str
     token_expiry_hours: int = 72
+    # Client (dashboard / phone) tokens are shorter-lived than agent tokens.
+    client_token_expiry_hours: int = Field(default_factory=lambda: int(os.getenv("JARVIS_CLIENT_TOKEN_HOURS", "12")))
+    # scrypt hash of the owner's PIN for CONFIRM_PIN approvals (python -m security.pin).
+    # Unset means CONFIRM_PIN actions can never be approved (fail closed).
+    owner_pin_hash: Optional[str] = Field(default_factory=lambda: os.getenv("JARVIS_OWNER_PIN_HASH") or None)
 
     # Storage
     data_dir: Path = Field(default_factory=lambda: Path(os.getenv("JARVIS_DATA_DIR", Path.home() / ".jarvis_central")))
