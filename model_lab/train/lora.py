@@ -27,14 +27,14 @@ logger = logging.getLogger("model_lab.train")
 
 def _encode_split(tokenizer, path: Path, seq_len: int) -> tuple[List[Encoded], Dict[str, int]]:
     out: List[Encoded] = []
-    stats = {"examples": 0, "skipped": 0, "fallback_mask": 0, "truncated": 0, "tokens": 0, "trained_tokens": 0}
+    stats = {"examples": 0, "skipped": 0, "marker_mask": 0, "truncated": 0, "tokens": 0, "trained_tokens": 0}
     for ex in load_jsonl(path):
         stats["examples"] += 1
         enc = encode(tokenizer, ex, seq_len)
         if enc is None:
             stats["skipped"] += 1
             continue
-        stats["fallback_mask"] += enc.fallback_mask
+        stats["marker_mask"] += enc.marker_mask
         stats["truncated"] += enc.truncated
         stats["tokens"] += len(enc.input_ids)
         stats["trained_tokens"] += sum(1 for x in enc.labels if x != IGNORE)

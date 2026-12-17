@@ -267,3 +267,45 @@ def test_teacher_control_tokens_and_unreviewed_paraphrases_are_kept_out(tmp):
               kind="distilled_verified", verified_by="slot", needs_review=True)
     manifest = build([para], tmp, "t", "v1")
     assert manifest["kept"] == 0 and manifest["rejected"] == 1
+
+
+# --- loss masking ---------------------------------------------------------------------------
+
+def test_marker_spans_cover_only_assistant_turns():
+    from model_lab.train.render import _marker_spans, _strip_empty_think
+
+    full = ("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<tool_call>x</tool_call><|im_end|>\n"
+            "<|im_start|>user\n<tool_response>\nsecret result\n</tool_response><|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\nDone.<|im_end|>\n")
+    spans = _strip_empty_think(full, _marker_spans(full, 2))
+    trained = [full[a:b] for a, b in spans]
+    assert trained == ["<tool_call>x</tool_call><|im_end|>", "Done.<|im_end|>"]
+    assert not any("secret result" in t for t in trained)
+    assert _marker_spans(full, 3) is None  # turn count mismatch -> refuse, never guess
+
+
+def _local_tokenizer(name):
+    from model_lab import lab_dir
+
+    path = lab_dir() / "hf" / name
+    if not (path / "tokenizer_config.json").exists():
+        pytest.skip(f"{name} tokenizer not downloaded")
+    transformers = pytest.importorskip("transformers")
+    return transformers.AutoTokenizer.from_pretrained(path)
+
+
+@pytest.mark.parametrize("name", ["Qwen__Qwen3-0.6B", "HuggingFaceTB__SmolLM2-135M-Instruct"])
+def test_real_template_masks_tool_results_out(name):
+    from model_lab.train.render import IGNORE, encode
+
+    tok = _local_tokenizer(name)
+    exs = [e for e in generate(per_family=5, seed=1) if any(m["role"] == "tool" for m in e.messages)]
+    assert exs
+    for ex in exs:
+        enc = encode(tok, ex, 4096)
+        assert enc is not None
+        trained = tok.decode([i for i, lbl in zip(enc.input_ids, enc.labels, strict=True) if lbl != IGNORE])
+        assert "<tool_response>" not in trained and "<think>" not in trained
+        for m in ex.messages:
+            if m["role"] == "tool" and len(m["content"]) > 20:
+                assert m["content"] not in trained

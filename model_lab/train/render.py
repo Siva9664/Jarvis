@@ -7,10 +7,13 @@ Templates without tool support get Hermes-style text instead
 parses at runtime.
 
 Loss masking: each assistant turn's character span is found by rendering the
-conversation up to that turn (with the generation prompt) and through it; the
-span is mapped to tokens with the fast tokenizer's offsets. If a template
-rewrites history so prefixes do not line up, the example falls back to
-"everything after the first user turn" and is counted, never silently wrong.
+conversation up to that turn (with the generation prompt) and through it. Templates
+that render a turn differently once later turns follow (Qwen3 drops the empty
+think block from earlier turns) are instead masked from the assistant header to
+the end-of-turn marker, and the count of turns must match. An empty
+`<think></think>` block is never trained. Spans are mapped to tokens with the
+fast tokenizer's offsets. An example that cannot be masked exactly is skipped,
+never trained with a guessed mask.
 """
 
 from __future__ import annotations
@@ -88,15 +91,23 @@ def _common_prefix_len(a: str, b: str) -> int:
 class Encoded:
     input_ids: List[int]
     labels: List[int]
-    fallback_mask: bool
+    marker_mask: bool  # True = spans found from turn markers (template is not prefix-stable)
     truncated: bool
 
 
-def encode(tokenizer, ex: Example, seq_len: int) -> Optional[Encoded]:
-    messages, tools = prepare_messages(tokenizer, ex)
-    full = _render(tokenizer, messages, tools, add_generation_prompt=False)
+# (assistant turn header, end-of-turn marker) per template family.
+TURN_MARKERS = [
+    ("<|im_start|>assistant\n", "<|im_end|>"),  # ChatML: Qwen, SmolLM
+    ("<start_of_turn>model\n", "<end_of_turn>"),  # Gemma
+    ("<|start_header_id|>assistant<|end_header_id|>\n\n", "<|eot_id|>"),  # Llama 3
+]
+_EMPTY_THINK = ("<think>\n\n</think>\n\n", "<think>\n</think>\n\n", "<think></think>")
+
+
+def _prefix_spans(tokenizer, messages, tools, full: str) -> Optional[List[Tuple[int, int]]]:
+    """Spans by rendering up to / through each assistant turn. Fails on templates that
+    render a turn differently when it is the last message (e.g. Qwen3's empty think block)."""
     spans: List[Tuple[int, int]] = []
-    fallback = False
     for k, m in enumerate(messages):
         if m["role"] != "assistant":
             continue
@@ -104,19 +115,58 @@ def encode(tokenizer, ex: Example, seq_len: int) -> Optional[Encoded]:
         prompt = _render(tokenizer, messages[:k], tools, add_generation_prompt=True)
         through = _render(tokenizer, messages[:k + 1], tools, add_generation_prompt=False)
         if not full.startswith(through) or not through.startswith(history):
-            fallback = True
-            break
-        # The generation prompt may differ from the rendered turn (e.g. an empty <think>
-        # block): the answer starts where they diverge, never inside the history.
+            return None
         start = _common_prefix_len(prompt, through)
         if start < len(history) or start >= len(through):
-            fallback = True
-            break
+            return None
         spans.append((start, len(through)))
-    if fallback:
-        first_user = next(i for i, m in enumerate(messages) if m["role"] == "user")
-        start = len(_render(tokenizer, messages[:first_user + 1], tools, add_generation_prompt=True))
-        spans = [(start, len(full))]
+    return spans
+
+
+def _marker_spans(full: str, n_assistant: int) -> Optional[List[Tuple[int, int]]]:
+    """Spans from the template's assistant header to its end-of-turn marker (inclusive)."""
+    for header, end in TURN_MARKERS:
+        spans: List[Tuple[int, int]] = []
+        pos = 0
+        while True:
+            i = full.find(header, pos)
+            if i < 0:
+                break
+            start = i + len(header)
+            j = full.find(end, start)
+            if j < 0:
+                return None
+            spans.append((start, j + len(end)))
+            pos = j + len(end)
+        if spans:
+            return spans if len(spans) == n_assistant else None
+    return None
+
+
+def _strip_empty_think(full: str, spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    out = []
+    for a, b in spans:
+        for think in _EMPTY_THINK:
+            if full.startswith(think, a):
+                a += len(think)
+                break
+        out.append((a, b))
+    return out
+
+
+def encode(tokenizer, ex: Example, seq_len: int) -> Optional[Encoded]:
+    """Token ids + labels with loss only on assistant turns. None if the example cannot be
+    masked exactly (it is skipped, never trained with a guessed mask) or has nothing to learn."""
+    messages, tools = prepare_messages(tokenizer, ex)
+    full = _render(tokenizer, messages, tools, add_generation_prompt=False)
+    n_assistant = sum(1 for m in messages if m["role"] == "assistant")
+    spans = _prefix_spans(tokenizer, messages, tools, full)
+    used_markers = spans is None
+    if spans is None:
+        spans = _marker_spans(full, n_assistant)
+    if spans is None:
+        return None
+    spans = _strip_empty_think(full, spans)
 
     enc = tokenizer(full, add_special_tokens=False, return_offsets_mapping=True)
     ids, offsets = enc["input_ids"], enc["offset_mapping"]
@@ -128,5 +178,5 @@ def encode(tokenizer, ex: Example, seq_len: int) -> Optional[Encoded]:
     if truncated:
         ids, labels = ids[:seq_len], labels[:seq_len]
     if all(lbl == IGNORE for lbl in labels):
-        return None  # nothing to learn within the window
-    return Encoded(ids, labels, fallback, truncated)
+        return None
+    return Encoded(ids, labels, used_markers, truncated)
