@@ -58,14 +58,16 @@ def _local_ip() -> str:
 
 
 class DeviceAgentDaemon:
-    def __init__(self, config: Optional[AgentConfig] = None, identity: Optional[DeviceIdentity] = None):
+    def __init__(self, config: Optional[AgentConfig] = None, identity: Optional[DeviceIdentity] = None,
+                 executor: Optional[TaskExecutor] = None):
         self.config = config or get_agent_config()
         self.adapter: BaseOSAdapter = self._detect_adapter()
         key_dir = Path(os.getenv("JARVIS_KEY_DIR", Path.home() / ".config" / "jarvis" / "keys"))
         self.identity = identity or DeviceIdentity.load_or_create(key_dir, self.config.device_name)
         self.auth_token: Optional[str] = None
         self.running = False
-        self.executor = TaskExecutor(work_dir=self.config.work_dir)
+        # Shared with the peer mesh when run inside jarvis-node, so dedupe, approvals and e-stop are one state.
+        self.executor = executor or TaskExecutor(work_dir=self.config.work_dir)
 
     # The executor owns task state; these keep the daemon's public surface stable.
     @property

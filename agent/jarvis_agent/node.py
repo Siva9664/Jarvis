@@ -51,7 +51,7 @@ def default_data_dir() -> Path:
 class JarvisNode:
     def __init__(self, data_dir: Optional[Path] = None, *, name: Optional[str] = None, port: int = P.DEFAULT_MESH_PORT,
                  host: str = "0.0.0.0", discovery: bool = True, discovery_port: int = P.DEFAULT_DISCOVERY_PORT,
-                 runtime=None, work_dir: Optional[Path] = None):
+                 runtime=None, work_dir: Optional[Path] = None, hub: Optional[bool] = None):
         import platform
         import socket
 
@@ -72,6 +72,11 @@ class JarvisNode:
                              memory_export=self._memory_export, memory_apply=self._memory_apply)
         self.mesh.approval_handler = self._on_challenge
         self.control_token = self._load_token()
+        # Optional hub compatibility: on when asked, or when a hub is configured in the environment.
+        self.hub_enabled = hub if hub is not None else bool(os.getenv("JARVIS_BRAIN_WS_URL")
+                                                           and os.getenv("JARVIS_CLUSTER_SECRET"))
+        self.hub = None
+        self._hub_task: Optional[asyncio.Task] = None
 
     # --- components -------------------------------------------------------------
     @property
@@ -176,14 +181,37 @@ class JarvisNode:
             except OSError as exc:
                 logger.warning("LAN discovery unavailable: %s", exc)
                 self.discovery = None
+        if self.hub_enabled:
+            self._start_hub()
         logger.warning("JARVIS node %s (%s) up: mesh port %s, fingerprint %s", self.name, self.identity.device_id,
                        self.mesh.port, fingerprint(self.identity.signing_key))
+
+    def _start_hub(self) -> None:
+        """Connect to a hub as well (compatibility). Runs beside the mesh with the same identity and executor;
+        an unreachable hub only means background reconnect attempts, never a degraded node."""
+        from agent.jarvis_agent.core.client import DeviceAgentDaemon
+        from agent.jarvis_agent.core.config import get_agent_config
+
+        config = get_agent_config()
+        if not config.cluster_secret:
+            logger.warning("Hub compatibility requested but JARVIS_CLUSTER_SECRET is not set; staying hubless.")
+            return
+        self.hub = DeviceAgentDaemon(config=config, identity=self.identity, executor=self.executor)
+        self._hub_task = asyncio.create_task(self.hub.run(), name="hub-client")
 
     def _on_discovered(self, found) -> None:
         if self.trust.get(found.identity.device_id) is not None:
             self.mesh.dial(found.identity.device_id, found.address)
 
     async def stop(self) -> None:
+        if self.hub is not None:
+            self.hub.running = False
+        if self._hub_task is not None:
+            self._hub_task.cancel()
+            try:
+                await self._hub_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 - shutting down
+                pass
         if self.discovery:
             await self.discovery.stop()
         self.executor.emergency_stop()
@@ -197,6 +225,7 @@ class JarvisNode:
             "fingerprint": fingerprint(self.identity.signing_key),
             "mesh_port": self.mesh.port,
             "estop": self.mesh.estop_state,
+            "hub": {"enabled": self.hub is not None, "connected": bool(self.hub and self.hub.auth_token)},
             "running_tasks": sorted(self.executor.running_tasks),
             "pending_approvals": len(self.challenges),
             "peers_connected": self.mesh.connected_peers(),
@@ -485,10 +514,12 @@ def main(argv=None) -> None:
     ap.add_argument("--control-port", type=int, default=P.DEFAULT_MESH_PORT + 1)
     ap.add_argument("--discovery-port", type=int, default=P.DEFAULT_DISCOVERY_PORT)
     ap.add_argument("--no-discovery", action="store_true")
+    ap.add_argument("--hub", action="store_true", default=None,
+                    help="also connect to a hub (JARVIS_BRAIN_URL / JARVIS_BRAIN_WS_URL / JARVIS_CLUSTER_SECRET)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
-                      discovery=not args.no_discovery, discovery_port=args.discovery_port)
+                      discovery=not args.no_discovery, discovery_port=args.discovery_port, hub=args.hub)
     if args.command == "id":
         print(f"{node.identity.device_id}  {node.name}  fingerprint {fingerprint(node.identity.signing_key)}")
         return

@@ -108,3 +108,24 @@ def test_peer_without_memory_scope_cannot_read_memory(tmp):
             await phone.stop()
             await laptop.stop()
     run(scenario())
+
+
+def test_hub_is_optional_and_an_unreachable_hub_never_degrades_the_node(tmp, monkeypatch):
+    monkeypatch.setenv("JARVIS_BRAIN_URL", "http://127.0.0.1:9")  # nothing listens on the discard port
+    monkeypatch.setenv("JARVIS_BRAIN_WS_URL", "ws://127.0.0.1:9/ws/agent")
+    monkeypatch.setenv("JARVIS_CLUSTER_SECRET", "test-secret-not-real")
+
+    async def scenario():
+        phone, laptop = await paired(tmp, ["status", "chat"])
+        try:
+            assert phone.hub is not None and laptop.hub is not None  # enabled by the environment
+            assert phone.hub.executor is phone.executor  # one task state for hub and mesh
+            await asyncio.sleep(0.3)
+            assert phone.status()["hub"] == {"enabled": True, "connected": False}
+            assert await phone.mesh.ask(laptop.identity.device_id, "hi", timeout=5)  # peers still work
+            await phone.mesh.emergency_stop(True)
+            assert phone.hub.emergency_stopped  # e-stop applies to hub-dispatched work too
+        finally:
+            await phone.stop()
+            await laptop.stop()
+    run(scenario())
