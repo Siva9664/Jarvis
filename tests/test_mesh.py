@@ -366,3 +366,18 @@ class TestSecurityFixes(unittest.TestCase):
         with self.assertRaises(PairingError):
             jm.complete_as_joiner({"issuer": mitm.public.to_dict()}, code=offer.code, confirmation="0" * 64)
         self.assertEqual(jm.trust.list(), [])
+
+
+def test_revoking_an_idle_peer_closes_its_link_immediately(tmp):
+    async def scenario():
+        m = Mesh(tmp)
+        phone, gpu = await m.node("phone", executor=False), await m.node("gpu")
+        await m.pair(phone, gpu)
+        gpu.trust.revoke(phone.device_id)
+        await gpu.disconnect(phone.device_id)
+        await asyncio.sleep(0.3)
+        assert not gpu.is_connected(phone.device_id)
+        await asyncio.sleep(1.5)  # the phone keeps redialing, and is refused every time
+        assert not gpu.is_connected(phone.device_id)
+        await m.close()
+    run(scenario())

@@ -1,0 +1,407 @@
+"""A complete, independent JARVIS node: one per device, no hub required.
+
+    python -m agent.jarvis_agent.node run [--port 47470] [--control-port 47471] [--no-discovery]
+
+Owns: device identity, trust store, task executor (allowlist / approvals /
+cancel / process-tree kill / dedupe / concurrency), peer mesh, LAN discovery,
+its own model (IntelligenceRuntime) and learning pipeline.
+
+Local apps (desktop, Android, CLI) drive their own node through the control
+API on 127.0.0.1, authenticated with a random token in `<data>/control.token`
+(mode 0600). The control API never listens on a network interface: remote
+devices only ever reach a node through the authenticated, encrypted mesh.
+
+The optional hub client (`agent.jarvis_agent.core.client`) can run alongside
+for compatibility; nothing here depends on it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hmac
+import logging
+import os
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel
+
+from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
+from mesh import Discovery, MeshError, PeerNode
+from mesh import protocol as P
+from security.identity import DeviceIdentity, PublicIdentity, fingerprint
+from security.pairing import PairingError, short_auth_string
+from security.scopes import Scope, parse_scopes
+from security.trust import TrustStore
+
+logger = logging.getLogger("jarvis.node")
+
+APPROVAL_WAIT_SECONDS = 300
+
+
+def default_data_dir() -> Path:
+    return Path(os.getenv("JARVIS_NODE_DIR", Path.home() / ".jarvis" / "node"))
+
+
+class JarvisNode:
+    def __init__(self, data_dir: Optional[Path] = None, *, name: Optional[str] = None, port: int = P.DEFAULT_MESH_PORT,
+                 host: str = "0.0.0.0", discovery: bool = True, discovery_port: int = P.DEFAULT_DISCOVERY_PORT,
+                 runtime=None, work_dir: Optional[Path] = None):
+        import platform
+        import socket
+
+        self.data_dir = Path(data_dir or default_data_dir())
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.data_dir, 0o700)
+        self.name = name or os.getenv("JARVIS_DEVICE_NAME") or f"{socket.gethostname()} ({platform.system()})"
+        self.identity = DeviceIdentity.load_or_create(self.data_dir / "keys", self.name)
+        self.trust = TrustStore(self.data_dir / "trust.db")
+        self.executor = TaskExecutor(work_dir=work_dir or Path.home())
+        self._runtime = runtime
+        self.discovery_enabled = discovery
+        self.discovery_port = discovery_port
+        self.discovery: Optional[Discovery] = None
+        self.challenges: Dict[str, Dict[str, Any]] = {}  # approval_id -> challenge (+ future)
+        self.mesh = PeerNode(self.identity, self.trust, host=host, port=port, executor=self.executor,
+                             chat_handler=self._peer_chat, capabilities={})
+        self.mesh.approval_handler = self._on_challenge
+        self.control_token = self._load_token()
+
+    # --- components -------------------------------------------------------------
+    @property
+    def runtime(self):
+        if self._runtime is None:
+            from intelligence.runtime import IntelligenceRuntime
+
+            self._runtime = IntelligenceRuntime(self.data_dir / "intelligence", device_id=self.identity.device_id)
+        return self._runtime
+
+    def _load_token(self) -> str:
+        path = self.data_dir / "control.token"
+        if path.exists():
+            return path.read_text().strip()
+        token = secrets.token_urlsafe(32)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(token)
+        return token
+
+    def capabilities(self) -> Dict[str, Any]:
+        rt = self._runtime
+        caps: Dict[str, Any] = {"name": self.name, "tools": sorted(DISPATCHABLE_TOOLS), "mesh_version": P.MESH_VERSION}
+        if rt is not None:
+            status = rt.status()
+            hw = status["hardware"]
+            caps.update({
+                "profile": status["profile"],
+                "models": status["routes"].get("chat", []),
+                "hardware": {k: hw.get(k) for k in ("os", "arch", "cpu_cores", "ram_total_mb", "best_gpu_memory_mb",
+                                                     "is_android")},
+            })
+        return caps
+
+    def _peer_chat(self, peer_id: str, message: str) -> str:
+        """A peer asks this device's model. No tools: remote chat can never act on this device."""
+        result = self.runtime.engine(device_context=f"Question from paired device {peer_id}.").respond(
+            f"peer-{peer_id}", message)
+        if not result.ok:
+            raise RuntimeError(result.error or "model unavailable")
+        return result.content
+
+    async def _on_challenge(self, executor_id: str, challenge: Dict[str, Any]) -> Optional[bool]:
+        """Hold an approval challenge for the owner (control API) until decided or timed out."""
+        fut = asyncio.get_running_loop().create_future()
+        approval_id = str(challenge.get("approval_id"))
+        self.challenges[approval_id] = {"challenge": challenge, "executor": executor_id, "future": fut,
+                                        "received_at": time.time()}
+        try:
+            return await asyncio.wait_for(fut, APPROVAL_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.challenges.pop(approval_id, None)
+
+    # --- lifecycle --------------------------------------------------------------
+    async def start(self) -> None:
+        self.mesh.capabilities = self.capabilities()
+        await self.mesh.start()
+        for peer in self.trust.list():
+            if peer.address:
+                self.mesh.dial(peer.device_id)
+        if self.discovery_enabled:
+            self.discovery = Discovery(self.identity, self.mesh.port, listen_port=self.discovery_port,
+                                       on_peer=self._on_discovered)
+            try:
+                await self.discovery.start()
+            except OSError as exc:
+                logger.warning("LAN discovery unavailable: %s", exc)
+                self.discovery = None
+        logger.warning("JARVIS node %s (%s) up: mesh port %s, fingerprint %s", self.name, self.identity.device_id,
+                       self.mesh.port, fingerprint(self.identity.signing_key))
+
+    def _on_discovered(self, found) -> None:
+        if self.trust.get(found.identity.device_id) is not None:
+            self.mesh.dial(found.identity.device_id, found.address)
+
+    async def stop(self) -> None:
+        if self.discovery:
+            await self.discovery.stop()
+        self.executor.emergency_stop()
+        await self.mesh.stop()
+
+    # --- operations used by the control API and apps ------------------------------
+    def status(self) -> Dict[str, Any]:
+        return {
+            "device_id": self.identity.device_id,
+            "name": self.name,
+            "fingerprint": fingerprint(self.identity.signing_key),
+            "mesh_port": self.mesh.port,
+            "estop": self.mesh.estop_state,
+            "running_tasks": sorted(self.executor.running_tasks),
+            "pending_approvals": len(self.challenges),
+            "peers_connected": self.mesh.connected_peers(),
+            "discovered": [{"device_id": d.identity.device_id, "name": d.identity.name, "address": d.address}
+                           for d in (self.discovery.peers.values() if self.discovery else [])],
+        }
+
+    def peers(self) -> List[Dict[str, Any]]:
+        out = []
+        for p in self.trust.list(include_revoked=True):
+            out.append({"device_id": p.device_id, "name": p.identity.name, "scopes": sorted(s.value for s in p.scopes),
+                        "revoked": p.revoked, "address": p.address, "last_seen": p.last_seen,
+                        "connected": self.mesh.is_connected(p.device_id),
+                        "capabilities": self.mesh.remote_capabilities.get(p.device_id, {}),
+                        "sas": short_auth_string(self.identity.public, p.identity)})
+        return out
+
+    def create_pair_offer(self, scopes: List[str]) -> Dict[str, Any]:
+        offer = self.mesh.pairing.create_offer(scopes=parse_scopes(scopes) if scopes else None)
+        return {"code": offer.code, "expires_at": offer.expires_at, "scopes": sorted(s.value for s in offer.scopes),
+                "qr": offer.qr_payload(address=None)}
+
+    async def join(self, address: str, code: str, issuer: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        ident = PublicIdentity.from_dict(issuer) if issuer else None
+        peer = await self.mesh.pair_with(address, code, issuer=ident)
+        self.mesh.dial(peer.device_id, address)
+        return {"device_id": peer.device_id, "name": peer.identity.name,
+                "sas": short_auth_string(self.identity.public, peer.identity)}
+
+    async def revoke(self, device_id: str) -> bool:
+        revoked = self.trust.revoke(device_id)
+        await self.mesh.disconnect(device_id, "revoked")
+        return revoked
+
+    def set_scopes(self, device_id: str, scopes: List[str]) -> bool:
+        return self.trust.set_scopes(device_id, parse_scopes(scopes))
+
+    def decide(self, approval_id: str, approved: bool) -> bool:
+        entry = self.challenges.get(approval_id)
+        if entry is None or entry["future"].done():
+            return False
+        entry["future"].set_result(approved)
+        return True
+
+    def pending_approvals(self) -> List[Dict[str, Any]]:
+        return [{"approval_id": k, "executor": v["executor"], "received_at": v["received_at"],
+                 **{f: v["challenge"].get(f) for f in ("task_id", "tool_name", "description", "payload", "risk_level")}}
+                for k, v in self.challenges.items()]
+
+
+# --- control API (127.0.0.1 only) ---------------------------------------------------------------
+
+class Offer(BaseModel):
+    scopes: List[str] = []
+
+class Join(BaseModel):
+    address: str
+    code: str
+    issuer: Optional[Dict[str, Any]] = None
+
+class Scopes(BaseModel):
+    scopes: List[str]
+
+class Decision(BaseModel):
+    approved: bool
+
+class Ask(BaseModel):
+    message: str
+    device: Optional[str] = None  # None = this device's own model
+
+class Delegate(BaseModel):
+    device: str
+    tool: str
+    arguments: Dict[str, Any]
+    timeout_seconds: int = 600
+
+class Learn(BaseModel):
+    content: str
+    key: Optional[str] = None
+
+class EStop(BaseModel):
+    active: bool = True
+
+class Switch(BaseModel):
+    model: str
+    backend: str = "ollama"
+
+
+
+def build_control_app(node: JarvisNode):
+    from fastapi import Depends, FastAPI, Header, HTTPException
+
+    def auth(authorization: str = Header(default="")) -> None:
+        token = authorization.removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(token, node.control_token):
+            raise HTTPException(401, "bad control token")
+
+    app = FastAPI(title="JARVIS node control", dependencies=[Depends(auth)], docs_url=None, redoc_url=None)
+
+    @app.get("/status")
+    def status():
+        return node.status()
+
+    @app.get("/peers")
+    def peers():
+        return node.peers()
+
+    @app.post("/pair/offer")
+    def offer(req: Offer):
+        try:
+            return node.create_pair_offer(req.scopes)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/pair/join")
+    async def join(req: Join):
+        try:
+            return await node.join(req.address, req.code, req.issuer)
+        except (PairingError, MeshError, OSError) as exc:
+            raise HTTPException(400, f"pairing failed: {exc}") from exc
+
+    @app.post("/peers/{device_id}/revoke")
+    async def revoke(device_id: str):
+        return {"revoked": await node.revoke(device_id)}
+
+    @app.post("/peers/{device_id}/scopes")
+    def scopes(device_id: str, req: Scopes):
+        try:
+            return {"updated": node.set_scopes(device_id, req.scopes)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/approvals")
+    def approvals():
+        return node.pending_approvals()
+
+    @app.post("/approvals/{approval_id}")
+    def decide(approval_id: str, req: Decision):
+        if not node.decide(approval_id, req.approved):
+            raise HTTPException(404, "no such pending approval")
+        return {"ok": True}
+
+    @app.post("/estop")
+    async def estop(req: EStop):
+        return await node.mesh.emergency_stop(req.active)
+
+    @app.post("/delegate")
+    async def delegate(req: Delegate):
+        try:
+            return await node.mesh.delegate(req.device, req.tool, req.arguments, timeout_seconds=req.timeout_seconds)
+        except MeshError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/chat")
+    async def chat(req: Ask):
+        if req.device:
+            try:
+                return {"reply": await node.mesh.ask(req.device, req.message), "device": req.device}
+            except (MeshError, asyncio.TimeoutError) as exc:
+                raise HTTPException(409, f"peer unavailable: {exc}") from exc
+        result = await asyncio.to_thread(node.runtime.engine().respond, "control", req.message)
+        return {"reply": result.content, "ok": result.ok, "error": result.error, "model": result.model,
+                "device": node.identity.device_id}
+
+    @app.post("/memory")
+    def learn(req: Learn):
+        from intelligence.learning import KnowledgeRejected
+
+        try:
+            rec = node.runtime.learning.learn(req.content, key=req.key)
+        except KnowledgeRejected as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return rec.to_dict()
+
+    @app.get("/memory/search")
+    def search(q: str, limit: int = 5):
+        return [{"id": r.id, "content": r.content, "score": r.score, "source": r.source}
+                for r in node.runtime.memory.search(q, limit=limit)]
+
+    @app.get("/learning")
+    def learning():
+        return {"stats": node.runtime.learning.stats(), "pending": node.runtime.learning.candidates()}
+
+    @app.post("/learning/{candidate_id}")
+    def learning_decide(candidate_id: str, req: Decision):
+        return {"ok": node.runtime.learning.decide(candidate_id, req.approved)}
+
+    @app.get("/models")
+    def models():
+        return node.runtime.status()
+
+    @app.post("/models/switch")
+    def switch(req: Switch):
+        return node.runtime.switch_model(req.model, backend=req.backend).to_dict()
+
+    @app.post("/models/rollback")
+    def rollback():
+        from intelligence.registry import RegistryError
+
+        try:
+            return node.runtime.rollback().to_dict()
+        except RegistryError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    return app
+
+
+async def serve(node: JarvisNode, control_port: int) -> None:
+    import uvicorn
+
+    await node.start()
+    (node.data_dir / "control.port").write_text(str(control_port))
+    server = uvicorn.Server(uvicorn.Config(build_control_app(node), host="127.0.0.1", port=control_port,
+                                          log_level="warning", lifespan="off"))
+    try:
+        await server.serve()
+    finally:
+        await node.stop()
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="jarvis-node")
+    ap.add_argument("command", choices=["run", "id"])
+    ap.add_argument("--data-dir", type=Path)
+    ap.add_argument("--name")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=P.DEFAULT_MESH_PORT)
+    ap.add_argument("--control-port", type=int, default=P.DEFAULT_MESH_PORT + 1)
+    ap.add_argument("--discovery-port", type=int, default=P.DEFAULT_DISCOVERY_PORT)
+    ap.add_argument("--no-discovery", action="store_true")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
+                      discovery=not args.no_discovery, discovery_port=args.discovery_port)
+    if args.command == "id":
+        print(f"{node.identity.device_id}  {node.name}  fingerprint {fingerprint(node.identity.signing_key)}")
+        return
+    asyncio.run(serve(node, args.control_port))
+
+
+if __name__ == "__main__":
+    main()
+
+
+__all__ = ["JarvisNode", "build_control_app", "main", "Scope"]

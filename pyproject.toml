@@ -49,13 +49,14 @@ dev = [
 jarvis-brain = "backend.app.main:run"
 jarvis-agent = "agent.run_agent:main"
 jarvis-cli = "main:main"
+jarvis-node = "agent.jarvis_agent.node:main"
 
 [tool.setuptools]
 py-modules = ["main"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["backend*", "agent*", "shared*", "security*", "intelligence*", "model_lab*"]
+include = ["backend*", "agent*", "shared*", "security*", "intelligence*", "model_lab*", "mesh*"]
 namespaces = true
 
 [tool.pytest.ini_options]
@@ -75,4 +76,4 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["backend", "agent", "shared", "main", "security", "intelligence", "model_lab"]
+known-first-party = ["backend", "agent", "shared", "main", "security", "intelligence", "model_lab", "mesh"]

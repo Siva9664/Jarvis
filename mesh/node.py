@@ -285,6 +285,15 @@ class PeerNode:
         if task:
             task.cancel()
 
+    async def disconnect(self, peer_id: str, reason: str = "revoked") -> None:
+        """Stop dialing a peer and close every open link to it now (used on revoke)."""
+        self.forget(peer_id)
+        for link in list(self.links.get(peer_id, [])):
+            await link.ws.close(1008, reason)
+        for task in list(self.delegated.values()):
+            if task.peer_id == peer_id and not task.future.done():
+                task.future.set_exception(PeerUnavailable(f"{peer_id} was {reason}"))
+
     async def _dial_loop(self, peer_id: str) -> None:
         attempt = 0
         while self.running:
