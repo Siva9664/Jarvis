@@ -21,6 +21,13 @@ BLOCKED_PATTERNS = [
     r">\s*/dev/sd[a-z]",
     r"mkfs",
     r"dd\s+if=.*of=/dev/sd",
+    r"--no-preserve-root",
+    # recursive delete of / , ~ or $HOME with flags in any order (rm -fr /, rm -r -f ~/, rm --recursive /*)
+    r"\brm\s+(?:-{1,2}[\w-]+\s+)*(?:/|/\*|~/?|~/\*|\$HOME/?|\$HOME/\*)(?:\s|;|&|\||$)",
+    # recursive permission / ownership change on the filesystem root
+    r"\bch(?:mod|own)\s+(?:-\w+\s+)*-\w*R\w*\s+(?:\S+\s+)?/(?:\s|;|&|$)",
+    # download-and-execute: never run a remote script unseen (download it, inspect it, then run it)
+    r"\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b",
 ]
 
 SENSITIVE_PATHS = [
