@@ -40,6 +40,7 @@ from security.trust import TrustStore
 logger = logging.getLogger("jarvis.node")
 
 APPROVAL_WAIT_SECONDS = 300
+DEFAULT_APP_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,tauri://localhost,http://tauri.localhost"
 
 
 def default_data_dir() -> Path:
@@ -258,6 +259,12 @@ def build_control_app(node: JarvisNode):
             raise HTTPException(401, "bad control token")
 
     app = FastAPI(title="JARVIS node control", dependencies=[Depends(auth)], docs_url=None, redoc_url=None)
+    # Only this device's own app origins may call from a browser context; the token is still required.
+    from fastapi.middleware.cors import CORSMiddleware
+
+    origins = [o.strip() for o in os.getenv("JARVIS_NODE_ALLOWED_ORIGINS", DEFAULT_APP_ORIGINS).split(",") if o.strip()]
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
+                       allow_headers=["Authorization", "Content-Type"], allow_credentials=False)
 
     @app.get("/status")
     def status():
