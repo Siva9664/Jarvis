@@ -66,6 +66,9 @@ class IntelligenceRuntime:
         self.backends = backends if backends is not None else self._default_backends(ollama_url)
         self.memory = memory or HybridMemoryStore(self.data_dir / "memory.db", device_id=device_id)
         self.history = ConversationLog(self.data_dir / "conversations.db")
+        from intelligence.learning import LearningPipeline
+
+        self.learning = LearningPipeline(self.data_dir / "learning.db", self.memory)
         self._lock = threading.Lock()
         self.router = InferenceRouter(self.backends, {})
         self.refresh_routes()
