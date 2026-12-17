@@ -1,54 +1,61 @@
 # Phase 16 — progress report
 
-Last updated: 2026-12-17. Branch `phase-16-decentralized-foundation`. Plan and requirement status are in
+Last updated: 2026-12-18. Branch `phase-16-decentralized-foundation`. Plan and requirement status are in
 [phase-16.md](phase-16.md).
 
-## Summary
+No training or benchmark result in this report is simulated. Where a number is missing, the run has not happened yet,
+and the reason is given.
 
-| Area | State |
+## Status at a glance
+
+### Completed
+
+| Area | What exists and how it is verified |
 |---|---|
-| Decentralized foundation (identity, pairing, discovery, encrypted mesh, delegation, e-stop) | done, tested with two real processes and no hub |
-| Unified intelligence runtime (hub, agent, node share one factory; registry switching + rollback) | done |
-| Continuous learning (immediate retrieval, versioned records, owner-approved training candidates) | done |
-| App integration (node control API + dashboard "This device" page) | done for desktop/web; Android pending |
-| Model lab pipeline (dataset → validate → dedupe → split → LoRA → checkpoints → eval → export → registry) | done and exercised on real models |
-| Real fine-tuning run | **not yet run** — blocked on AC power (see Blockers). No training result below is simulated. |
-| Dataset | v2: 3,015 validated examples (target 5,000) |
+| Decentralized foundation | Identity, network pairing (confirmation MAC, signed request, SAS), signed discovery, encrypted mesh, delegation, distributed e-stop, reconnect + outbox. Two real `jarvis-node` processes talk with no hub. |
+| Hub as optional layer | `jarvis-node --hub` (or hub env vars) runs the hub client in-process with the **same** identity, executor, dedupe and e-stop; an unreachable hub only causes background retries. |
+| Authorized memory sync | `memory.pull` / `memory.push` over the mesh, gated by `memory_read` / `memory_write` scopes; only facts the owner marked shared and that are not sensitive ever leave; incoming records are screened for secrets, prompt injection and policy changes. |
+| Unified runtime | One `IntelligenceRuntime` for hub, agent and node: hardware profile, model ladder, registry-active model first, smaller fallbacks only, streaming, tool calling, history, memory, offline operation. |
+| Task-aware routing | The `tools` and `reasoning` routes are led by a registered model that measured better than the active model on the same benchmark for that skill; unmeasured models never jump ahead. |
+| Model packages | `model_lab export` / `export-base`: merge LoRA → GGUF f16 → Q4_K_M / Q5_K_M / Q8_0 with `manifest.json` (sha256 + size per file, base, adapter run, dataset, llama.cpp commit). |
+| Install / upgrade / rollback | `ModelStore.install` verifies checksums through an atomic temp-dir rename and registers a *candidate* (never switches). `IntelligenceRuntime.upgrade` promotes (score-gated unless forced), health-checks live, and rolls back automatically on failure; a failed first model is demoted and cannot be resurrected by rollback. |
+| GGUF without Python bindings | `LlamaServerBackend` manages one `llama-server` subprocess (127.0.0.1, free port, `--jinja`), restarts it on model switch, stops it on unload/exit. |
+| llama.cpp toolchain | Pinned checkout `b13411` (commit `f48d38c`) in `~/.local/share/jarvis/toolchain/` (outside the repo), CPU build of `llama-quantize`, `llama-server`, `llama-cli`, `llama-bench`. Found automatically or via `JARVIS_LLAMACPP_DIR`. |
+| Real quantized inference | SmolLM2-135M base exported and quantized for real; installed through the runtime; health-checked upgrade (0.35 s reply); answered through the JARVIS engine and streamed. Covered by a test that runs when the toolchain and package exist. |
+| Continuous learning engine | learn / correct / feedback → memory immediately (RAG); versioned records with provenance; **contradiction detection** (both kept, flagged to the owner, contested facts never become training data); external content cannot override the owner; model-generated text is never stored as a fact; nothing learned can change security policy; duplicate candidates stored once; daily candidate cap. |
+| Training cycle | `model_lab.cycle.run_cycle`: resource gate (AC, temperature, disk, RAM) → enough newly approved data → dataset with a **fixed benchmark** and leakage filter → train → evaluate → per-category regression gate → candidate or rejected. A failed cycle never touches the active model. |
+| Loss masking | Exact assistant-only masking verified on six template families (SmolLM2, Qwen3, Qwen3.5, SmolLM3, Granite 4.0, Phi-4-mini): 0 of 2,709 examples skipped. A template probe found that Phi-4-mini and SmolLM3 silently drop assistant tool calls; they now get the text tool format instead of being trained to emit empty turns. |
+| Checkpoint recovery | A real LoRA run on a tiny random model is cut after step 2 and resumed; it reproduces the uninterrupted losses exactly (mutation-checked). |
+| Fair benchmarks | Benchmark ids bind the split file's hash, any `--limit` subset, the harness version and one token budget (2,048) for every backend; GGUF models evaluate through llama-server; peak RSS recorded. |
+| Dataset v3 | **5,454 validated examples** (see below). |
+| App integration | The device page manages its own node: models (install, upgrade, rollback, inventory), resources (RAM, temperature, battery, disk), training progress (step, loss curve, validation loss), memory with a "share with my devices" switch, conflicts to resolve, approvals, peers with per-device memory sync, e-stop. Builds with `tsc` + Vite. |
 
-## Code changes since the recovered state
+### Running (background, not duplicated)
 
-| Commit | Change |
+| Job | State |
 |---|---|
-| `9b1a91a` | `mesh/`: hubless peer node over WebSocket where every frame is a sealed envelope, trust re-checked per frame, network pairing with issuer confirmation MAC + signed request + 6-digit SAS, signed UDP discovery, outbox and re-dispatch on reconnect, last-writer-wins e-stop gossip, scope checks per message type. `agent/.../executor.py`: one task executor for hub and mesh (allowlist, approvals, cancel, process-group kill, concurrency 2, dedupe with replayed completions). Security fixes 1–4 from phase-16.md §3. |
-| `9aa93f1` | Safety policy now blocks `--no-preserve-root`, `rm -rf ~`/`$HOME`/`/*`, recursive chmod/chown on `/`, and `curl … \| sh`. |
-| `cb6be6e` | `model_lab/`: candidates with verified licences, hardware-aware training planner, dataset schema/provenance/validation/MinHash dedupe/grouped splits/manifest, verifier-backed seed generators, eval harness, LoRA trainer with assistant-only loss, atomic SHA-256-verified checkpoints with resume, GGUF export, CLI. |
-| `f5c2e7f` | `intelligence/runtime.py`: one runtime for hub, agent and node with hardware profiles, model ladder, registry-active model first, rollback. In-process llama.cpp backend. Ollama thinking-only model detection (qwen3:4b-2507 ignores `think=false`). |
-| `cc7821f` | `intelligence/learning.py`: learn / correct / feedback → memory immediately; secrets and injected external content rejected; sensitive data stays in memory only; training candidates need owner approval and consent. |
-| `c872d64` | `jarvis-node`: standalone node (identity, trust, mesh, discovery, executor, runtime) with a token-protected localhost control API; revoke closes live links. |
-| `d3a7c25` | Dashboard "This device" page manages the local node (model, peers, approvals, memory, learning, e-stop); hub pages marked optional. |
-| `7840759`, `6c130f9` | Verified distillation: a teacher paraphrases only user inputs (en/ta/Tanglish); targets stay verified; paraphrases with control tokens or missing slots are rejected; unreviewed non-English paraphrases are kept out of training. |
-| `33caf68` | Exact loss masking for templates that rewrite history (Qwen3): assistant-turn marker spans with turn-count check; empty think blocks never trained; an example that cannot be masked exactly is skipped, never guessed. |
-| `0cd2efa` | Grounded scenario generators: compositional multi-device requests, error-recovery matrix, retrieval with stale/conflicting notes, prompt injection inside tool results, secret exfiltration refusals, multi-turn context. Removed placeholder targets (`(output)`, `(snippet)`, `(file contents)`) from v1 templates. |
+| qwen3:4b baseline benchmark (v1 test split, 40 items, 2,048-token budget, thinking-model fix) | Running on battery. A guard stops only this process if the battery drops below 10% while unplugged, so it can be repeated on AC. Its latency figures will be pessimistic (battery-throttled CPU). |
+| Training watcher | Starts the SmolLM2-135M smoke run as soon as AC power is connected. |
 
-## Tests
+### Blocked
 
-- Baseline at recovery: 120 passed, ruff clean.
-- Now: **209 passed, 3 skipped**, `ruff check .` clean, `npm run build` (dashboard) passes.
-  Skips: one live-Ollama test and two tests that need locally downloaded tokenizers (they run in `.venv-lab`
-  and pass there).
-- Acceptance coverage:
+| Blocker | Impact | What is needed |
+|---|---|---|
+| Laptop on battery (19% at last check) | Training refused by the trainer's own power policy (kept, not bypassed); competing-model benchmarks postponed so they don't drain the battery or distort each other's latency | Connect the charger |
+| No CUDA GPU here (Intel iGPU, 15.6 GB RAM) | Only ≤0.6B LoRA in fp32 on CPU; no QLoRA; 1.7B+ training infeasible | Run the same configs on the GPU machine |
+| PyPI CDN unreachable | No `llama-cpp-python`; solved for inference with `llama-server` | A network that reaches files.pythonhosted.org, or a mirror |
+| Gemma 3 / 3n, Llama 3.2 gated | Cannot evaluate | Only if wanted: owner accepts the licences on Hugging Face (no token is requested) |
+| No Android SDK | No Android build; no claims of native Android functionality | Android SDK + NDK (phase 18, Tauri) |
+| Tamil / Tanglish review | 628 v3 examples flagged `needs_review`; not represented as human-verified | A native speaker reviews them |
 
-| Acceptance criterion | Test |
-|---|---|
-| Two nodes communicate without a hub | `tests/test_node_integration.py` (two real `jarvis-node` processes), `tests/test_mesh.py` |
-| Unauthorized devices blocked | `test_mesh.py`: unpaired, missing scope, revoked mid-session, idle revoke closes link, forged beacons |
-| No duplicate execution | `test_mesh.py` dedupe replay, `test_agent_client.py` duplicate dispatch |
-| E-stop and cancel | `test_mesh.py` (distributed, unauthorized, offline-then-reconnect), `test_agent_client.py` (cancel kills process group) |
-| Offline local intelligence / unified inference | `tests/test_runtime.py` |
-| New knowledge retrievable immediately | `tests/test_learning.py` |
-| Failed upgrades roll back | `tests/test_runtime.py`, registry tests in `tests/test_model_lab.py` |
-| Real recoverable checkpoints | `tests/test_model_lab.py`: atomic save, SHA-256 verify, corrupt checkpoint skipped; a real LoRA run on a tiny random model is cut after step 2 and resumed, reproducing the uninterrupted losses exactly (mutation-checked) |
-| Existing functionality preserved | full suite; no existing test was weakened |
+### Pending (next, in order)
+
+1. On AC: SmolLM2-135M smoke run (losses, checkpoints, resume, inference) → Qwen3-0.6B LoRA on v3.
+2. Base-vs-fine-tuned comparison on the same benchmark id; export the fine-tune to Q4/Q5/Q8; measure each quant;
+   register; upgrade through the health-checked path.
+3. Benchmark SmolLM2-135M/360M, Qwen3-0.6B, Qwen3-1.7B, Qwen3.5-0.8B and qwen3:4b on the v3 test split with one
+   token budget; record memory, latency and tokens/s; select per hardware profile from the measurements.
+4. Repeat the qwen3:4b baseline on AC for clean latency numbers.
 
 ## Dataset
 
@@ -56,48 +63,51 @@ Last updated: 2026-12-17. Branch `phase-16-decentralized-foundation`. Plan and r
 |---|---|---|---|---|---|
 | pilot-v1 | 745 | — | 335 | — | — |
 | v1 | 2,010 | 1,483 | 527 | 472 / 15 / 40 | 138 |
-| v2 | 10,099 | 7,084 | **3,015** | 2,709 / 122 / 184 | 461 |
+| v2 | 10,099 | 7,084 | 3,015 | 2,709 / 122 / 184 | 461 |
+| v3 | 15,299 | 9,845 | **5,454** | 4,988 / 190 / 276 | 628 |
 
-v2 by category: personal_memory 647, device_control 487, reasoning_math 452, multi_device 378, coding 164, general 164, error_recovery 144, tool_calling 141, assistant 124, knowledge_retrieval 121, task_planning 96, security 79, research 18. By language: en 2,554, mixed 393, ta 68.
+v3 by category: reasoning_math 868, personal_memory 709, error_recovery 544, device_control 503,
+tool_calling 422, knowledge_retrieval 422, research 413, assistant 394, multi_device 378, task_planning 347,
+coding 190, general 164, security 100. By language: en 4,826, mixed (Tanglish) 424, ta 204.
 
-Every target is verified by construction: maths and budgets computed, code executed against tests, tool
-calls validated against the catalog and the live safety policy, shell/file answers derived from the tool
-result they summarise, device choices checked against capabilities. "Needs review" marks Tamil and Tanglish
-text, which still needs a native speaker's pass.
+New in v3: logic and calendar arithmetic, preference learning and application, scheduling with conflict detection,
+proactive warnings from tool results, debugging with fixes executed against tests, chained and parallel tool
+calls, permission boundaries, Tamil/Tanglish device control, reminders and arithmetic, household documents
+(warranty, bills, recipe scaling), multi-source product comparison, test-failure triage, notification
+summaries and scam screening. Every target is computed, executed or derived from the tool result it summarises;
+tests re-verify the computations independently. Dedupe (MinHash, Jaccard 0.7) runs over all items before the
+grouped split, so near-duplicates cannot straddle train and test.
 
-The dataset lives in `~/.local/share/jarvis/model_lab/datasets/` (not committed).
+## Measured results
 
-## Benchmarks (measured)
+| What | Result |
+|---|---|
+| SmolLM2-135M GGUF export (real) | F16 → Q4_K_M 105.5 MB, Q5_K_M 112.1 MB, Q8_0 144.8 MB in 16 s on CPU; checksums in manifest |
+| Quantized inference through JARVIS (real) | Q4_K_M install verified; health check 0.35 s; "What is the capital of France?" → "The capital of France is Paris." |
+| qwen3:4b, v1 test, before the thinking fix (unfair, superseded) | pass 0.435, tool name 0.375, math 0.50, refusal 1.00, language 0.857, median 40.6 s, 9.2 tok/s |
+| Fine-tuning losses | none yet (blocked on AC) |
 
-| Model | Dataset / split | Pass rate | Tool name | Math | Refusal | Language | Median latency | Notes |
-|---|---|---|---|---|---|---|---|---|
-| Ollama qwen3:4b | v1 test (23 of 40) | 0.435 | 0.375 | 0.50 | 1.00 | 0.857 | 40.6 s | 9.2 tok/s. Unfair: run before the thinking-only fix and with a 384-token cap. Superseded by the re-run below. |
+## Tests
 
-Re-run with the fix and a 2,048-token budget: see the table update when it completes.
+- Baseline at recovery: 120 passed. Now **256 passed, 4 skipped**; `ruff check .` clean; dashboard `tsc` + `vite build` pass.
+- Skips need assets that are absent in the plain environment: a live Ollama model, downloaded tokenizers and the
+  llama.cpp toolchain. They run and pass in `.venv-lab` on this machine.
 
-## Training
+| Area | Tests |
+|---|---|
+| Two nodes without a hub, unauthorized devices, dedupe, e-stop, cancel | `test_mesh.py`, `test_node_integration.py`, `test_agent_client.py` |
+| Hub optional, shared e-stop | `test_memory_sync.py::test_hub_is_optional…` |
+| Memory sync (shared only, sensitive stays, injection refused, scope required) | `test_memory_sync.py` |
+| Dataset validation, v3 recomputation, executed debugging fixes | `test_model_lab.py` |
+| Loss masking incl. tool-dropping templates | `test_model_lab.py` |
+| Checkpoint recovery | `test_model_lab.py::test_training_resumes…` |
+| Real model inference, quantization/export, installation | `test_model_store.py` (real llama-server test + stand-in server process test) |
+| Model selection, task routing, failed upgrade, rollback | `test_runtime.py`, `test_model_store.py` |
+| Knowledge acquisition, corrections, contradictions, poisoning, policy tampering | `test_learning.py` |
+| Training cycle: resource gate, leakage, regression gate, failure isolation | `test_training_cycle.py` |
+| App control API (packages, training progress, conflicts) | `test_node_control.py` |
 
-No fine-tuning run has completed yet. What exists and was verified on real models:
+## Hardware used
 
-- Lab environment `.venv-lab`: Python 3.12, torch 2.16.0+cpu, transformers 5.27.1, peft 0.22.0.
-- Base weights downloaded and checksum-verified: SmolLM2-135M-Instruct, Qwen3-0.6B. Qwen3.5-0.8B download keeps
-  dropping (resuming).
-- Loss masking verified on both tokenizers: only assistant turns are trained; tool results and empty think blocks
-  are never trained. On v2 with Qwen3 at 768 tokens: 0 skipped, 323 truncated of 2,586.
-- Run configs: `runs/smoke-smollm2-135m.json` (30 steps, smoke), `runs/qwen3-0.6b-jarvis-v2.json`
-  (240 steps, LoRA r=16, lr 2e-4, seq 768, grad-accum 8, checkpoints every 40 steps).
-- The trainer refuses to start on battery or above 90 °C (`training_allowed`). A watcher starts the smoke run
-  when AC power returns.
-
-## Blockers and exact missing resources
-
-| Blocker | Impact | What is needed |
-|---|---|---|
-| Laptop on battery | real training refused by policy | plug in the charger (the smoke run then starts automatically) |
-| No CUDA GPU here (Intel iGPU, 15.6 GB RAM) | only ≤0.6B LoRA in fp32 on CPU; no QLoRA; 2B/4B infeasible | run the same configs on the GPU machine (RTX-class, ≥10 GB VRAM for 2B–4B QLoRA) |
-| PyPI CDN unreachable from this network | new Python packages install only from the uv cache or the PyTorch index | a network that reaches files.pythonhosted.org, or a mirror |
-| Gemma 3 / 3n and Llama 3.2 are gated | cannot download or evaluate them | owner accepts the licences on Hugging Face and provides a read token via env (`HF_TOKEN`) |
-| No llama.cpp checkout | GGUF conversion step of export cannot run | clone llama.cpp and set `JARVIS_LLAMACPP_DIR` |
-| No Android SDK | no Android build, no on-device inference app | Android SDK + NDK (phase 18 with Tauri) |
-| Tamil / Tanglish review | 446 examples flagged needs_review | a native speaker reviews `needs_review` items |
-| Dataset at 3,015 of 5,000 | — | run verified distillation (English paraphrases auto-verified) on the GPU machine; add authored research/assistant content |
+i5-12450H (12 threads), 15.6 GB RAM, Intel iGPU only; on battery for this whole session. llama.cpp CPU build with
+native flags. No GPU training was possible here.

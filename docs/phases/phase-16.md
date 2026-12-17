@@ -23,7 +23,7 @@ Verified on 2026-12-17 by re-running the suite: `pytest` 120 passed, `ruff check
 
 ## 2. Requirements vs implementation
 
-Status as of 2026-12-17, end of the current session (initial assessment in git history).
+Status as of 2026-12-18 (initial assessment in git history).
 
 | Requirement | Status | Where / what is missing |
 |---|---|---|
@@ -37,10 +37,12 @@ Status as of 2026-12-17, end of the current session (initial assessment in git h
 | Disconnect / reconnect handling | done | dial loop with backoff, outbox, re-dispatch on reconnect, executor dedupe |
 | Independent offline operation | done | `agent/jarvis_agent/node.py` (`jarvis-node`), runtime falls back to local models |
 | Distributed emergency stop + permissions | done | last-writer-wins e-stop gossip, APPROVE scope required |
-| Hub optional | done | node runs without the hub; hub pages are marked optional in the dashboard |
-| Unified intelligence interface | done | `intelligence/runtime.py` used by hub, agent and node; registry switching + rollback; in-process GGUF |
-| Continuous learning pipeline | done | `intelligence/learning.py`: immediate retrieval, versioned records, owner-approved candidates |
-| Model lab / training | partial | pipeline done and verified; real training blocked on AC power (see progress) |
+| Hub optional | done | node runs without the hub; `--hub` runs the hub client in-process sharing executor and e-stop |
+| Authorized memory sync | done | `memory.pull`/`memory.push` with memory scopes; shared, non-sensitive facts only; incoming records screened |
+| Unified intelligence interface | done | `intelligence/runtime.py` used by hub, agent and node; task-aware routing; registry switching + rollback; GGUF via in-process binding or managed llama-server |
+| Model packaging and deployment | done | GGUF Q4/Q5/Q8 packages with checksummed manifests; verified install; health-checked upgrade with automatic rollback |
+| Continuous learning pipeline | done | `intelligence/learning.py` (contradictions, poisoning limits, no policy changes) + `model_lab/cycle.py` (resource-aware cycle, fixed benchmark, regression gate) |
+| Model lab / training | partial | pipeline, masking (6 template families) and checkpoint resume verified; dataset v3 5,454 examples; real fine-tuning blocked on AC power |
 | Android / desktop local inference | pending | no Android SDK on this machine; Tauri app is phase 18 |
 
 ## 3. Security, architecture and logic issues found
