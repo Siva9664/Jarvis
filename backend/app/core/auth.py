@@ -20,6 +20,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.app.core.config import get_config
 from security.identity import verify_signature
+from shared.protocols import registration_message
 
 ALGORITHM = "HS256"
 REGISTRATION_MAX_SKEW_SECONDS = 120
@@ -69,10 +70,6 @@ def require_client(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bear
             headers={"WWW-Authenticate": "Bearer"},
         )
     return payload
-
-
-def registration_message(device_id: str, signed_at: float) -> bytes:
-    return f"jarvis-register|{device_id}|{signed_at:.3f}".encode()
 
 
 def verify_registration_signature(

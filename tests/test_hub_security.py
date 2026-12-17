@@ -9,13 +9,14 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from backend.app.api import ws as ws_module
-from backend.app.core.auth import create_device_token, registration_message
+from backend.app.core.auth import create_device_token
 from backend.app.core.config import get_config
 from backend.app.main import app
 from backend.app.policy import pin
 from security.identity import DeviceIdentity
 from security.pin import HashedPinVerifier, hash_pin
 from shared.constants import RiskLevel
+from shared.protocols import registration_message
 
 client = TestClient(app)
 

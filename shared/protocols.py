@@ -11,6 +11,11 @@ from shared.constants import ActionType, TaskStatus
 
 
 # --- Device Registration & Telemetry ---
+def registration_message(device_id: str, signed_at: float) -> bytes:
+    """Bytes a device signs with its Ed25519 key to prove key possession at registration."""
+    return f"jarvis-register|{device_id}|{signed_at:.3f}".encode()
+
+
 class DeviceRegistrationRequest(BaseModel):
     device_id: str
     name: str
