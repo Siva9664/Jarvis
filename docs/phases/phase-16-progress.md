@@ -34,14 +34,14 @@ and the reason is given.
 
 | Job | State |
 |---|---|
-| qwen3:4b baseline benchmark (v1 test split, 40 items, 2,048-token budget, thinking-model fix) | Running on battery. A guard stops only this process if the battery drops below 10% while unplugged, so it can be repeated on AC. Its latency figures will be pessimistic (battery-throttled CPU). |
-| Training watcher | Starts the SmolLM2-135M smoke run as soon as AC power is connected. |
+| qwen3:4b baseline benchmark (v1 test split, 40 items, 2,048-token budget, thinking-model fix) | **Stopped by the battery guard at 8% (13:54)** before finishing; no partial result is reported. Re-run on AC (pending item 4). |
+| Training chain (`model_lab/train_chain.sh`) | Waits up to 12 h for AC power and an idle CPU, runs the SmolLM2-135M smoke run, checks it (completed, checkpoint verified, loss falling), then runs Qwen3-0.6B LoRA on v3; logs RAM, temperature, power and disk every minute. |
 
 ### Blocked
 
 | Blocker | Impact | What is needed |
 |---|---|---|
-| Laptop on battery (19% at last check) | Training refused by the trainer's own power policy (kept, not bypassed); competing-model benchmarks postponed so they don't drain the battery or distort each other's latency | Connect the charger |
+| Laptop on battery (8% at last check) | Training refused by the trainer's own power policy (kept, not bypassed); competing-model benchmarks postponed so they don't drain the battery or distort each other's latency | Connect the charger |
 | No CUDA GPU here (Intel iGPU, 15.6 GB RAM) | Only ≤0.6B LoRA in fp32 on CPU; no QLoRA; 1.7B+ training infeasible | Run the same configs on the GPU machine |
 | PyPI CDN unreachable | No `llama-cpp-python`; solved for inference with `llama-server` | A network that reaches files.pythonhosted.org, or a mirror |
 | Gemma 3 / 3n, Llama 3.2 gated | Cannot evaluate | Only if wanted: owner accepts the licences on Hugging Face (no token is requested) |
