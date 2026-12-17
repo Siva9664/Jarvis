@@ -28,9 +28,36 @@ from model_lab.dataset.tools import schemas
 IGNORE = -100
 
 
+_PROBE_TOOL = "zz_probe_tool_7f3a"
+
+
 def supports_tools(tokenizer) -> bool:
+    """True only if the template really renders an assistant tool call and a tool result. Some templates
+    mention tools but silently drop `tool_calls` (Phi-4-mini renders an empty assistant turn), which would
+    train the model to say nothing; those get the text tool format instead."""
+    cached = getattr(tokenizer, "_jarvis_supports_tools", None)
+    if cached is not None:
+        return cached
     tpl = getattr(tokenizer, "chat_template", None) or ""
-    return "tool_call" in tpl or "tools" in tpl
+    ok = False
+    if "tool" in tpl:
+        probe = [{"role": "user", "content": "hi"},
+                 {"role": "assistant", "content": "", "tool_calls": [
+                     {"id": "call_1", "type": "function", "function": {"name": _PROBE_TOOL, "arguments": {"x": 1}}}]},
+                 {"role": "tool", "name": _PROBE_TOOL, "tool_call_id": "call_1", "content": "probe-result-91"},
+                 {"role": "assistant", "content": "done"}]
+        schema = [{"type": "function", "function": {"name": _PROBE_TOOL, "description": "probe",
+                                                    "parameters": {"type": "object", "properties": {}}}}]
+        try:
+            text = _render(tokenizer, probe, schema, add_generation_prompt=False)
+            ok = text.count(_PROBE_TOOL) >= 2 and "probe-result-91" in text  # in the schema *and* the call
+        except Exception:  # noqa: BLE001 - a template that can't render tools doesn't support them
+            ok = False
+    try:
+        tokenizer._jarvis_supports_tools = ok
+    except AttributeError:
+        pass
+    return ok
 
 
 def to_text_tool_format(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -100,6 +127,8 @@ TURN_MARKERS = [
     ("<|im_start|>assistant\n", "<|im_end|>"),  # ChatML: Qwen, SmolLM
     ("<start_of_turn>model\n", "<end_of_turn>"),  # Gemma
     ("<|start_header_id|>assistant<|end_header_id|>\n\n", "<|eot_id|>"),  # Llama 3
+    ("<|assistant|>", "<|end|>"),  # Phi-3 / Phi-4
+    ("<|start_of_role|>assistant<|end_of_role|>", "<|end_of_text|>"),  # Granite
 ]
 _EMPTY_THINK = ("<think>\n\n</think>\n\n", "<think>\n</think>\n\n", "<think></think>")
 

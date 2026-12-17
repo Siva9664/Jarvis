@@ -411,3 +411,27 @@ def test_training_resumes_from_checkpoint_and_reproduces_the_uninterrupted_run(t
     assert resumed["resumed_from"] == "step-000002" and resumed["steps"] == 4
     assert resumed["last_losses"] == pytest.approx(full["last_losses"], rel=1e-5)
     assert resumed["val_loss_after"] == pytest.approx(full["val_loss_after"], rel=1e-5)
+
+
+def test_templates_that_drop_tool_calls_get_the_text_format():
+    from model_lab.train.render import prepare_messages, supports_tools
+
+    class Tok:
+        def __init__(self, keeps_calls):
+            self.chat_template = "{% for m in messages %}{{ m.role }}{% endfor %} tools"
+            self.keeps = keeps_calls
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None, **kw):
+            out = " ".join(t["function"]["name"] for t in tools or [])
+            for m in messages:
+                out += f"<{m['role']}>{m.get('content') or ''}"
+                if self.keeps and m.get("tool_calls"):
+                    out += json.dumps([c["function"] for c in m["tool_calls"]])
+            return out
+
+    dropping, keeping = Tok(False), Tok(True)
+    assert supports_tools(keeping) and not supports_tools(dropping)
+    e = generate(per_family=2, seed=1)
+    tool_ex = next(x for x in e if any(m.get("tool_calls") for m in x.messages))
+    msgs, tools = prepare_messages(dropping, tool_ex)
+    assert tools == [] and any("<tool_call>" in (m.get("content") or "") for m in msgs)
