@@ -12,11 +12,10 @@ from typing import Any, Dict
 from fastapi import APIRouter, Depends
 
 from backend.app.core.auth import require_client
-from backend.app.core.config import get_config
 from backend.app.db.models import DBManager
 from backend.app.memory.semantic_store import get_semantic_store
 from backend.app.models.model_manager import get_model_manager
-from intelligence.core import ConversationLog, IntelligenceEngine
+from intelligence.core import IntelligenceEngine
 from shared.protocols import ChatRequest
 
 router = APIRouter(prefix="/api/chat", tags=["chat"], dependencies=[Depends(require_client)])
@@ -37,11 +36,8 @@ def _device_context() -> str:
 def get_engine() -> IntelligenceEngine:
     global _engine
     if _engine is None:
-        _engine = IntelligenceEngine(
-            router=get_model_manager().router,
-            history=ConversationLog(get_config().data_dir / "hub_conversations.db"),
-            memory=get_semantic_store().store,
-        )
+        # Same runtime as every device: one model-selection, history and engine path.
+        _engine = get_model_manager().runtime.engine(memory=get_semantic_store().store)
     return _engine
 
 

@@ -23,7 +23,7 @@ from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import ToolRegistry, default_registry
 from intelligence.core import EngineLimits, EngineResult, IntelligenceEngine
 from intelligence.inference.base import CancelToken
-from intelligence.inference.router import ModelTarget, build_default_router
+from intelligence.inference.router import ModelTarget
 from shared.safety import SafetyManager
 
 
@@ -53,7 +53,13 @@ class JarvisAgent:
     ):
         self.session_id = session_id or str(uuid.uuid4())
         self.settings = get_settings()
-        self.router = router or build_default_router(self.settings.ollama_base_url)
+        if router is None:
+            # The same runtime every JARVIS process uses: registry model, hardware-aware
+            # selection, smaller fallbacks, offline-capable backends.
+            from intelligence.runtime import get_device_runtime
+
+            router = get_device_runtime(self.settings.data_dir, ollama_url=self.settings.ollama_base_url).router
+        self.router = router
         if model:
             self.router.set_route("chat", [ModelTarget("ollama", model)] + self.router.routes.get("chat", []))
             self.router.set_route("tools", self.router.routes["chat"])

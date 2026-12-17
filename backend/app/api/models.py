@@ -30,3 +30,13 @@ def select_model(req: ModelSwitchRequest):
         raise HTTPException(status_code=400, detail=f"Model '{req.model}' is not installed. Available: {available}")
     model_mgr.set_active_model(req.model)
     return {"success": True, "active_model": req.model}
+
+
+@router.post("/rollback")
+def rollback_model():
+    """Restore the previously active model (e.g. after a failed upgrade)."""
+    try:
+        name = model_mgr.rollback()
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"success": True, "active_model": name}

@@ -30,6 +30,7 @@ class OllamaBackend(InferenceBackend):
         self.timeout = timeout
         # Assistant replies default to no visible reasoning: lower latency on CPUs/phones.
         self.think = think
+        self._thinking_only: Dict[str, bool] = {}
 
     def available(self) -> bool:
         try:
@@ -55,12 +56,31 @@ class OllamaBackend(InferenceBackend):
             pass
         return {}
 
+    def thinking_only(self, model: str) -> bool:
+        """True for models that always reason (e.g. Qwen3-*-Thinking-2507).
+
+        Such models ignore ``think: false`` and write their reasoning into the
+        answer. Their template has no branch for thinking switched off (hybrid
+        templates test ``not $.Think``), so we detect them from /api/show and
+        request ``think: true`` instead: the reasoning then arrives in the
+        separate ``thinking`` field and the answer stays clean.
+        """
+        if model not in self._thinking_only:
+            try:
+                info = requests.post(f"{self.base_url}/api/show", json={"model": model}, timeout=5).json()
+                caps = info.get("capabilities") or []
+                template = info.get("template") or ""
+                self._thinking_only[model] = "thinking" in caps and "not $.Think" not in template
+            except (requests.RequestException, ValueError):
+                return False  # unknown: do not cache, try again next time
+        return self._thinking_only[model]
+
     def _payload(self, messages, model, tools, options, stream) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"model": model, "messages": messages, "stream": stream, "options": options or {}}
         if tools:
             payload["tools"] = tools
         if self.think is not None:
-            payload["think"] = self.think
+            payload["think"] = True if (self.think is False and self.thinking_only(model)) else self.think
         return payload
 
     def chat(self, messages, model, tools=None, options=None, cancel: Optional[CancelToken] = None) -> ChatResult:
