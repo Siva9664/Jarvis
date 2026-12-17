@@ -1,6 +1,6 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
-import { Approval, Candidate, NodeError, NodeStatus, Peer, nodeApi, nodeToken } from '../services/node'
+import { Approval, Candidate, Conflict, NodeError, NodeStatus, Peer, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -21,11 +21,17 @@ export default function Node() {
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [models, setModels] = useState<Awaited<ReturnType<typeof nodeApi.models>> | null>(null)
+  const [inventory, setInventory] = useState<Awaited<ReturnType<typeof nodeApi.discover>> | null>(null)
+  const [resources, setResources] = useState<Resources | null>(null)
+  const [runs, setRuns] = useState<TrainingRun[]>([])
+  const [conflicts, setConflicts] = useState<Conflict[]>([])
+  const [pkgPath, setPkgPath] = useState('')
+  const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [offer, setOffer] = useState<{ code: string; expires_at: number } | null>(null)
   const [join, setJoin] = useState({ address: '', code: '' })
   const [chat, setChat] = useState({ message: '', device: '', reply: '' })
-  const [memory, setMemory] = useState({ fact: '', query: '', hits: [] as { id: string; content: string }[] })
+  const [memory, setMemory] = useState({ fact: '', share: false, query: '', hits: [] as { id: string; content: string }[] })
   const [busy, setBusy] = useState(false)
 
   const refresh = useCallback(async () => {
@@ -38,12 +44,24 @@ export default function Node() {
     }
   }, [])
 
+  const refreshSlow = useCallback(async () => {
+    if (!nodeToken.get()) return
+    const [m, inv, res, tr, cf] = await Promise.allSettled([nodeApi.models(), nodeApi.discover(), nodeApi.resources(),
+      nodeApi.training(), nodeApi.conflicts()])
+    if (m.status === 'fulfilled') setModels(m.value)
+    if (inv.status === 'fulfilled') setInventory(inv.value)
+    if (res.status === 'fulfilled') setResources(res.value)
+    if (tr.status === 'fulfilled') setRuns(tr.value)
+    if (cf.status === 'fulfilled') setConflicts(cf.value)
+  }, [])
+
   useEffect(() => {
     refresh()
-    nodeApi.models().then(setModels).catch(() => undefined)
-    const t = setInterval(refresh, 2000)
-    return () => clearInterval(t)
-  }, [refresh, token])
+    refreshSlow()
+    const fast = setInterval(refresh, 2000)
+    const slow = setInterval(refreshSlow, 10000)
+    return () => { clearInterval(fast); clearInterval(slow) }
+  }, [refresh, refreshSlow, token])
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
@@ -77,6 +95,7 @@ export default function Node() {
         >{estopActive ? 'Lift emergency stop' : 'EMERGENCY STOP (all devices)'}</button>
       </header>
       {error && <div className="text-amber-400 text-sm">{error}</div>}
+      {notice && <div className="text-emerald-400 text-sm cursor-pointer" onClick={() => setNotice("")}>{notice}</div>}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Section title={`Approvals (${approvals.length})`}>
@@ -114,7 +133,13 @@ export default function Node() {
                 <span className={p.connected ? 'text-emerald-400' : 'text-gray-500'}>●</span> {p.name}
                 <span className="text-xs text-gray-500"> {p.revoked ? 'revoked' : p.scopes.join(', ')} · code {p.sas}</span>
               </div>
-              {!p.revoked && <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.revoke(p.device_id))}>Revoke</button>}
+              {!p.revoked && (
+                <div className="flex gap-2">
+                  {p.connected && <button className={`${btn} bg-gray-700`} title="Two-way sync of facts you marked as shared"
+                    onClick={() => run(async () => { const r = await nodeApi.memorySync(p.device_id); setNotice(`Memory sync with ${p.name}: pulled ${r.pulled}, pushed ${r.pushed}`) })}>Sync memory</button>}
+                  <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.revoke(p.device_id))}>Revoke</button>
+                </div>
+              )}
             </div>
           ))}
           <div className="flex gap-2">
@@ -133,14 +158,52 @@ export default function Node() {
 
         <Section title="Model">
           <p className="text-sm">Profile <b>{models?.profile}</b> · active <b>{models?.active_model?.name ?? (models?.routes.chat?.[0] || '—')}</b></p>
-          <p className="text-xs text-gray-500">Fallbacks: {(models?.routes.chat || []).slice(1).join(', ') || 'none'}</p>
-          <button className={`${btn} bg-gray-700`} onClick={() => run(async () => { await nodeApi.rollback(); setModels(await nodeApi.models()) })}>Roll back to previous model</button>
+          <p className="text-xs text-gray-500">Fallbacks: {(models?.routes.chat || []).slice(1).join(', ') || 'none'} · tools route: {models?.routes.tools?.[0] || '—'}</p>
+          {resources && (
+            <p className="text-xs text-gray-400">
+              RAM {Math.round(resources.ram_available_mb / 1024 * 10) / 10} / {Math.round(resources.ram_total_mb / 1024 * 10) / 10} GB free ·
+              budget {Math.round(resources.memory_budget_mb / 1024 * 10) / 10} GB ·
+              {resources.max_temp_c !== null ? ` ${Math.round(resources.max_temp_c)} °C ·` : ''}
+              {resources.battery_percent !== null ? ` battery ${resources.battery_percent}%${resources.on_ac_power ? ' (charging)' : ''} ·` : ''}
+              {resources.disk_free_gb !== null ? ` ${Math.round(resources.disk_free_gb)} GB disk free` : ''}
+            </p>
+          )}
+          {(inventory?.registered || []).filter(m => m.status !== 'rejected').map(m => (
+            <div key={m.name} className="flex justify-between items-center text-sm">
+              <span>{m.name} <span className="text-xs text-gray-500">{m.backend} · {m.status}{typeof m.metrics.pass_rate === 'number' ? ` · pass ${m.metrics.pass_rate}` : ''}</span></span>
+              {m.status === 'candidate' && (
+                <button className={`${btn} bg-emerald-700`} title="Promote if it scores at least as well; a live health check rolls back on failure"
+                  onClick={() => run(async () => {
+                    const r = await nodeApi.upgrade(m.name, typeof m.metrics.pass_rate !== 'number')
+                    setNotice(r.status === 'upgraded' ? `Now running ${r.active}` : `Upgrade failed health check (${r.health.error}); still running ${r.active ?? 'the previous model'}`)
+                  })}>Upgrade</button>
+              )}
+            </div>
+          ))}
+          <div className="flex gap-2">
+            <input className={input} placeholder="Model package folder (with manifest.json)" value={pkgPath} onChange={e => setPkgPath(e.target.value)} />
+            <button className={`${btn} bg-blue-600`} onClick={() => run(async () => { const e = await nodeApi.install(pkgPath); setNotice(`Installed ${e.name} (checksum verified) as a candidate`); setPkgPath('') })}>Install</button>
+          </div>
+          <button className={`${btn} bg-gray-700`} onClick={() => run(async () => { await nodeApi.rollback(); await refreshSlow() })}>Roll back to previous model</button>
+        </Section>
+
+        <Section title="Training">
+          {runs.length === 0 && <p className="text-sm text-gray-500">No training runs on this device. Training runs where the model lab is installed; finished models arrive here as packages.</p>}
+          {runs.map(r => (
+            <div key={r.run} className="text-sm space-y-1">
+              <div className="flex justify-between"><span><b>{r.run}</b> <span className="text-xs text-gray-500">{r.base_model} · {r.state}</span></span>
+                <span className="text-xs">step {r.step}/{r.max_steps}{r.loss !== null ? ` · loss ${r.loss}` : ''}{r.val_loss !== null ? ` · val ${r.val_loss}` : ''}</span></div>
+              <div className="h-1.5 bg-gray-800 rounded"><div className="h-1.5 bg-blue-500 rounded" style={{ width: `${Math.round((r.progress || 0) * 100)}%` }} /></div>
+              {r.result && <p className="text-xs text-gray-500">validation loss {r.result.val_loss_before} → {r.result.val_loss_after}</p>}
+            </div>
+          ))}
         </Section>
 
         <Section title="Memory">
           <div className="flex gap-2">
             <input className={input} placeholder="Teach JARVIS something" value={memory.fact} onChange={e => setMemory({ ...memory, fact: e.target.value })} />
-            <button className={`${btn} bg-blue-600`} onClick={() => run(async () => { await nodeApi.learn(memory.fact); setMemory(m => ({ ...m, fact: '' })) })}>Remember</button>
+            <label className="text-xs text-gray-400 flex items-center gap-1"><input type="checkbox" checked={memory.share} onChange={e => setMemory({ ...memory, share: e.target.checked })} /> share with my devices</label>
+            <button className={`${btn} bg-blue-600`} onClick={() => run(async () => { await nodeApi.learn(memory.fact, memory.share); setMemory(m => ({ ...m, fact: '' })) })}>Remember</button>
           </div>
           <div className="flex gap-2">
             <input className={input} placeholder="Search memory" value={memory.query} onChange={e => setMemory({ ...memory, query: e.target.value })} />
@@ -151,6 +214,13 @@ export default function Node() {
 
         <Section title={`Learning — ${candidates.length} examples awaiting your approval`}>
           <p className="text-xs text-gray-500">Nothing is used for training unless you approve it. Sensitive data is never proposed.</p>
+          {conflicts.map(c => (
+            <div key={c.record_id} className="text-sm border border-amber-700 rounded p-2">
+              <p className="text-amber-400 text-xs">These disagree — tell me which is right (search and correct it in Memory):</p>
+              <p>• {c.content}</p>
+              {c.conflicts_with.map(o => <p key={o.memory_id}>• {o.content}</p>)}
+            </div>
+          ))}
           {candidates.slice(0, 5).map(c => (
             <div key={c.id} className="text-sm border border-gray-700 rounded p-2">
               {c.messages.filter(m => m.role !== 'tool' && m.content).map((m, i) => <p key={i}><b>{m.role}:</b> {m.content}</p>)}

@@ -285,6 +285,14 @@ class Switch(BaseModel):
     model: str
     backend: str = "ollama"
 
+class Install(BaseModel):
+    package_dir: str
+    quant: Optional[str] = None
+
+class Upgrade(BaseModel):
+    model: str
+    force: bool = False  # owner override of the score gate; the live health check still applies
+
 
 
 def build_control_app(node: JarvisNode):
@@ -414,6 +422,42 @@ def build_control_app(node: JarvisNode):
             return node.runtime.rollback().to_dict()
         except RegistryError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/models/discover")
+    def discover():
+        return node.runtime.discover()
+
+    @app.get("/models/resources")
+    def resources():
+        return node.runtime.resources()
+
+    @app.post("/models/install")
+    def install(req: Install):
+        from intelligence.models import ModelStoreError
+
+        try:
+            return node.runtime.install(Path(req.package_dir).expanduser(), quant=req.quant).to_dict()
+        except ModelStoreError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/models/upgrade")
+    def upgrade(req: Upgrade):
+        from intelligence.registry import RegistryError
+
+        try:
+            return node.runtime.upgrade(req.model, force=req.force)
+        except RegistryError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/training")
+    def training():
+        from model_lab.progress import all_runs
+
+        return all_runs()
+
+    @app.get("/learning/conflicts")
+    def learning_conflicts():
+        return node.runtime.learning.conflicts()
 
     return app
 

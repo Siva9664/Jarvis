@@ -73,6 +73,21 @@ export interface Candidate {
   messages: { role: string; content: string }[]
 }
 
+export interface InstalledPackage { name: string; path: string; quant: string; bytes: number }
+export interface RegisteredModel { name: string; backend: string; ref: string; status: string; metrics: Record<string, unknown> }
+export interface Resources {
+  ram_available_mb: number; ram_total_mb: number; max_temp_c: number | null
+  battery_percent: number | null; on_ac_power: boolean; disk_free_gb: number | null; memory_budget_mb: number
+}
+export interface TrainingRun {
+  run: string; base_model: string; dataset: string; state: string; step: number; max_steps: number
+  progress: number | null; loss: number | null; val_loss: number | null
+  curve: { step: number; loss: number }[]; checkpoints: string[]
+  result: { status: string; steps: number; val_loss_before: number; val_loss_after: number } | null
+}
+export interface Conflict { record_id: string; memory_id: string; content: string; conflicts_with: { memory_id: string; content: string }[] }
+export interface UpgradeResult { status: 'upgraded' | 'rolled_back'; active: string | null; health: { ok: boolean; error?: string } }
+
 export const nodeApi = {
   status: () => call<NodeStatus>('/status'),
   peers: () => call<Peer[]>('/peers'),
@@ -87,7 +102,14 @@ export const nodeApi = {
   models: () => call<{ profile: string; active_model: { name: string } | null; routes: Record<string, string[]>; backends: Record<string, boolean> }>('/models'),
   switchModel: (model: string) => post('/models/switch', { model }),
   rollback: () => post<{ name: string }>('/models/rollback'),
-  learn: (content: string) => post('/memory', { content }),
+  learn: (content: string, share = false) => post('/memory', { content, share }),
+  memorySync: (id: string) => post<{ pulled: number; pushed: number; applied: Record<string, number> }>(`/peers/${id}/memory/sync`),
+  discover: () => call<{ packages: InstalledPackage[]; ollama: string[]; registered: RegisteredModel[] }>('/models/discover'),
+  resources: () => call<Resources>('/models/resources'),
+  install: (package_dir: string, quant?: string) => post<RegisteredModel>('/models/install', { package_dir, quant }),
+  upgrade: (model: string, force = false) => post<UpgradeResult>('/models/upgrade', { model, force }),
+  training: () => call<TrainingRun[]>('/training'),
+  conflicts: () => call<Conflict[]>('/learning/conflicts'),
   search: (q: string) => call<{ id: string; content: string; score: number }[]>(`/memory/search?q=${encodeURIComponent(q)}`),
   learning: () => call<{ stats: Record<string, unknown>; pending: Candidate[] }>('/learning'),
   decideCandidate: (id: string, approved: boolean) => post(`/learning/${id}`, { approved }),
