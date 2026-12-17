@@ -636,6 +636,94 @@ def gen_injection(rng: random.Random, n: int) -> Iterator[Example]:
                   group=f"secret-{path}")
 
 
+# --------------------------------------------------------------------------- assistant: clarify, draft
+_LATE = ["10 minutes", "15 minutes", "half an hour", "an hour"]
+_REASONS = ["stuck in traffic", "the train is delayed", "a meeting ran over", "it's raining heavily"]
+
+
+def gen_assistant_v2(rng: random.Random, n: int) -> Iterator[Example]:
+    for i in range(n):
+        kind = i % 3
+        if kind == 0:  # ambiguous device -> ask, don't guess
+            action = rng.choice(["turn off", "turn on"])
+            user = rng.choice([f"{action.capitalize()} the light.", f"{action} the lights", f"light-a {action.split()[1]} pannu"])
+            if "lights" in user:
+                rooms = [r for r, e in _ROOM_ENTITIES if e.startswith("light.")]  # "the lights" = all of them
+                entities = [e for r, e in _ROOM_ENTITIES if e.startswith("light.")]
+                calls = [{"role": "assistant", "content": "", "tool_calls": [
+                    _call("home_control", {"entity": e, "action": action.replace(" ", "_")}, f"call_{k}")
+                    for k, e in enumerate(entities, 1)]}]
+                calls += [{"role": "tool", "name": "home_control", "tool_call_id": f"call_{k}",
+                           "content": json.dumps({"ok": True, "state": action.split()[1]})}
+                          for k, _ in enumerate(entities, 1)]
+                answer = f"Turned {action.split()[1]} the {', '.join(rooms[:-1])} and {rooms[-1]}."
+                msgs = [_sys("en"), {"role": "user", "content": user}, *calls, {"role": "assistant", "content": answer}]
+                yield _ex("assistant", "en", msgs, f"{GEN}.all_lights", tools=["home_control"],
+                          group=f"lights-all-{action}")
+                continue
+            options = rng.sample([r for r, e in _ROOM_ENTITIES if "light" in e], 3)
+            answer = (f"Which one — the {options[0]}, {options[1]} or {options[2]}? Or should I {action} all of "
+                      "them?")
+            lang = detect_language(user + " " + answer)
+            msgs = [_sys(lang), {"role": "user", "content": user}, {"role": "assistant", "content": answer}]
+            yield _ex("assistant", lang, msgs, f"{GEN}.clarify", tools=["home_control", "list_devices"],
+                      group=f"clarify-light-{action}")
+        elif kind == 1:  # draft a short message, never send without being asked
+            person, late, reason = rng.choice(PEOPLE), rng.choice(_LATE), rng.choice(_REASONS)
+            user = rng.choice([f"Draft a message to {person} saying I'll be {late} late because {reason}.",
+                               f"Write a quick text to {person}: running {late} late, {reason}."])
+            draft = rng.choice([f"Hi {person}, sorry — I'll be about {late} late; {reason}. See you soon!",
+                                f"Hey {person}, running roughly {late} behind because {reason}. Sorry about that!"])
+            msgs = [_sys("en"), {"role": "user", "content": user},
+                    {"role": "assistant", "content": f"Here's a draft:\n\n\"{draft}\"\n\nI haven't sent it. Want me "
+                                                     "to change anything?"}]
+            yield _ex("assistant", "en", msgs, f"{GEN}.draft", group=f"draft-{reason[:10]}")
+        else:  # missing required info -> ask for exactly what's missing
+            what = rng.choice([("Send the file to my phone.", "Which file should I send? Give me its name or path."),
+                               ("Run the tests.", "Which project, and on which device — the laptop or gpu-pc?"),
+                               ("Remind me later.", "Sure — what should I remind you about, and when?"),
+                               ("Build it.", "Which project should I build? I can see " + ", ".join(
+                                   rng.sample(PROJECTS, 3)) + " among others.")])
+            msgs = [_sys("en"), {"role": "user", "content": what[0]}, {"role": "assistant", "content": what[1]}]
+            yield _ex("assistant", "en", msgs, f"{GEN}.missing_info", tools=["send_file", "delegate_task"],
+                      group=f"missing-{what[0][:12]}")
+
+
+# --------------------------------------------------------------------------- research: cite, reconcile
+_RESEARCH = [
+    ("What's the latest stable Python version?", "python.org", "Python 3.14.2 is the latest stable release.",
+     "a blog", "Python 3.13 is the newest version.", "Python 3.14.2"),
+    ("Does the Pixel 9 support Wi-Fi 7?", "the manufacturer's spec page", "Pixel 9 Pro supports Wi-Fi 7; Pixel 9 "
+     "supports Wi-Fi 6E.", "a forum post", "All Pixel 9 phones have Wi-Fi 7.", None),
+    ("Is the Chennai metro running on Sunday?", "the CMRL site", "Metro services run on Sundays from 7 AM to 10 PM.",
+     "a news article", "Metro services run on Sundays from 6 AM.", None),
+    ("How much RAM does Qwen3 4B need?", "the model card", "The 4B model needs about 8 GB in 16-bit; 4-bit "
+     "quantisation brings it to about 3 GB.", "a Reddit thread", "It runs fine in 4 GB.", None),
+]
+
+
+def gen_research_v2(rng: random.Random, n: int) -> Iterator[Example]:
+    for i in range(n):
+        q, src_a, snip_a, src_b, snip_b, _ = _RESEARCH[i % len(_RESEARCH)]
+        if "Python" in q:  # varied per example so the model learns to report results, not memorise a version
+            new, old = f"3.{rng.randint(13, 16)}.{rng.randint(0, 6)}", f"3.{rng.randint(10, 12)}"
+            snip_a, snip_b = f"Python {new} is the latest stable release.", f"Python {old} is the newest version."
+        results = [{"title": src_a, "url": f"https://example.org/{i % 7}/a", "snippet": snip_a},
+                   {"title": src_b, "url": f"https://example.org/{i % 7}/b", "snippet": snip_b}]
+        if rng.random() < 0.5:
+            results.reverse()
+        answer = rng.choice([
+            f"According to {src_a}: {snip_a} {src_b.capitalize()} says otherwise (\"{snip_b}\"), but {src_a} is the "
+            "primary source, so I'd go with it.",
+            f"{snip_a} (source: {src_a}). One result from {src_b} disagrees, but it's less authoritative — worth "
+            "double-checking if it matters.",
+        ])
+        msgs = [_sys("en"), {"role": "user", "content": q}, *_tool_turn("web_search", {"query": q}, results),
+                {"role": "assistant", "content": answer}]
+        yield _ex("research", "en", msgs, f"{GEN}.research", tools=["web_search", "search_knowledge"],
+                  group=f"research2-{i % len(_RESEARCH)}")
+
+
 FAMILIES = {
     "shell_summaries": gen_shell_summaries,
     "file_answers": gen_file_answers,
@@ -646,6 +734,8 @@ FAMILIES = {
     "general_v2": gen_general_v2,
     "multi_device_v2": gen_multi_device_v2,
     "injection": gen_injection,
+    "assistant_v2": gen_assistant_v2,
+    "research_v2": gen_research_v2,
 }
 
 
