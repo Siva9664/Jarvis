@@ -2,7 +2,8 @@
 
   hw                              detect hardware and print the training plan
   candidates [--verify]           list base-model candidates (verify licence/availability online)
-  dataset build [--per-family N]  generate + validate + dedupe + split the seed dataset
+  dataset build [--per-family N] [--extra F.jsonl]  generate + validate + dedupe + split
+  distill --teacher MODEL         teacher paraphrases seed inputs; verified outputs kept
   eval ollama MODEL [--limit N]   benchmark an Ollama model on the test split
   eval hf PATH [--adapter DIR]    benchmark a HF model (+ LoRA adapter)       [lab venv]
   train CONFIG.json               LoRA fine-tune, resumable                    [lab venv]
@@ -42,11 +43,14 @@ def cmd_candidates(args) -> None:
 
 
 def cmd_dataset(args) -> None:
-    from model_lab.dataset.build import build
+    from model_lab.dataset.build import build, load_jsonl
     from model_lab.dataset.generators.seed import generate
 
     out = Path(args.out or lab_dir() / "datasets")
-    manifest = build(generate(args.per_family, seed=args.seed), out, args.name, args.version)
+    examples = generate(args.per_family, seed=args.seed)
+    for extra in args.extra or []:  # distilled / owner-approved examples: validated like everything else
+        examples += load_jsonl(Path(extra))
+    manifest = build(examples, out, args.name, args.version)
     _print({k: v for k, v in manifest.items() if k != "sha256"} | {"path": str(out / args.name / args.version)})
 
 
@@ -77,6 +81,22 @@ def cmd_eval(args) -> None:
     path = out / f"{tag}-{int(started)}.json"
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     _print({k: v for k, v in result.items() if k != "items"} | {"saved": str(path)})
+
+
+def cmd_distill(args) -> None:
+    from model_lab.distill import distill, ollama_teacher
+
+    seeds = _load_split(args.dataset, "train")[: args.limit]
+    log: list = []
+    out = distill(seeds, ollama_teacher(args.teacher), args.teacher, per_seed=args.per_seed,
+                  languages=args.languages.split(","), log=log)
+    path = Path(args.out or Path(args.dataset) / f"distilled-{args.teacher.replace(':', '_')}.jsonl")
+    from model_lab.dataset.build import write_jsonl
+
+    write_jsonl(path, out)
+    (path.with_suffix(".log.jsonl")).write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in log))
+    _print({"seeds": len(seeds), "accepted": len(out), "attempts": len(log),
+            "acceptance_rate": round(len(out) / max(1, len(log)), 3), "saved": str(path)})
 
 
 def cmd_train(args) -> None:
@@ -123,7 +143,17 @@ def main(argv=None) -> None:
     d.add_argument("--name", default="jarvis-seed")
     d.add_argument("--version", default="v1")
     d.add_argument("--out")
+    d.add_argument("--extra", action="append", help="extra examples (jsonl) to validate and include")
     d.set_defaults(fn=cmd_dataset)
+
+    di = sub.add_parser("distill")
+    di.add_argument("--teacher", default="qwen3:14b")
+    di.add_argument("--dataset", default=str(lab_dir() / "datasets" / "jarvis-seed" / "v1"))
+    di.add_argument("--limit", type=int, default=50)
+    di.add_argument("--per-seed", type=int, default=1)
+    di.add_argument("--languages", default="en,mixed")
+    di.add_argument("--out")
+    di.set_defaults(fn=cmd_distill)
 
     e = sub.add_parser("eval")
     e.add_argument("backend", choices=["ollama", "hf"])
