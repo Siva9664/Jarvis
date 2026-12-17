@@ -13,7 +13,7 @@ Last updated: 2026-12-17. Branch `phase-16-decentralized-foundation`. Plan and r
 | App integration (node control API + dashboard "This device" page) | done for desktop/web; Android pending |
 | Model lab pipeline (dataset → validate → dedupe → split → LoRA → checkpoints → eval → export → registry) | done and exercised on real models |
 | Real fine-tuning run | **not yet run** — blocked on AC power (see Blockers). No training result below is simulated. |
-| Dataset | v2: 2,891 validated examples (target 5,000) |
+| Dataset | v2: 3,015 validated examples (target 5,000) |
 
 ## Code changes since the recovered state
 
@@ -56,11 +56,9 @@ Last updated: 2026-12-17. Branch `phase-16-decentralized-foundation`. Plan and r
 |---|---|---|---|---|---|
 | pilot-v1 | 745 | — | 335 | — | — |
 | v1 | 2,010 | 1,483 | 527 | 472 / 15 / 40 | 138 |
-| v2 | 9,299 | 6,408 | **2,891** | 2,586 / 121 / 184 | 446 |
+| v2 | 10,099 | 7,084 | **3,015** | 2,709 / 122 / 184 | 461 |
 
-v2 by category: personal_memory 647, device_control 487, reasoning_math 452, multi_device 378, coding 164,
-general 164, error_recovery 144, tool_calling 141, knowledge_retrieval 121, task_planning 96, security 79,
-research 10, assistant 8. By language: en 2,445, mixed 378, ta 68.
+v2 by category: personal_memory 647, device_control 487, reasoning_math 452, multi_device 378, coding 164, general 164, error_recovery 144, tool_calling 141, assistant 124, knowledge_retrieval 121, task_planning 96, security 79, research 18. By language: en 2,554, mixed 393, ta 68.
 
 Every target is verified by construction: maths and budgets computed, code executed against tests, tool
 calls validated against the catalog and the live safety policy, shell/file answers derived from the tool
@@ -102,4 +100,4 @@ No fine-tuning run has completed yet. What exists and was verified on real model
 | No llama.cpp checkout | GGUF conversion step of export cannot run | clone llama.cpp and set `JARVIS_LLAMACPP_DIR` |
 | No Android SDK | no Android build, no on-device inference app | Android SDK + NDK (phase 18 with Tauri) |
 | Tamil / Tanglish review | 446 examples flagged needs_review | a native speaker reviews `needs_review` items |
-| Dataset at 2,891 of 5,000 | — | run verified distillation (English paraphrases auto-verified) on the GPU machine; add authored research/assistant content |
+| Dataset at 3,015 of 5,000 | — | run verified distillation (English paraphrases auto-verified) on the GPU machine; add authored research/assistant content |

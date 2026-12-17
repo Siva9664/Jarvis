@@ -7,7 +7,8 @@
   eval ollama MODEL [--limit N]   benchmark an Ollama model on the test split
   eval hf PATH [--adapter DIR]    benchmark a HF model (+ LoRA adapter)       [lab venv]
   train CONFIG.json               LoRA fine-tune, resumable                    [lab venv]
-  export RUN_DIR                  merge adapter, save, convert to GGUF if possible [lab venv]
+  export RUN_DIR [--quants Q4_K_M,Q5_K_M,Q8_0]  merge adapter -> GGUF package with manifest [lab venv]
+  export-base HF_DIR NAME         unmodified base model -> GGUF package (baseline) [lab venv]
   registry list|register|promote|rollback ...
 """
 
@@ -111,7 +112,14 @@ def cmd_train(args) -> None:
 def cmd_export(args) -> None:
     from model_lab.export import export_run
 
-    _print(export_run(Path(args.run_dir), quantize=args.quantize))
+    _print(export_run(Path(args.run_dir), quants=args.quants.split(","), name=args.name,
+                      ollama_quant=args.ollama))
+
+
+def cmd_export_base(args) -> None:
+    from model_lab.export import export_base
+
+    _print(export_base(Path(args.hf_dir), args.name, quants=args.quants.split(",")))
 
 
 def cmd_registry(args) -> None:
@@ -174,8 +182,16 @@ def main(argv=None) -> None:
 
     x = sub.add_parser("export")
     x.add_argument("run_dir")
-    x.add_argument("--quantize", default="q4_k_m")
+    x.add_argument("--quants", default="Q4_K_M,Q5_K_M,Q8_0")
+    x.add_argument("--name")
+    x.add_argument("--ollama", help="also create an Ollama model from this quant, e.g. Q4_K_M")
     x.set_defaults(fn=cmd_export)
+
+    xb = sub.add_parser("export-base")
+    xb.add_argument("hf_dir")
+    xb.add_argument("name")
+    xb.add_argument("--quants", default="Q4_K_M,Q5_K_M,Q8_0")
+    xb.set_defaults(fn=cmd_export_base)
 
     r = sub.add_parser("registry")
     r.add_argument("action", choices=["list", "register", "promote", "rollback"])

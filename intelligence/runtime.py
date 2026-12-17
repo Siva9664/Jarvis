@@ -26,7 +26,7 @@ from intelligence.inference.base import InferenceBackend
 from intelligence.inference.router import InferenceRouter, ModelTarget
 from intelligence.memory import HybridMemoryStore
 from intelligence.profiles import Profile, classify, memory_budget_mb
-from intelligence.registry import ModelEntry, ModelRegistry
+from intelligence.registry import ModelEntry, ModelRegistry, RegistryError
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,9 @@ MODEL_LADDER: Dict[Profile, List[tuple]] = {
     Profile.NANO: [("qwen3.5:0.8b", 900), ("qwen3:0.6b", 700)],
 }
 ALL_SIZES = {tag: mb for ladder in MODEL_LADDER.values() for tag, mb in ladder}
+# Which measured eval check decides each task route (model_lab.evaluate.harness check names).
+TASK_CHECKS = {"tools": "tool_name", "reasoning": "math"}
+HEALTH_PROMPT = [{"role": "user", "content": "Reply with the single word: ready"}]
 
 
 def _model_size(tag: str) -> int:
@@ -69,6 +72,9 @@ class IntelligenceRuntime:
         from intelligence.learning import LearningPipeline
 
         self.learning = LearningPipeline(self.data_dir / "learning.db", self.memory)
+        from intelligence.models import ModelStore
+
+        self.store = ModelStore(self.data_dir / "models", self.registry, role=role)
         self._lock = threading.Lock()
         self.router = InferenceRouter(self.backends, {})
         self.refresh_routes()
@@ -76,12 +82,15 @@ class IntelligenceRuntime:
     # --- backends & routes -----------------------------------------------------
     def _default_backends(self, ollama_url: Optional[str]) -> Dict[str, InferenceBackend]:
         from intelligence.inference.llamacpp_inprocess import LlamaCppInProcessBackend
+        from intelligence.inference.llamaserver import LlamaServerBackend
         from intelligence.inference.ollama import OllamaBackend
         from intelligence.inference.openai_compat import OpenAICompatBackend
 
+        in_process = LlamaCppInProcessBackend(self.data_dir / "models")
         backends: Dict[str, InferenceBackend] = {
             "ollama": OllamaBackend(ollama_url or os.getenv("JARVIS_OLLAMA_URL")),
-            "gguf": LlamaCppInProcessBackend(self.data_dir / "models"),
+            # GGUF: in-process binding when installed, else a managed llama-server subprocess
+            "gguf": in_process if in_process.available() else LlamaServerBackend(self.data_dir / "models"),
         }
         if os.getenv("JARVIS_LLAMACPP_URL"):
             backends["llamacpp"] = OpenAICompatBackend(os.environ["JARVIS_LLAMACPP_URL"])
@@ -122,12 +131,35 @@ class IntelligenceRuntime:
             ordered = [ordered[0]] + [t for t in ordered[1:] if t.backend != "ollama" or _model_size(t.model) <= first]
         return ordered
 
+    def task_targets(self, task: str, chat: List[ModelTarget]) -> List[ModelTarget]:
+        """Task-aware order: a registered model that measured better than the active one on the same
+        benchmark for this task's skill leads that task's route. Unmeasured models never jump ahead."""
+        check = TASK_CHECKS.get(task)
+        active = self.registry.active(self.role)
+        if check is None or active is None:
+            return chat
+        bench = active.metrics.get("benchmark")
+        base_score = (active.metrics.get("checks") or {}).get(check)
+        best = None
+        for entry in self.registry.list(self.role):
+            if entry.status in ("rejected",) or entry.name == active.name or entry.metrics.get("benchmark") != bench:
+                continue
+            score = (entry.metrics.get("checks") or {}).get(check)
+            if score is None or (base_score is not None and score <= base_score):
+                continue
+            if best is None or score > best[0]:
+                best = (score, entry)
+        if best is None:
+            return chat
+        lead = ModelTarget(best[1].backend, best[1].ref)
+        return [lead] + [t for t in chat if (t.backend, t.model) != (lead.backend, lead.model)]
+
     def refresh_routes(self) -> None:
         with self._lock:
             chat = self.chat_targets()
             self.router.set_route("chat", chat)
-            self.router.set_route("tools", chat)
-            self.router.set_route("reasoning", chat)
+            self.router.set_route("tools", self.task_targets("tools", chat))
+            self.router.set_route("reasoning", self.task_targets("reasoning", chat))
             self.router.set_route("embed", [ModelTarget("ollama", os.getenv("JARVIS_EMBED_MODEL",
                                                                              "qwen3-embedding:0.6b"))])
             self.router.invalidate()
@@ -144,6 +176,57 @@ class IntelligenceRuntime:
         entry = self.registry.rollback(self.role)
         self.refresh_routes()
         return entry
+
+    # --- install / upgrade ------------------------------------------------------
+    def install(self, package_dir: Path, quant: Optional[str] = None) -> ModelEntry:
+        """Verify and install a model package as a candidate. Never changes the running model."""
+        budget = memory_budget_mb(self.hardware, self.profile)
+        return self.store.install(Path(package_dir), quant=quant, max_bytes=None if quant else budget * 1024 * 1024)
+
+    def health_check(self, entry: ModelEntry, timeout_s: float = 120.0) -> Dict[str, Any]:
+        backend = self.backends.get(entry.backend)
+        if backend is None or not backend.available():
+            return {"ok": False, "error": f"backend {entry.backend} unavailable"}
+        try:
+            res = backend.chat(HEALTH_PROMPT, entry.ref, options={"temperature": 0, "num_predict": 64})
+        except Exception as exc:  # noqa: BLE001 - any failure fails the check
+            return {"ok": False, "error": str(exc)[:300]}
+        ok = bool(res.content.strip()) and res.duration_s <= timeout_s
+        return {"ok": ok, "reply": res.content[:80], "duration_s": round(res.duration_s, 2),
+                **({} if ok else {"error": "empty reply or too slow"})}
+
+    def upgrade(self, name: str, force: bool = False) -> Dict[str, Any]:
+        """Promote a candidate (score-gated unless forced), health-check it live, and roll back to the
+        previous model if the check fails. The assistant keeps a working model either way."""
+        entry = self.registry.get(name)
+        if entry is None:
+            raise RegistryError(f"unknown model {name}")
+        previous = self.registry.active(self.role)
+        promoted = self.registry.promote(name, force=force, reason="upgrade")
+        check = self.health_check(promoted)
+        if check["ok"]:
+            self.refresh_routes()
+            return {"status": "upgraded", "active": name, "previous": previous.name if previous else None,
+                    "health": check}
+        if previous is not None:
+            self.registry.rollback(self.role, reason=f"health check failed: {check.get('error')}")
+        else:
+            self.registry.demote(name)
+        self.refresh_routes()
+        active = self.registry.active(self.role)
+        return {"status": "rolled_back", "active": active.name if active else None, "rejected": name,
+                "health": check}
+
+    def discover(self) -> Dict[str, Any]:
+        return {"packages": [m.__dict__ | {"manifest": None} for m in self.store.installed()],
+                "ollama": self._installed("ollama"),
+                "registered": [e.to_dict() for e in self.registry.list(self.role)]}
+
+    def resources(self) -> Dict[str, Any]:
+        hw = detect()
+        return {"ram_available_mb": hw.ram_available_mb, "ram_total_mb": hw.ram_total_mb,
+                "max_temp_c": hw.max_temp_c, "battery_percent": hw.battery_percent, "on_ac_power": hw.on_ac_power,
+                "disk_free_gb": hw.disk_free_gb, "memory_budget_mb": memory_budget_mb(hw, classify(hw))}
 
     # --- engine ---------------------------------------------------------------
     def engine(self, *, tools=None, authorize: Optional[Callable] = None, device_context: str = "",

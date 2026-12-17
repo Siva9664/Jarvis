@@ -136,6 +136,16 @@ class ModelRegistry:
                        now))
         return self.get(name)  # type: ignore[return-value]
 
+    def demote(self, name: str, reason: str = "failed health check") -> None:
+        """Reject a model even if it is active (used when there is nothing to roll back to)."""
+        now = time.time()
+        with closing(self._conn()) as c, c:
+            row = c.execute("SELECT role FROM models WHERE name = ?", (name,)).fetchone()
+            c.execute("UPDATE models SET status = 'rejected' WHERE name = ?", (name,))
+            if row:
+                c.execute("INSERT INTO promotions (role, from_name, to_name, reason, at) VALUES (?,?,?,?,?)",
+                          (row["role"], None, name, f"demoted: {reason}", now))  # nothing to roll back to
+
     def reject(self, name: str) -> None:
         with closing(self._conn()) as c, c:
             c.execute("UPDATE models SET status = 'rejected' WHERE name = ? AND status != 'active'", (name,))
