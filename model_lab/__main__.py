@@ -45,11 +45,12 @@ def cmd_candidates(args) -> None:
 
 def cmd_dataset(args) -> None:
     from model_lab.dataset.build import build, load_jsonl
-    from model_lab.dataset.generators import scenarios, seed
+    from model_lab.dataset.generators import scenarios, seed, v3
 
     out = Path(args.out or lab_dir() / "datasets")
-    examples = seed.generate(args.per_family, seed=args.seed) + scenarios.generate(args.per_family,
-                                                                                    seed=args.seed + 10)
+    examples = (seed.generate(args.per_family, seed=args.seed)
+                + scenarios.generate(args.per_family, seed=args.seed + 10)
+                + v3.generate(args.per_family, seed=args.seed + 20))
     for extra in args.extra or []:  # distilled / owner-approved examples: validated like everything else
         examples += load_jsonl(Path(extra))
     manifest = build(examples, out, args.name, args.version)

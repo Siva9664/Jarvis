@@ -435,3 +435,67 @@ def test_templates_that_drop_tool_calls_get_the_text_format():
     tool_ex = next(x for x in e if any(m.get("tool_calls") for m in x.messages))
     msgs, tools = prepare_messages(dropping, tool_ex)
     assert tools == [] and any("<tool_call>" in (m.get("content") or "") for m in msgs)
+
+
+# --- dataset v3 families: answers re-verified independently -------------------------------
+
+def _v3(name, n=60, seed=11):
+    import random
+
+    from model_lab.dataset.generators import v3
+
+    return list(v3.FAMILIES[name](random.Random(seed), n))
+
+
+def test_v3_families_all_validate():
+    import random
+
+    from model_lab.dataset.generators import v3
+
+    for name, fn in v3.FAMILIES.items():
+        for e in fn(random.Random(5), 25):
+            assert validate(e).ok, (name, validate(e).errors)
+
+
+def test_v3_debugging_fixes_really_pass_and_bugs_really_fail():
+    import re
+    import subprocess
+    import sys
+
+    from model_lab.dataset.generators.v3 import _BUGS
+
+    tests_by_key = {k: t for k, _, _, t, _, _ in _BUGS}
+    for e in _v3("debugging", 24):
+        fixed = re.search(r"```python\n(.*?)```", e.messages[-1]["content"], re.S).group(1)
+        fname = re.search(r"def (\w+)", fixed).group(1)
+        key = next(k for k, names in __import__("model_lab.dataset.generators.v3", fromlist=["_FNAMES"])
+                   ._FNAMES.items() if fname in names)
+        tests = tests_by_key[key].format(f=fname)
+        assert subprocess.run([sys.executable, "-I", "-c", fixed + "\n" + tests]).returncode == 0
+
+
+def test_v3_weekday_and_notification_answers_recompute():
+    import re
+
+    from model_lab.dataset.generators.v3 import WEEKDAYS
+
+    for e in _v3("logic", 120):
+        m = re.match(r"If today is (\w+), what day of the week will it be in (\d+) days\?", e.messages[1]["content"])
+        if m:
+            want = WEEKDAYS[(WEEKDAYS.index(m.group(1)) + int(m.group(2))) % 7]
+            assert e.messages[-1]["content"].startswith(want)
+    for e in _v3("notifications"):
+        items = json.loads(e.messages[3]["content"])["answer"]
+        assert f"You have {len(items)} notifications" in e.messages[-1]["content"]
+        received = sum(int(it["text"].split()[0][1:]) for it in items if " received from " in it["text"])
+        assert (f"₹{received}" in e.messages[-1]["content"]) == (received > 0)
+
+
+def test_v3_comparisons_pick_the_right_product():
+    for e in _v3("compare"):
+        results = json.loads(e.messages[3]["content"])
+        vals = {r["title"].removesuffix(" specs"): int("".join(ch for ch in r["snippet"].split(": ", 1)[1].split()[1]
+                                                              if ch.isdigit()) or 0) for r in results}
+        spec = results[0]["snippet"].split(": ", 1)[1].split()[0]
+        best = (min if spec in ("price", "weight") else max)(vals, key=vals.get)
+        assert e.messages[-1]["content"].startswith(best)
