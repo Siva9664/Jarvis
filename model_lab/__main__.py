@@ -62,24 +62,72 @@ def _load_split(dataset: str, split: str):
     return load_jsonl(Path(dataset) / f"{split}.jsonl")
 
 
+# One budget for every backend so results stay comparable (thinking models need the room; others stop early).
+DEFAULT_EVAL_TOKENS = 2048
+
+
+def _benchmark_id(dataset: str, split: str, limit: int | None = None) -> str:
+    """Results are comparable only with the same split file, harness version and token budget."""
+    import hashlib
+
+    from model_lab.evaluate.harness import HARNESS_VERSION
+
+    digest = hashlib.sha256((Path(dataset) / f"{split}.jsonl").read_bytes()).hexdigest()[:12]
+    subset = f"/first{limit}" if limit else ""
+    return f"{Path(dataset).parent.name}/{Path(dataset).name}/{split}@{digest}{subset}/h{HARNESS_VERSION}"
+
+
+def _peak_rss_mb(pid: int) -> float | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        return None
+    return None
+
+
 def cmd_eval(args) -> None:
-    from model_lab.evaluate.harness import evaluate, ollama_generator
+    from model_lab.evaluate.harness import backend_generator, evaluate, ollama_generator
 
     examples = _load_split(args.dataset, args.split)
+    server = None
     if args.backend == "ollama":
-        gen = ollama_generator(args.model, max_tokens=args.max_new_tokens or 2048)
+        budget = args.max_new_tokens or DEFAULT_EVAL_TOKENS
+        gen = ollama_generator(args.model, max_tokens=budget)
+    elif args.backend == "gguf":
+        from intelligence.inference.llamaserver import LlamaServerBackend
+
+        budget = args.max_new_tokens or DEFAULT_EVAL_TOKENS
+        server = LlamaServerBackend(threads=args.threads, n_ctx=4096)
+        gen = backend_generator(server, args.model, budget)
     else:
         from model_lab.train.hf import hf_generator
 
-        gen = hf_generator(args.model, adapter=args.adapter, max_new_tokens=args.max_new_tokens or 256)
+        budget = args.max_new_tokens or DEFAULT_EVAL_TOKENS
+        gen = hf_generator(args.model, adapter=args.adapter, max_new_tokens=budget)
     started = time.time()
-    result = evaluate(examples, gen, limit=args.limit,
-                      progress=lambda n, t: print(f"  {n}/{t}", file=sys.stderr, end="\r"))
+    try:
+        result = evaluate(examples, gen, limit=args.limit,
+                          progress=lambda n, t: print(f"  {n}/{t}", file=sys.stderr, end="\r"))
+        if server is not None and server.resident_pid:
+            result["peak_rss_mb"] = _peak_rss_mb(server.resident_pid)
+    finally:
+        if server is not None:
+            server.stop()
+    if args.backend == "hf":
+        import resource
+
+        result["peak_rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+    model_path = Path(args.model)
     result.update({"model": args.model, "adapter": args.adapter, "backend": args.backend, "dataset": args.dataset,
-                   "split": args.split, "started_at": started, "wall_s": round(time.time() - started, 1)})
+                   "split": args.split, "benchmark": _benchmark_id(args.dataset, args.split, args.limit),
+                   "max_new_tokens": budget, "limit": args.limit, "started_at": started,
+                   "wall_s": round(time.time() - started, 1),
+                   "model_bytes": model_path.stat().st_size if model_path.is_file() else None})
     out = Path(args.out or lab_dir() / "benchmarks")
     out.mkdir(parents=True, exist_ok=True)
-    tag = f"{args.backend}-{Path(args.model).name.replace(':', '_')}{'-' + Path(args.adapter).name if args.adapter else ''}"
+    tag = f"{args.backend}-{model_path.name.replace(':', '_')}{'-' + Path(args.adapter).name if args.adapter else ''}"
     path = out / f"{tag}-{int(started)}.json"
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     _print({k: v for k, v in result.items() if k != "items"} | {"saved": str(path)})
@@ -165,14 +213,15 @@ def main(argv=None) -> None:
     di.set_defaults(fn=cmd_distill)
 
     e = sub.add_parser("eval")
-    e.add_argument("backend", choices=["ollama", "hf"])
+    e.add_argument("backend", choices=["ollama", "hf", "gguf"])
     e.add_argument("model")
     e.add_argument("--dataset", default=str(lab_dir() / "datasets" / "jarvis-seed" / "v1"))
     e.add_argument("--split", default="test")
     e.add_argument("--adapter")
     e.add_argument("--limit", type=int)
     e.add_argument("--max-new-tokens", type=int, default=None,
-                   help="default: 2048 for ollama (thinking models spend tokens reasoning), 256 for hf")
+                   help="default 2048 for every backend, so results are comparable")
+    e.add_argument("--threads", type=int, default=None)
     e.add_argument("--out")
     e.set_defaults(fn=cmd_eval)
 

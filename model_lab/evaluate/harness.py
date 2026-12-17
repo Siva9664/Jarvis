@@ -150,6 +150,21 @@ def summarize(items: List[ItemScore]) -> Dict[str, Any]:
     }
 
 
+HARNESS_VERSION = 2
+
+
+def backend_generator(backend, model: str, max_tokens: int) -> Generator:
+    """Any JARVIS inference backend (ollama, gguf via llama-server, OpenAI-compatible)."""
+
+    def gen(messages, tools):
+        res = backend.chat(messages, model, tools=tools or None,
+                           options={"temperature": 0, "num_predict": max_tokens, "seed": 0})
+        calls = [{"function": {"name": c.name, "arguments": c.arguments}} for c in res.tool_calls]
+        return res.content, calls, res.completion_tokens
+
+    return gen
+
+
 def ollama_generator(model: str, base_url: Optional[str] = None, max_tokens: int = 384) -> Generator:
     from intelligence.inference.ollama import OllamaBackend
 

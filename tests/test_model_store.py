@@ -228,3 +228,26 @@ def test_llama_server_backend_unavailable_without_binary(tmp, monkeypatch):
 def test_llama_status_reports_checkout_state(monkeypatch, tmp):
     monkeypatch.setenv("JARVIS_LLAMACPP_DIR", str(tmp))
     assert llama_status()["available"] is False
+
+
+def test_real_quantized_model_installs_upgrades_and_answers(tmp):
+    """Real GGUF through a real llama-server (skips unless the toolchain and a package exist)."""
+    from model_lab import lab_dir
+    from model_lab.export import llama_dir
+
+    d = llama_dir()
+    pkg = lab_dir() / "packages" / "smollm2-135m-base"
+    server = d / "build" / "bin" / "llama-server" if d else None
+    if not (server and server.is_file() and (pkg / "manifest.json").is_file()):
+        pytest.skip("llama.cpp build or smollm2-135m-base package not present")
+    gguf = LlamaServerBackend(tmp / "rt" / "models", binary=str(server), threads=2)
+    rt = IntelligenceRuntime(tmp / "rt", hardware=hw(), backends={"gguf": gguf,
+                                                                  "ollama": FakeBackend("ollama", [], up=False)})
+    try:
+        entry = rt.install(pkg, quant="Q4_K_M")
+        assert rt.store.verify(entry.name)
+        assert rt.upgrade(entry.name, force=True)["status"] == "upgraded"
+        result = rt.engine().respond("s1", "What is the capital of France? One word.")
+        assert result.ok and "paris" in result.content.lower()
+    finally:
+        gguf.stop()
