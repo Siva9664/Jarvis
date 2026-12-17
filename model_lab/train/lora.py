@@ -186,7 +186,7 @@ def train(cfg: TrainConfig) -> Dict[str, Any]:
                     loss = model(input_ids=ids.to(cfg.device), attention_mask=mask.to(cfg.device),
                                  labels=labels.to(cfg.device)).loss / cfg.grad_accum
                     loss.backward()
-                    accum_loss += float(loss)
+                    accum_loss += float(loss.detach())
                     tokens_seen += int(mask.sum())
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 optimizer.step()

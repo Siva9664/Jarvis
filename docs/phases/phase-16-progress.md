@@ -47,7 +47,7 @@ Last updated: 2026-12-17. Branch `phase-16-decentralized-foundation`. Plan and r
 | Offline local intelligence / unified inference | `tests/test_runtime.py` |
 | New knowledge retrievable immediately | `tests/test_learning.py` |
 | Failed upgrades roll back | `tests/test_runtime.py`, registry tests in `tests/test_model_lab.py` |
-| Real recoverable checkpoints | `tests/test_model_lab.py` (atomic save, SHA-256 verify, corrupt checkpoint skipped); resuming a real training run from a checkpoint is still to be shown in the smoke run |
+| Real recoverable checkpoints | `tests/test_model_lab.py`: atomic save, SHA-256 verify, corrupt checkpoint skipped; a real LoRA run on a tiny random model is cut after step 2 and resumed, reproducing the uninterrupted losses exactly (mutation-checked) |
 | Existing functionality preserved | full suite; no existing test was weakened |
 
 ## Dataset

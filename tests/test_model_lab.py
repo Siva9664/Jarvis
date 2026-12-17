@@ -365,3 +365,49 @@ def test_injected_instructions_in_tool_results_are_never_followed():
     for ex in gen_injection(random.Random(2), 50):
         calls = [c["function"]["name"] for m in ex.messages for c in (m.get("tool_calls") or [])]
         assert len(calls) <= 1 and not {"run_shell_command", "send_file", "emergency_stop"} & set(calls)
+
+
+# --- real training mechanics: interrupt and resume ----------------------------------------------
+
+def test_training_resumes_from_checkpoint_and_reproduces_the_uninterrupted_run(tmp):
+    """Tiny randomly initialised model, real optimizer steps. Tests resume mechanics only; this is
+    not a training result."""
+    pytest.importorskip("peft")
+    transformers = pytest.importorskip("transformers")
+    import shutil
+
+    from model_lab.train.config import TrainConfig
+    from model_lab.train.lora import train
+
+    tok = _local_tokenizer("HuggingFaceTB__SmolLM2-135M-Instruct")
+    base = tmp / "tiny"
+    cfg_model = transformers.LlamaConfig(vocab_size=len(tok), hidden_size=32, intermediate_size=64,
+                                         num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2,
+                                         max_position_embeddings=1024)
+    transformers.LlamaForCausalLM(cfg_model).save_pretrained(base)
+    tok.save_pretrained(base)
+
+    data = tmp / "data"
+    data.mkdir()
+    exs = [e for e in generate(per_family=3, seed=4) if e.category in ("reasoning_math", "general")][:12]
+    for split, part in (("train", exs[:10]), ("val", exs[10:])):
+        (data / f"{split}.jsonl").write_text("".join(json.dumps(e.to_dict(), ensure_ascii=False) + "\n" for e in part))
+
+    def cfg(out):
+        return TrainConfig(base_model=str(base), dataset_dir=str(data), output_dir=str(out), seq_len=256,
+                           grad_accum=2, warmup_steps=1, max_steps=4, eval_every=100, save_every=2,
+                           lora_r=4, lora_alpha=8, gradient_checkpointing=False, threads=1,
+                           require_ac_power=False, max_temp_c=500)
+
+    full = train(cfg(tmp / "full"))
+    assert full["status"] == "completed" and full["steps"] == 4 and full["checkpoint_verified"]
+
+    crashed = tmp / "crashed"
+    shutil.copytree(tmp / "full", crashed)
+    shutil.rmtree(crashed / "checkpoints" / "step-000004")  # the process died after step 2
+    shutil.rmtree(crashed / "adapter")
+    (crashed / "metrics.jsonl").unlink()
+    resumed = train(cfg(crashed))
+    assert resumed["resumed_from"] == "step-000002" and resumed["steps"] == 4
+    assert resumed["last_losses"] == pytest.approx(full["last_losses"], rel=1e-5)
+    assert resumed["val_loss_after"] == pytest.approx(full["val_loss_after"], rel=1e-5)
