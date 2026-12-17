@@ -61,11 +61,15 @@ class ReplayGuard:
         with self._lock:
             while self._seen:
                 oldest_key, ts = next(iter(self._seen.items()))
-                if now - ts > self.window or len(self._seen) >= self.max_entries:
+                if now - ts > self.window:
                     self._seen.pop(oldest_key)
                 else:
                     break
             if key in self._seen:
+                return False
+            if len(self._seen) >= self.max_entries:
+                # Never forget a nonce that is still fresh: that would re-open replay.
+                # Under flood, refuse new messages until old nonces age out.
                 return False
             self._seen[key] = now
             return True

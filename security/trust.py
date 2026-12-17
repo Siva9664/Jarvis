@@ -67,10 +67,17 @@ class TrustStore:
         return conn
 
     def add(self, identity: PublicIdentity, scopes: Set[Scope], address: Optional[str] = None) -> TrustedPeer:
-        """Trust a peer. Re-pairing a revoked device is refused: revoke is final."""
+        """Trust a peer. Re-pairing a revoked device is refused: revoke is final.
+
+        Re-pairing a known device may change its name, scopes and address, but
+        never its keys: a different exchange key would let a later pairing
+        silently redirect encrypted traffic. Unpair (revoke) first.
+        """
         existing = self.get(identity.device_id, include_revoked=True)
         if existing and existing.revoked:
             raise PermissionError(f"Device {identity.device_id} was revoked; it cannot be re-paired.")
+        if existing and existing.identity.exchange_key != identity.exchange_key:
+            raise PermissionError(f"Device {identity.device_id} presented a different exchange key; refusing.")
         now = time.time()
         with closing(self._conn()) as conn, conn:
             conn.execute(
@@ -78,7 +85,7 @@ class TrustStore:
                 INSERT INTO trusted_peers (device_id, name, signing_key, exchange_key, scopes, paired_at, address)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
-                    name = excluded.name, exchange_key = excluded.exchange_key,
+                    name = excluded.name,
                     scopes = excluded.scopes, address = COALESCE(excluded.address, trusted_peers.address)
                 """,
                 (

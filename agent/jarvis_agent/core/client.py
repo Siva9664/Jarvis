@@ -18,8 +18,6 @@ import platform
 import random
 import socket
 import time
-import uuid
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -30,48 +28,19 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from agent.jarvis_agent.adapters.base_adapter import BaseOSAdapter
 from agent.jarvis_agent.adapters.ubuntu_adapter import UbuntuComputeAdapter
 from agent.jarvis_agent.adapters.wayland_adapter import WaylandEndeavourAdapter
-from agent.jarvis_agent.coding.fixer import AutonomousFixer
 from agent.jarvis_agent.core.config import AgentConfig, get_agent_config
+from agent.jarvis_agent.core.executor import (  # noqa: F401 - re-exported for callers and tests
+    DISPATCHABLE_TOOLS,
+    MAX_CONCURRENT_TASKS,
+    MAX_TASK_SECONDS,
+    TaskExecutor,
+    validate_dispatch,
+)
 from security.identity import DeviceIdentity
-from shared.constants import ActionType
 from shared.protocols import registration_message
-from shared.safety import RiskLevel, SafetyManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("JarvisAgent")
-
-MAX_CONCURRENT_TASKS = 2
-MAX_TASK_SECONDS = 3600
-APPROVAL_TIMEOUT_SECONDS = 300
-MAX_OUTPUT_CHUNK = 16_000
-
-
-@dataclass(frozen=True)
-class ToolSpec:
-    action_type: ActionType
-    required_args: tuple
-
-
-# The only tools a hub may dispatch. Anything else is refused before any
-# safety evaluation, so a tool name can never smuggle a shell command.
-DISPATCHABLE_TOOLS: Dict[str, ToolSpec] = {
-    "run_shell_command": ToolSpec(ActionType.SHELL_COMMAND, ("command",)),
-    "run_and_fix_project": ToolSpec(ActionType.PROJECT_RUN, ("project_path",)),
-}
-
-
-def validate_dispatch(tool_name: Optional[str], args: Any) -> Optional[str]:
-    """Return an error string if the dispatched task is not runnable, else None."""
-    spec = DISPATCHABLE_TOOLS.get(tool_name or "")
-    if spec is None:
-        return f"tool '{tool_name}' is not dispatchable to this device"
-    if not isinstance(args, dict):
-        return "arguments must be an object"
-    for name in spec.required_args:
-        if not isinstance(args.get(name), str) or not args[name].strip():
-            return f"missing argument '{name}'"
-    return None
-
 
 def backoff_delay(attempt: int, base: float = 1.0, cap: float = 60.0) -> float:
     """Full-jitter exponential backoff: uniform(0, min(cap, base * 2^attempt))."""
@@ -96,11 +65,24 @@ class DeviceAgentDaemon:
         self.identity = identity or DeviceIdentity.load_or_create(key_dir, self.config.device_name)
         self.auth_token: Optional[str] = None
         self.running = False
-        self.emergency_stopped = False
-        self.pending_approvals: Dict[str, asyncio.Future] = {}
-        self.running_tasks: Dict[str, asyncio.Task] = {}
-        self._slots = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
-        self.safety = SafetyManager(mode="standard")
+        self.executor = TaskExecutor(work_dir=self.config.work_dir)
+
+    # The executor owns task state; these keep the daemon's public surface stable.
+    @property
+    def running_tasks(self) -> Dict[str, asyncio.Task]:
+        return self.executor.running_tasks
+
+    @property
+    def pending_approvals(self) -> Dict[str, asyncio.Future]:
+        return self.executor.pending_approvals
+
+    @property
+    def emergency_stopped(self) -> bool:
+        return self.executor.emergency_stopped
+
+    @property
+    def safety(self):
+        return self.executor.safety
 
     def _detect_adapter(self) -> BaseOSAdapter:
         distro = platform.version().lower() + platform.release().lower()
@@ -220,161 +202,7 @@ class DeviceAgentDaemon:
                 await self.handle_hub_message(ws, data)
 
     async def handle_hub_message(self, ws, data: Dict[str, Any]) -> None:
-        msg_type = data.get("type")
-        if msg_type == "task.dispatch":
-            task_id = str(data.get("task_id") or "")
-            if not task_id or task_id in self.running_tasks:
-                return  # duplicate dispatch: never run the same task twice
-            task = asyncio.create_task(self._run_task(ws, data))
-            self.running_tasks[task_id] = task
-            task.add_done_callback(lambda _t, tid=task_id: self.running_tasks.pop(tid, None))
-        elif msg_type == "approval.resolved":
-            fut = self.pending_approvals.get(str(data.get("approval_id")))
-            if fut is not None and not fut.done():
-                fut.set_result(bool(data.get("approved", False)))
-        elif msg_type == "task.cancel":
-            task = self.running_tasks.get(str(data.get("task_id")))
-            if task:
-                task.cancel()
-        elif msg_type == "agent.emergency_stop":
-            self.emergency_stop()
-        elif msg_type == "agent.resume":
-            self.emergency_stopped = False
-            logger.warning("Emergency stop lifted by the owner.")
-        elif msg_type == "error":
-            logger.warning("Hub error [%s]: %s", data.get("code"), data.get("message"))
+        await self.executor.handle(ws, data)
 
     def emergency_stop(self) -> None:
-        self.emergency_stopped = True
-        for task in list(self.running_tasks.values()):
-            task.cancel()
-        for fut in self.pending_approvals.values():
-            if not fut.done():
-                fut.set_result(False)
-        logger.warning("EMERGENCY STOP: all tasks cancelled; new tasks refused until resumed.")
-
-    # --- task execution -----------------------------------------------------
-    async def _complete(self, ws, task_id: str, success: bool, result=None, error: Optional[str] = None):
-        try:
-            await ws.send(json.dumps({"type": "task.completed", "task_id": task_id, "success": success,
-                                      "result": result or {}, "error": error}))
-        except ConnectionClosed:
-            logger.warning("Could not report completion of %s (disconnected)", task_id)
-
-    async def _run_task(self, ws, data: Dict[str, Any]) -> None:
-        task_id = str(data["task_id"])
-        try:
-            if self.emergency_stopped:
-                await self._complete(ws, task_id, False, error="Emergency stop is active on this device.")
-                return
-            async with self._slots:
-                await asyncio.wait_for(self._execute_task(ws, data), timeout=MAX_TASK_SECONDS)
-        except asyncio.CancelledError:
-            await self._stream_output(ws, task_id, "stderr", "Task cancelled.\n")
-            await self._complete(ws, task_id, False, error="cancelled")
-        except asyncio.TimeoutError:
-            await self._complete(ws, task_id, False, error=f"Task exceeded {MAX_TASK_SECONDS}s limit")
-        except Exception as e:  # noqa: BLE001
-            logger.exception("Task %s failed", task_id)
-            await self._complete(ws, task_id, False, error=str(e))
-
-    async def _execute_task(self, ws, data: Dict[str, Any]) -> None:
-        task_id = str(data["task_id"])
-        tool_name = data.get("tool_name")
-        args = data.get("arguments") or {}
-        problem = validate_dispatch(tool_name, args)
-        if problem:
-            await self._complete(ws, task_id, False, error=f"Rejected: {problem}")
-            return
-
-        await self._stream_output(ws, task_id, "stdout", f"[JARVIS] Starting task {task_id} ({tool_name})\n")
-        risk, reason = self.safety.evaluate(tool_name, args, is_dangerous_flag=True)
-        if risk == RiskLevel.BLOCKED:
-            await self._complete(ws, task_id, False, error=f"Blocked by safety policy: {reason}")
-            return
-        if risk in (RiskLevel.CONFIRM, RiskLevel.CONFIRM_PIN):
-            if not await self._request_approval(ws, task_id, tool_name, args, reason):
-                await self._complete(ws, task_id, False, error="Declined, rejected by policy, or timed out.")
-                return
-
-        if tool_name == "run_and_fix_project":
-            fixer = AutonomousFixer(project_path=args["project_path"])
-            await self._stream_output(ws, task_id, "stdout", f"Running autonomous debugger on {args['project_path']}\n")
-            res = await asyncio.to_thread(fixer.fix_and_verify, command=args.get("command"), max_iterations=3,
-                                          verbose=False)
-            await self._complete(ws, task_id, bool(res.get("success")), result=res)
-            return
-
-        timeout = int(min(float(data.get("timeout_seconds") or 600), MAX_TASK_SECONDS))
-        res = await self._run_shell(ws, task_id, args["command"], args.get("cwd"), timeout)
-        await self._complete(ws, task_id, res["success"], result=res)
-
-    async def _request_approval(self, ws, task_id: str, tool_name: str, args: Dict[str, Any], reason: str) -> bool:
-        appr_id = f"appr-{uuid.uuid4().hex}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.pending_approvals[appr_id] = fut
-        try:
-            await ws.send(json.dumps({
-                "type": "approval.challenge",
-                "approval_id": appr_id,
-                "task_id": task_id,
-                "action_type": DISPATCHABLE_TOOLS[tool_name].action_type.value,
-                "tool_name": tool_name,
-                "description": f"{tool_name} needs your approval: {reason}",
-                "payload": args,
-            }))
-            await self._stream_output(ws, task_id, "stdout", f"Waiting for approval: {reason}\n")
-            return await asyncio.wait_for(fut, timeout=APPROVAL_TIMEOUT_SECONDS)
-        except (asyncio.TimeoutError, ConnectionClosed):
-            return False
-        finally:
-            self.pending_approvals.pop(appr_id, None)
-
-    async def _run_shell(self, ws, task_id: str, command: str, cwd: Optional[str], timeout: int) -> Dict[str, Any]:
-        await self._stream_output(ws, task_id, "stdout", f"$ {command}\n")
-        proc = await asyncio.create_subprocess_shell(
-            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=cwd or str(self.config.work_dir if self.config.work_dir.exists() else Path.home()),
-            start_new_session=True,
-        )
-        tails = {"stdout": [], "stderr": []}
-
-        async def pump(stream, name):
-            while True:
-                line = await stream.readline()
-                if not line:
-                    return
-                text = line.decode(errors="replace")
-                tails[name] = (tails[name] + [text])[-200:]
-                await self._stream_output(ws, task_id, name, text)
-
-        try:
-            await asyncio.wait_for(asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"),
-                                                  proc.wait()), timeout=timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            self._kill(proc)
-            await proc.wait()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            return {"success": False, "exit_code": -1, "error": f"timed out after {timeout}s",
-                    "stdout": "".join(tails["stdout"]), "stderr": "".join(tails["stderr"])}
-        return {"success": proc.returncode == 0, "exit_code": proc.returncode,
-                "stdout": "".join(tails["stdout"]), "stderr": "".join(tails["stderr"])}
-
-    @staticmethod
-    def _kill(proc) -> None:
-        """Kill the whole process group so child processes (builds, servers) die too."""
-        try:
-            if hasattr(os, "killpg"):
-                os.killpg(proc.pid, 9)
-            else:  # pragma: no cover - Windows
-                proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-    async def _stream_output(self, ws, task_id: str, stream: str, content: str):
-        try:
-            await ws.send(json.dumps({"type": "task.output_stream", "task_id": task_id, "stream": stream,
-                                      "content": content[:MAX_OUTPUT_CHUNK]}))
-        except ConnectionClosed:
-            pass
+        self.executor.emergency_stop()
