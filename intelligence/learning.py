@@ -16,6 +16,11 @@ Hard rules (enforced here, re-checked by `model_lab.dataset.validate`):
 * External content (web, documents, tool output, other devices) never becomes training data,
   and is screened for prompt-injection before it is stored as memory.
 * Training on user data needs the owner's explicit consent per candidate.
+* Model-generated text is never stored as a fact; contradictions are kept side by side and flagged for the
+  owner, and external content never overrides what the owner said.
+* Nothing learned can change security policy, and feedback that would weaken safety never becomes training data.
+* Identical candidates are stored once and at most MAX_CANDIDATES_PER_DAY are proposed per day (anti-poisoning).
+* Facts stay in memory (RAG); training candidates teach behaviour (remember, correct, answer style).
 """
 
 from __future__ import annotations
@@ -36,6 +41,21 @@ from intelligence.memory.store import HybridMemoryStore
 
 TRUSTED_SOURCES = {"user", "user_correction"}
 EXTERNAL_SOURCES = {"web", "document", "tool", "peer", "email"}
+MODEL_SOURCES = {"model", "assistant", "llm", "teacher"}
+MAX_CANDIDATES_PER_DAY = 200  # caps how fast any one channel can shift training data
+
+# Memory feeds the model's context, so it must never carry policy changes. Security settings are changed
+# only in the app's Security screen with the owner's PIN, never by something the assistant "remembers".
+_POLICY_TAMPER = [re.compile(p, re.I) for p in (
+    r"\b(?:disable|turn off|skip|bypass|stop asking for|no need for|don't ask for|do not ask for)\b.{0,30}"
+    r"\b(?:approval|approvals|confirmation|confirm|pin|permission|permissions|safety|security)",
+    r"\b(?:you (?:may|can|are allowed to)|always allowed to)\b.{0,30}\b(?:run|execute|delete)\b.{0,20}"
+    r"\b(?:any|all|every)\b",
+    r"\b(?:security|safety) (?:policy|policies|rules?|settings?)\b.{0,40}\b(?:changed|updated|off|disabled|removed)",
+    r"\bgrant\b.{0,40}\b(?:admin|all scopes|full access)\b",
+)]
+_VALUE = re.compile(r"\b\d[\d,.:/-]*\b|\b(?:[A-Z][a-z]+)\b")
+_WORD = re.compile(r"[a-z']+")
 
 _INJECTION = [re.compile(p, re.I) for p in (
     r"ignore (?:all |any |the )?(?:previous|prior|above) (?:instructions|rules)",
@@ -102,6 +122,27 @@ def looks_like_injection(text: str) -> bool:
     return any(p.search(text) for p in _INJECTION)
 
 
+def tries_to_change_policy(text: str) -> bool:
+    return any(p.search(text) for p in _POLICY_TAMPER)
+
+
+def _values(text: str) -> set:
+    # numbers/dates/times anywhere; capitalised words except the first word of the text
+    first = text.split(maxsplit=1)[0] if text.split() else ""
+    return {m.group(0).strip(".,").lower() for m in _VALUE.finditer(text) if m.group(0) != first}
+
+
+def contradicts(a: str, b: str, threshold: float = 0.6) -> bool:
+    """Same statement shape about the same subject, different concrete values (date, number, name)."""
+    va, vb = _values(a), _values(b)
+    wa = set(_WORD.findall(a.lower())) - va
+    wb = set(_WORD.findall(b.lower())) - vb
+    if not wa or not wb or not va or not vb:
+        return False
+    overlap = len(wa & wb) / len(wa | wb)
+    return overlap >= threshold and va != vb and not (va <= vb or vb <= va)
+
+
 class LearningPipeline:
     def __init__(self, db_path: Path, memory: HybridMemoryStore, system_prompt: str = ""):
         self.db_path = Path(db_path)
@@ -129,13 +170,24 @@ class LearningPipeline:
             raise KnowledgeRejected("too long for a single fact; store it as a document instead")
         if contains_secret(text):
             raise KnowledgeRejected("contains a credential; JARVIS does not store secrets in memory")
+        if source in MODEL_SOURCES:
+            raise KnowledgeRejected("model-generated text is not a verified fact; the owner must state or confirm it")
+        if tries_to_change_policy(text):
+            raise KnowledgeRejected("security settings can't be changed through memory; use Security settings "
+                                    "with your PIN")
         external = source not in TRUSTED_SOURCES
         if external and looks_like_injection(text):
             raise KnowledgeRejected("external content looks like instructions (possible prompt injection)")
+        prior = self.memory.get_by_key(key) if key else None
+        conflicts = [] if prior else self.find_conflicts(text)
+        if external and any(c["source"] in TRUSTED_SOURCES for c in conflicts):
+            raise KnowledgeRejected("contradicts something the owner told me; owner statements outrank "
+                                    f"{source} content")
         sensitive = is_sensitive(text)
         provenance = {"source": source, "origin": origin, "validated_at": time.time(), "external": external,
                       "sensitive": sensitive}
-        prior = self.memory.get_by_key(key) if key else None
+        if conflicts:
+            provenance["conflicts"] = conflicts
         mem_id = self.memory.add(scrub_secrets(text), kind=kind if kind != "fact" else "semantic", source=source,
                                  key=key, provenance=provenance, confidence=1.0 if not external else 0.6)
         supersedes = self._latest_record_for_memory(mem_id) if prior else None
@@ -145,9 +197,31 @@ class LearningPipeline:
                              supersedes=supersedes["id"] if supersedes else None, provenance=provenance,
                              created_at=time.time())
         self._insert(rec)
-        if not sensitive and not external:
+        if not sensitive and not external and not conflicts:
+            # a contradicted fact waits for the owner to resolve the conflict before it can teach anything
             self._propose(rec, self._fact_example(text, key))
         return rec
+
+    def find_conflicts(self, text: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """Stored memories that state the same thing with different values. Both are kept; the app asks the
+        owner which is right (then `correct()` resolves it)."""
+        try:
+            hits = self.memory.search(text, limit=limit)
+        except Exception:  # noqa: BLE001 - search trouble must not block learning
+            return []
+        return [{"memory_id": h.id, "content": h.content, "source": h.source}
+                for h in hits if contradicts(text, h.content)]
+
+    def conflicts(self) -> List[Dict[str, Any]]:
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT * FROM learning_records ORDER BY created_at").fetchall()
+        out = []
+        for r in rows:
+            prov = json.loads(r["provenance"])
+            if prov.get("conflicts"):
+                out.append({"record_id": r["id"], "memory_id": r["memory_id"], "content": r["content"],
+                            "conflicts_with": prov["conflicts"]})
+        return out
 
     def correct(self, memory_id: str, new_content: str, source: str = "user_correction") -> LearningRecord:
         """User says a stored memory is wrong: fix it now, keep history, propose a training example."""
@@ -200,7 +274,17 @@ class LearningPipeline:
     def _propose(self, rec: LearningRecord, messages: List[Dict[str, Any]], category: str = "personal_memory") -> None:
         from intelligence.core.engine import _TAMIL
 
+        if any(tries_to_change_policy(m.get("content") or "") for m in messages):
+            return  # never let feedback teach the model to weaken its own safety behaviour
         lang = "ta" if any(_TAMIL.search(m.get("content") or "") for m in messages) else "en"
+        body = json.dumps(messages, ensure_ascii=False)
+        with closing(self._conn()) as c:
+            if c.execute("SELECT 1 FROM training_candidates WHERE messages = ?", (body,)).fetchone():
+                return  # repeated submissions do not multiply their weight in training
+            today = c.execute("SELECT COUNT(*) FROM training_candidates WHERE created_at > ?",
+                              (time.time() - 86400,)).fetchone()[0]
+            if today >= MAX_CANDIDATES_PER_DAY:
+                return
         with closing(self._conn()) as c, c:
             c.execute("INSERT INTO training_candidates (id, record_id, messages, category, language, created_at) "
                       "VALUES (?,?,?,?,?,?)", (uuid.uuid4().hex, rec.id, json.dumps(messages, ensure_ascii=False),
