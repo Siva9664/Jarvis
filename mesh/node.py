@@ -107,6 +107,8 @@ class PeerNode:
         chat_handler: Optional[ChatHandler] = None,
         capabilities: Optional[Dict[str, Any]] = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
+        memory_export: Optional[Callable[[str, float], List[Dict[str, Any]]]] = None,
+        memory_apply: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, int]]] = None,
     ):
         self.identity = identity
         self.trust = trust
@@ -116,6 +118,8 @@ class PeerNode:
         self.chat_handler = chat_handler
         self.capabilities = capabilities or {}
         self.on_estop = on_estop
+        self.memory_export = memory_export  # (peer_id, since) -> shared records only
+        self.memory_apply = memory_apply  # (peer_id, records) -> merge stats (records are screened there)
         self.pairing = PairingManager(identity, trust)
         self.replay = ReplayGuard()
         self.links: Dict[str, List[Link]] = {}
@@ -365,7 +369,7 @@ class PeerNode:
                     continue
                 if not P.allowed(peer.has_scope, msg_type):
                     await self.send(peer.device_id, P.ERROR, {"code": "forbidden", "request": msg_type,
-                                                              "task_id": body.get("task_id"),
+                                                              "task_id": body.get("task_id"), "rid": body.get("rid"),
                                                               "message": f"missing scope for {msg_type}"})
                     continue
                 try:
@@ -408,7 +412,11 @@ class PeerNode:
                 self.executor.resolve_approval(str(body.get("approval_id")), bool(body.get("approved")))
         elif msg_type == P.ESTOP:
             await self._apply_estop(body, from_peer=pid)
-        elif msg_type in (P.PONG, P.CHAT_REPLY):
+        elif msg_type == P.MEMORY_PULL:
+            await self._handle_memory_pull(peer, body)
+        elif msg_type == P.MEMORY_PUSH:
+            await self._handle_memory_push(peer, body)
+        elif msg_type in (P.PONG, P.CHAT_REPLY, P.MEMORY_CHANGES):
             fut = self.pending.pop(str(body.get("rid")), None)
             if fut is not None and not fut.done():
                 fut.set_result(body)
@@ -465,6 +473,49 @@ class PeerNode:
             await self.send(peer.device_id, P.CHAT_REPLY, {"rid": rid, "reply": reply, "by": self.device_id})
         except Exception as exc:  # noqa: BLE001
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "chat_failed", "message": str(exc)})
+
+    async def _handle_memory_pull(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
+        rid = body.get("rid")
+        if self.memory_export is None:
+            await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no memory here"})
+            return
+        try:
+            since = float(body.get("since") or 0.0)
+        except (TypeError, ValueError):
+            since = 0.0
+        records = await asyncio.to_thread(self.memory_export, peer.device_id, since)
+        await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "records": records[:P.MAX_SYNC_RECORDS],
+                                                           "more": len(records) > P.MAX_SYNC_RECORDS})
+
+    async def _handle_memory_push(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
+        rid = body.get("rid")
+        records = body.get("records")
+        if self.memory_apply is None or not isinstance(records, list):
+            await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no memory here"})
+            return
+        stats = await asyncio.to_thread(self.memory_apply, peer.device_id, records[:P.MAX_SYNC_RECORDS])
+        await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "stats": stats})
+
+    async def _request(self, peer_id: str, msg_type: str, body: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        rid = uuid.uuid4().hex
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        try:
+            await self.send(peer_id, msg_type, dict(body, rid=rid))
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self.pending.pop(rid, None)
+
+    async def pull_memory(self, peer_id: str, since: float = 0.0, timeout: float = 60.0) -> List[Dict[str, Any]]:
+        """A peer's shared memory changes (needs MEMORY_READ on that peer)."""
+        body = await self._request(peer_id, P.MEMORY_PULL, {"since": since}, timeout)
+        records = body.get("records")
+        return records if isinstance(records, list) else []
+
+    async def push_memory(self, peer_id: str, records: List[Dict[str, Any]], timeout: float = 60.0) -> Dict[str, int]:
+        """Offer our shared changes to a peer (needs MEMORY_WRITE on that peer)."""
+        body = await self._request(peer_id, P.MEMORY_PUSH, {"records": records}, timeout)
+        return body.get("stats") or {}
 
     async def _handle_challenge(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         """A peer running a task asks us (requester or owner device) to approve it."""

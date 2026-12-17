@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -67,7 +68,8 @@ class JarvisNode:
         self.discovery: Optional[Discovery] = None
         self.challenges: Dict[str, Dict[str, Any]] = {}  # approval_id -> challenge (+ future)
         self.mesh = PeerNode(self.identity, self.trust, host=host, port=port, executor=self.executor,
-                             chat_handler=self._peer_chat, capabilities={})
+                             chat_handler=self._peer_chat, capabilities={},
+                             memory_export=self._memory_export, memory_apply=self._memory_apply)
         self.mesh.approval_handler = self._on_challenge
         self.control_token = self._load_token()
 
@@ -103,6 +105,40 @@ class JarvisNode:
                                                      "is_android")},
             })
         return caps
+
+    # --- memory sync (shared records only; scopes enforced by the mesh) ---------------------------
+    def _memory_export(self, peer_id: str, since: float) -> List[Dict[str, Any]]:
+        return self.runtime.memory.export_changes(since)
+
+    def _memory_apply(self, peer_id: str, records: List[Dict[str, Any]]) -> Dict[str, int]:
+        from intelligence.learning import screen_synced
+
+        keep, dropped = screen_synced(records)
+        stats = self.runtime.memory.apply_changes(keep, from_device=peer_id)
+        return {**stats, "rejected": dropped}
+
+    def _sync_state(self) -> Dict[str, float]:
+        try:
+            return json.loads((self.data_dir / "memory_sync.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    async def sync_memory(self, peer_id: str) -> Dict[str, Any]:
+        """Two-way sync of shared memory with one peer: pull their changes since last time, push ours."""
+        state = self._sync_state()
+        last = float(state.get(peer_id, 0.0))
+        started = time.time()
+        pulled = await self.mesh.pull_memory(peer_id, since=last)
+        applied = await asyncio.to_thread(self._memory_apply, peer_id, pulled)
+        ours = [r for r in await asyncio.to_thread(self.runtime.memory.export_changes, last)
+                if r.get("origin_device") != peer_id]  # don't echo the peer's own records back
+        try:
+            pushed = await self.mesh.push_memory(peer_id, ours) if ours else {}
+        except (MeshError, asyncio.TimeoutError) as exc:
+            pushed = {"error": str(exc)}  # e.g. the peer did not grant us memory_write; the pull still counts
+        state[peer_id] = started
+        (self.data_dir / "memory_sync.json").write_text(json.dumps(state))
+        return {"pulled": len(pulled), "applied": applied, "pushed": len(ours), "peer_stats": pushed}
 
     def _peer_chat(self, peer_id: str, message: str) -> str:
         """A peer asks this device's model. No tools: remote chat can never act on this device."""
@@ -240,6 +276,7 @@ class Delegate(BaseModel):
 class Learn(BaseModel):
     content: str
     key: Optional[str] = None
+    share: bool = False  # sync to the owner's other paired devices that hold memory scopes
 
 class EStop(BaseModel):
     active: bool = True
@@ -336,10 +373,17 @@ def build_control_app(node: JarvisNode):
         from intelligence.learning import KnowledgeRejected
 
         try:
-            rec = node.runtime.learning.learn(req.content, key=req.key)
+            rec = node.runtime.learning.learn(req.content, key=req.key, share=req.share)
         except KnowledgeRejected as exc:
             raise HTTPException(400, str(exc)) from exc
         return rec.to_dict()
+
+    @app.post("/peers/{device_id}/memory/sync")
+    async def memory_sync(device_id: str):
+        try:
+            return await node.sync_memory(device_id)
+        except (MeshError, asyncio.TimeoutError) as exc:
+            raise HTTPException(409, f"memory sync failed: {exc}") from exc
 
     @app.get("/memory/search")
     def search(q: str, limit: int = 5):

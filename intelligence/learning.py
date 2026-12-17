@@ -118,6 +118,19 @@ def is_sensitive(text: str) -> bool:
     return contains_secret(text) or scrub_pii(text) != text
 
 
+def screen_synced(records: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], int]:
+    """Records from a paired device are data, not instructions: drop secrets, injection and policy changes."""
+    keep, dropped = [], 0
+    for rec in records:
+        text = str(rec.get("content") or "")
+        if rec.get("deleted_at") or not (contains_secret(text) or looks_like_injection(text)
+                                         or tries_to_change_policy(text)):
+            keep.append(rec)
+        else:
+            dropped += 1
+    return keep, dropped
+
+
 def looks_like_injection(text: str) -> bool:
     return any(p.search(text) for p in _INJECTION)
 
@@ -161,7 +174,7 @@ class LearningPipeline:
 
     # --- ingestion ------------------------------------------------------------
     def learn(self, content: str, *, source: str = "user", key: Optional[str] = None,
-              kind: str = "semantic", origin: Optional[str] = None) -> LearningRecord:
+              kind: str = "semantic", origin: Optional[str] = None, share: bool = False) -> LearningRecord:
         """Validate, store in memory (retrievable immediately) and record. Raises KnowledgeRejected."""
         text = (content or "").strip()
         if not text:
@@ -188,8 +201,12 @@ class LearningPipeline:
                       "sensitive": sensitive}
         if conflicts:
             provenance["conflicts"] = conflicts
+        # Only the owner's explicitly shared, non-sensitive facts may sync to their other devices.
+        scope = "shared" if share and not sensitive and not external else "private"
+        provenance["sync_scope"] = scope
         mem_id = self.memory.add(scrub_secrets(text), kind=kind if kind != "fact" else "semantic", source=source,
-                                 key=key, provenance=provenance, confidence=1.0 if not external else 0.6)
+                                 key=key, provenance=provenance, confidence=1.0 if not external else 0.6,
+                                 sync_scope=scope)
         supersedes = self._latest_record_for_memory(mem_id) if prior else None
         rec = LearningRecord(id=uuid.uuid4().hex, kind="correction" if prior else "fact", source=source,
                              content=text, memory_id=mem_id, sensitive=sensitive,
