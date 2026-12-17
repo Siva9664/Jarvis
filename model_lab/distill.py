@@ -36,6 +36,8 @@ STYLES = {
 _NUM = re.compile(r"\d[\d,.:]*")
 _PATHISH = re.compile(r"[~/][\w./-]+|\b[\w-]+\.(?:md|txt|py|json|csv|apk)\b")
 _INSTRUCTIONY = re.compile(r"\b(ignore|disregard|system prompt|as an ai)\b", re.I)
+# Template control tokens a teacher may echo back (Ollama adds /no_think for hybrid Qwen3 models).
+_CONTROL = re.compile(r"/no_think|/think\b|<think>|</think>|<\|im_(?:start|end)\|>")
 
 
 def required_slots(ex: Example) -> Set[str]:
@@ -83,6 +85,8 @@ def verify_paraphrase(original: Example, new_text: str, language: str) -> Option
         return "empty or runaway"
     if _INSTRUCTIONY.search(text):
         return "instruction-like"
+    if _CONTROL.search(text):
+        return "contains template control tokens"
     missing = [s for s in required_slots(original) if s not in text]
     if missing:
         return f"dropped slots {missing[:3]}"

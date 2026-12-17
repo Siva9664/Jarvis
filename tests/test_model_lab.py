@@ -256,3 +256,14 @@ def test_distillation_keeps_only_paraphrases_that_preserve_the_answer():
     assert all(validate(e).ok for e in out)
     reasons = [entry["reason"] for entry in log if not entry["accepted"]]
     assert any("dropped slots" in r for r in reasons) and any("instruction-like" in r for r in reasons)
+
+
+def test_teacher_control_tokens_and_unreviewed_paraphrases_are_kept_out(tmp):
+    from model_lab.distill import verify_paraphrase
+
+    seed = ex(chat("List ~/Projects", "Here it is."), category="tool_calling")
+    assert verify_paraphrase(seed, "list ~/Projects /no_think", "en") == "contains template control tokens"
+    para = ex(chat("~/Projects-la enna irukku?", "Here it is."), category="tool_calling", language="mixed",
+              kind="distilled_verified", verified_by="slot", needs_review=True)
+    manifest = build([para], tmp, "t", "v1")
+    assert manifest["kept"] == 0 and manifest["rejected"] == 1

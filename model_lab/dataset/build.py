@@ -51,10 +51,20 @@ def write_jsonl(path: Path, examples: Iterable[Example]) -> str:
     return h.hexdigest()
 
 
-def build(examples: List[Example], out_dir: Path, name: str, version: str) -> Dict:
+# Example sources whose `needs_review` items may be trained on before a human review.
+# Template text is authored and simple; teacher paraphrases can drift in meaning (seen
+# with Tamil), so they wait for a native speaker's review.
+UNREVIEWED_OK = {"synthetic_template", "authored"}
+
+
+def build(examples: List[Example], out_dir: Path, name: str, version: str,
+          unreviewed_ok: frozenset = frozenset(UNREVIEWED_OK)) -> Dict:
     accepted: List[Example] = []
     rejected: List[Tuple[str, List[str]]] = []
     for ex in examples:
+        if ex.provenance.needs_review and ex.provenance.kind not in unreviewed_ok:
+            rejected.append((ex.id, [f"awaiting human review ({ex.provenance.kind})"]))
+            continue
         rep = validate(ex)
         if rep.ok:
             accepted.append(ex)
