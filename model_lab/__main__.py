@@ -1,0 +1,164 @@
+"""`python -m model_lab <command>` — the lab's entry point.
+
+  hw                              detect hardware and print the training plan
+  candidates [--verify]           list base-model candidates (verify licence/availability online)
+  dataset build [--per-family N]  generate + validate + dedupe + split the seed dataset
+  eval ollama MODEL [--limit N]   benchmark an Ollama model on the test split
+  eval hf PATH [--adapter DIR]    benchmark a HF model (+ LoRA adapter)       [lab venv]
+  train CONFIG.json               LoRA fine-tune, resumable                    [lab venv]
+  export RUN_DIR                  merge adapter, save, convert to GGUF if possible [lab venv]
+  registry list|register|promote|rollback ...
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from model_lab import lab_dir
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+
+
+def cmd_hw(args) -> None:
+    from model_lab.planner import plan_training
+
+    plan = plan_training()
+    _print(plan.to_dict())
+
+
+def cmd_candidates(args) -> None:
+    from model_lab.candidates import CANDIDATES, verify_all
+
+    if args.verify:
+        _print(verify_all())
+    else:
+        _print([c.__dict__ for c in CANDIDATES])
+
+
+def cmd_dataset(args) -> None:
+    from model_lab.dataset.build import build
+    from model_lab.dataset.generators.seed import generate
+
+    out = Path(args.out or lab_dir() / "datasets")
+    manifest = build(generate(args.per_family, seed=args.seed), out, args.name, args.version)
+    _print({k: v for k, v in manifest.items() if k != "sha256"} | {"path": str(out / args.name / args.version)})
+
+
+def _load_split(dataset: str, split: str):
+    from model_lab.dataset.build import load_jsonl
+
+    return load_jsonl(Path(dataset) / f"{split}.jsonl")
+
+
+def cmd_eval(args) -> None:
+    from model_lab.evaluate.harness import evaluate, ollama_generator
+
+    examples = _load_split(args.dataset, args.split)
+    if args.backend == "ollama":
+        gen = ollama_generator(args.model)
+    else:
+        from model_lab.train.hf import hf_generator
+
+        gen = hf_generator(args.model, adapter=args.adapter, max_new_tokens=args.max_new_tokens)
+    started = time.time()
+    result = evaluate(examples, gen, limit=args.limit,
+                      progress=lambda n, t: print(f"  {n}/{t}", file=sys.stderr, end="\r"))
+    result.update({"model": args.model, "adapter": args.adapter, "backend": args.backend, "dataset": args.dataset,
+                   "split": args.split, "started_at": started, "wall_s": round(time.time() - started, 1)})
+    out = Path(args.out or lab_dir() / "benchmarks")
+    out.mkdir(parents=True, exist_ok=True)
+    tag = f"{args.backend}-{Path(args.model).name.replace(':', '_')}{'-' + Path(args.adapter).name if args.adapter else ''}"
+    path = out / f"{tag}-{int(started)}.json"
+    path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
+    _print({k: v for k, v in result.items() if k != "items"} | {"saved": str(path)})
+
+
+def cmd_train(args) -> None:
+    from model_lab.train.config import TrainConfig
+    from model_lab.train.lora import train
+
+    cfg = TrainConfig.load(Path(args.config))
+    _print(train(cfg))
+
+
+def cmd_export(args) -> None:
+    from model_lab.export import export_run
+
+    _print(export_run(Path(args.run_dir), quantize=args.quantize))
+
+
+def cmd_registry(args) -> None:
+    from model_lab.registry import ModelRegistry
+
+    reg = ModelRegistry(Path(args.db) if args.db else None)
+    if args.action == "list":
+        _print([e.to_dict() for e in reg.list()])
+    elif args.action == "register":
+        _print(reg.register(args.name, args.backend, args.ref, metrics=json.loads(args.metrics or "{}"),
+                            base=args.base).to_dict())
+    elif args.action == "promote":
+        _print(reg.promote(args.name, force=args.force).to_dict())
+    elif args.action == "rollback":
+        _print(reg.rollback().to_dict())
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(prog="model_lab")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("hw").set_defaults(fn=cmd_hw)
+    c = sub.add_parser("candidates")
+    c.add_argument("--verify", action="store_true")
+    c.set_defaults(fn=cmd_candidates)
+
+    d = sub.add_parser("dataset")
+    d.add_argument("action", choices=["build"])
+    d.add_argument("--per-family", type=int, default=60)
+    d.add_argument("--seed", type=int, default=16)
+    d.add_argument("--name", default="jarvis-seed")
+    d.add_argument("--version", default="v1")
+    d.add_argument("--out")
+    d.set_defaults(fn=cmd_dataset)
+
+    e = sub.add_parser("eval")
+    e.add_argument("backend", choices=["ollama", "hf"])
+    e.add_argument("model")
+    e.add_argument("--dataset", default=str(lab_dir() / "datasets" / "jarvis-seed" / "v1"))
+    e.add_argument("--split", default="test")
+    e.add_argument("--adapter")
+    e.add_argument("--limit", type=int)
+    e.add_argument("--max-new-tokens", type=int, default=256)
+    e.add_argument("--out")
+    e.set_defaults(fn=cmd_eval)
+
+    t = sub.add_parser("train")
+    t.add_argument("config")
+    t.set_defaults(fn=cmd_train)
+
+    x = sub.add_parser("export")
+    x.add_argument("run_dir")
+    x.add_argument("--quantize", default="q4_k_m")
+    x.set_defaults(fn=cmd_export)
+
+    r = sub.add_parser("registry")
+    r.add_argument("action", choices=["list", "register", "promote", "rollback"])
+    r.add_argument("--name")
+    r.add_argument("--backend")
+    r.add_argument("--ref")
+    r.add_argument("--base")
+    r.add_argument("--metrics")
+    r.add_argument("--force", action="store_true")
+    r.add_argument("--db")
+    r.set_defaults(fn=cmd_registry)
+
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

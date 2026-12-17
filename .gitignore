@@ -31,3 +31,13 @@ local.properties
 
 # Logs
 *.log
+
+# Model lab: weights, checkpoints, datasets and runs never go into git
+.venv-lab/
+model_lab/artifacts/
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.ckpt
+*.onnx

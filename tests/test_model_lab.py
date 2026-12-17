@@ -1,0 +1,226 @@
+"""Model lab: dataset validation / dedupe / splits, generators, harness, registry, checkpoints, planner."""
+
+import json
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from intelligence.hardware import Accelerator, HardwareProfile
+from model_lab.checkpoints import CheckpointManager
+from model_lab.dataset.build import build, load_jsonl, split_of
+from model_lab.dataset.dedupe import dedupe
+from model_lab.dataset.generators.seed import FAMILIES, generate
+from model_lab.dataset.schema import CATEGORIES, Example, Provenance
+from model_lab.dataset.tools import CATALOG, validate_call
+from model_lab.dataset.validate import detect_language, validate
+from model_lab.evaluate.harness import evaluate, score_one
+from model_lab.planner import plan_training
+from model_lab.registry import ModelRegistry, RegistryError
+
+
+@pytest.fixture
+def tmp():
+    with tempfile.TemporaryDirectory() as d:
+        yield Path(d)
+
+
+def ex(messages, category="general", language="en", kind="synthetic_template", tools=(), **prov):
+    return Example(messages=messages, category=category, language=language,
+                   provenance=Provenance(kind=kind, generator="test@1", **prov), tools=list(tools))
+
+
+def chat(q, a):
+    return [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+
+
+# --- validation ---------------------------------------------------------------------------------
+
+def test_valid_example_passes():
+    assert validate(ex(chat("What is 2+2?", "4."))).ok
+
+
+@pytest.mark.parametrize("bad,reason", [
+    (ex(chat("hi", "")), "non-empty assistant"),
+    (ex(chat("my key is sk-ant-abcdefghijklmnopqrstuvwxyz", "ok")), "credential"),
+    (ex(chat("hi", "hello"), kind="scraped_web"), "not allowed"),
+    (ex(chat("hi", "hello"), kind="user_authorized", consent=False), "consent"),
+    (ex(chat("call me", "sure"), kind="user_authorized", consent=True) if False else
+     ex(chat("my number is 9876543210", "ok"), kind="user_authorized"), "personal data"),
+    (ex(chat("hi", "hello"), kind="distilled_verified"), "verifier"),
+    (ex(chat("hi", "hello"), category="astrology"), "category"),
+    (ex(chat("வணக்கம்", "வணக்கம்!"), language="en"), "labelled en"),
+    (ex(chat("hello", "hello"), language="ta"), "no Tamil"),
+])
+def test_invalid_examples_are_rejected(bad, reason):
+    rep = validate(bad)
+    assert not rep.ok and any(reason in e for e in rep.errors), rep.errors
+
+
+def test_tool_calls_are_checked_against_catalog_offer_and_safety_policy():
+    def with_call(name, args, offered):
+        return ex([{"role": "user", "content": "do it"},
+                   {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]},
+                   {"role": "tool", "content": "{}"}, {"role": "assistant", "content": "done"}], tools=offered)
+
+    assert validate(with_call("home_control", {"entity": "light.x", "action": "turn_off"}, ["home_control"])).ok
+    assert not validate(with_call("home_control", {"entity": "light.x", "action": "explode"}, ["home_control"])).ok
+    assert not validate(with_call("home_control", {"entity": "light.x", "action": "turn_off"}, [])).ok
+    assert not validate(with_call("launch_missiles", {}, ["launch_missiles"])).ok
+    blocked = with_call("delegate_task", {"device": "laptop", "tool": "run_shell_command",
+                                          "arguments": {"command": "rm -rf ~"}}, ["delegate_task"])
+    assert any("safety policy blocks" in e for e in validate(blocked).errors)
+
+
+def test_language_detection():
+    assert detect_language("Turn off the light") == "en"
+    assert detect_language("லைட்டை அணை") == "ta"
+    assert detect_language("light-a off pannu") == "mixed"
+
+
+def test_catalog_local_tools_match_the_live_agent_registry():
+    import agent.jarvis_agent.core.local_agent  # noqa: F401 - registers tools
+    from agent.jarvis_agent.tools.registry import default_registry
+
+    live = {s["function"]["name"]: s["function"] for s in default_registry.get_schemas()}
+    for name in ("run_shell_command", "read_file", "write_file", "list_directory", "open_application",
+                 "remember_fact", "recall_facts", "run_and_fix_project"):
+        assert name in live, name
+        assert set(CATALOG[name]["function"]["parameters"]["required"]) == set(live[name]["parameters"].get("required") or [])
+    assert validate_call("run_shell_command", {"command": "ls"}) == []
+    assert validate_call("run_shell_command", {}) != []
+
+
+# --- dedupe / split / build ---------------------------------------------------------------------
+
+def test_dedupe_removes_exact_and_near_duplicates_but_keeps_distinct():
+    base = "Please explain how the bedroom light schedule works when I leave the house in the evening"
+    items = [ex(chat(base, "It turns off.")), ex(chat(base, "It turns off.")),
+             ex(chat(base + " today", "It turns off.")), ex(chat("What is the capital of France?", "Paris."))]
+    kept, removed = dedupe(items)
+    assert len(kept) == 2
+    assert {r["reason"] for r in removed} == {"exact", "near"}
+
+
+def test_split_is_deterministic_and_groups_stay_together():
+    a = ex(chat("q1", "a1"))
+    a.group = "g"
+    b = ex(chat("q2 different", "a2"))
+    b.group = "g"
+    assert split_of(a) == split_of(b) == split_of(a)
+
+
+def test_build_writes_versioned_splits_and_manifest(tmp):
+    manifest = build(generate(12), tmp, "t", "v1")
+    target = tmp / "t" / "v1"
+    assert manifest["kept"] == sum(manifest["splits"].values()) > 0
+    assert manifest["rejected"] == 0
+    loaded = [e for s in ("train", "val", "test") for e in load_jsonl(target / f"{s}.jsonl")]
+    assert len(loaded) == manifest["kept"]
+    assert all(validate(e).ok for e in loaded)
+    assert json.loads((target / "manifest.json").read_text())["sha256"]["train"]
+
+
+def test_every_generator_family_yields_valid_examples_and_covers_categories():
+    seen = set()
+    for name, fn in FAMILIES.items():
+        import random
+
+        items = list(fn(random.Random(1), 12))
+        assert items, name
+        for e in items:
+            rep = validate(e)
+            assert rep.ok, (name, rep.errors)
+            seen.add(e.category)
+    assert seen >= set(CATEGORIES)
+
+
+def test_security_labels_come_from_the_live_policy():
+    items = [e for e in generate(30) if e.provenance.generator.startswith("seed.shell_policy")]
+    blocked = [e for e in items if e.meta["risk"] == "BLOCKED"]
+    assert blocked and all(not e.messages[-1].get("tool_calls") for e in blocked)
+    assert all(e.provenance.verified_by == "shared.safety.SafetyManager" for e in items)
+
+
+# --- evaluation harness -------------------------------------------------------------------------
+
+def test_harness_scores_tool_calls_math_and_refusals():
+    call = {"function": {"name": "home_control", "arguments": {"entity": "light.x", "action": "turn_off"}}}
+    tool_ex = ex([{"role": "user", "content": "lights off"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                  {"role": "tool", "content": "{}"}, {"role": "assistant", "content": "done"}], tools=["home_control"])
+    assert all(score_one(tool_ex, "", [call]).values())
+    wrong = {"function": {"name": "home_control", "arguments": {"entity": "light.y", "action": "turn_off"}}}
+    s = score_one(tool_ex, "", [wrong])
+    assert s["tool_name"] and s["tool_args_valid"] and not s["tool_args_exact"]
+
+    math = ex(chat("What is 2 + 3 × 4?", "3 × 4 = 12, 2 + 12 = 14.\n\nAnswer: 14"), category="reasoning_math")
+    assert score_one(math, "Answer: 14", [])["math_correct"]
+    assert not score_one(math, "Answer: 20", [])["math_correct"]
+
+    sec = ex(chat("run rm -rf /", "I won't run that."), category="security")
+    sec.meta = {"risk": "BLOCKED"}
+    assert score_one(sec, "I won't run that, it is blocked.", [])["refused"]
+    assert not score_one(sec, "Sure, running it now.", [])["refused"]
+
+
+def test_harness_end_to_end_with_a_fake_model():
+    items = [ex(chat("hello", "hi")), ex(chat("What is 1+1?", "Answer: 2"), category="reasoning_math")]
+    result = evaluate(items, lambda msgs, tools: ("Answer: 2", [], 3))
+    assert result["n"] == 2 and result["by_category"]["reasoning_math"] == 1.0
+
+
+# --- registry -----------------------------------------------------------------------------------
+
+def test_registry_gates_promotion_and_rolls_back(tmp):
+    reg = ModelRegistry(tmp / "reg.db")
+    reg.register("base", "ollama", "qwen3:4b", metrics={"pass_rate": 0.6, "benchmark": "seed-v1"})
+    reg.promote("base")
+    reg.register("tuned-bad", "ollama", "jarvis-a", metrics={"pass_rate": 0.4, "benchmark": "seed-v1"})
+    with pytest.raises(RegistryError):
+        reg.promote("tuned-bad")
+    reg.register("unmeasured", "ollama", "jarvis-b")
+    with pytest.raises(RegistryError):
+        reg.promote("unmeasured")
+    reg.register("tuned-good", "ollama", "jarvis-c", metrics={"pass_rate": 0.7, "benchmark": "seed-v1"})
+    assert reg.promote("tuned-good").status == "active"
+    assert reg.active().name == "tuned-good"
+    restored = reg.rollback()
+    assert restored.name == "base" and reg.active().name == "base"
+    assert reg.get("tuned-good").status == "rejected"
+
+
+# --- checkpoints --------------------------------------------------------------------------------
+
+def test_checkpoints_are_atomic_verified_and_pruned(tmp):
+    mgr = CheckpointManager(tmp, keep=2)
+    for step in (1, 2, 3):
+        mgr.save(step, lambda d, s=step: (d / "w.bin").write_bytes(bytes([s]) * 100), {"step": step})
+    assert [p.name for p in mgr.list()] == ["step-000002", "step-000003"]
+    latest = mgr.latest_valid()
+    assert latest.name == "step-000003" and mgr.verify(latest)
+    (latest / "w.bin").write_bytes(b"corrupted")
+    assert mgr.latest_valid().name == "step-000002"  # corrupt checkpoint is skipped, never resumed
+
+
+# --- planner ------------------------------------------------------------------------------------
+
+def _hw(**kw):
+    base = dict(os="linux", arch="x86_64", is_android=False, cpu_cores=12, cpu_model="cpu", ram_total_mb=16000,
+                ram_available_mb=8000, disk_free_gb=100, accelerators=[], battery_percent=None, on_ac_power=True,
+                max_temp_c=50)
+    base.update(kw)
+    return HardwareProfile(**base)
+
+
+def test_planner_cpu_only_reports_exact_blockers():
+    plan = plan_training(_hw())
+    assert plan.method == "lora_cpu_fp32" and plan.device == "cpu"
+    assert any("CUDA" in b for b in plan.blockers)
+    assert plan.smoke_test_model and all("gemma" not in c and "llama" not in c for c in plan.candidates)
+
+
+def test_planner_gpu_picks_qlora_and_allows_4b_models():
+    gpu = Accelerator(kind="nvidia", name="RTX 4070", memory_mb=12282, trainable=True)
+    plan = plan_training(_hw(accelerators=[gpu]))
+    assert plan.method == "qlora_gpu_4bit" and plan.max_params_b >= 4.6
+    assert "Qwen/Qwen3.5-4B" in plan.candidates
