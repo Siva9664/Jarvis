@@ -23,23 +23,25 @@ Verified on 2026-12-17 by re-running the suite: `pytest` 120 passed, `ruff check
 
 ## 2. Requirements vs implementation
 
+Status as of 2026-12-17, end of the current session (initial assessment in git history).
+
 | Requirement | Status | Where / what is missing |
 |---|---|---|
 | Independent local device identity | done | `security/identity.py` |
-| Secure peer-to-peer pairing | partial → see §4 | primitives exist; no network transport; joiner never verifies the issuer knows the code; no proof of key possession |
-| LAN / Wi-Fi discovery | pending → see §4 | nothing yet |
-| Authenticated + encrypted peer channel | partial → see §4 | envelopes exist; no transport uses them |
-| Trusted-device registry | done | `security/trust.py` (exchange-key overwrite on re-pair to fix) |
-| Capability exchange (device + model) | pending | hub registration only |
-| Direct task delegation | pending | tasks only flow hub → agent |
-| Disconnect / reconnect handling | partial | hub client only |
-| Independent offline operation | partial | local CLI works offline with Ollama; no peer layer |
-| Distributed emergency stop + permissions | partial | hub broadcast only |
-| Hub optional | partial | agent still requires a hub |
-| Unified intelligence interface | partial | shared engine; backend and agent still build separate routers and memory; no in-process GGUF; no model registry / rollback |
-| Continuous learning pipeline | pending | memory corrections exist; no feedback → dataset → training loop |
-| Model lab / training | pending | — |
-| Android / desktop local inference | pending | `android/` is a legacy skeleton; Tauri app is phase 18 |
+| Secure peer-to-peer pairing | done | `security/pairing.py`, `mesh/node.py`: signed pair request, issuer confirmation MAC, 6-digit SAS |
+| LAN / Wi-Fi discovery | done | `mesh/discovery.py`: signed UDP beacons + explicit Tailscale targets |
+| Authenticated + encrypted peer channel | done | `mesh/node.py`: every frame is a sealed envelope, trust re-checked per frame |
+| Trusted-device registry | done | `security/trust.py` (keys of a known peer cannot be replaced) |
+| Capability exchange (device + model) | done | hello frame carries capabilities, scopes and e-stop state |
+| Direct task delegation | done | `mesh/node.py` + `agent/jarvis_agent/core/executor.py` |
+| Disconnect / reconnect handling | done | dial loop with backoff, outbox, re-dispatch on reconnect, executor dedupe |
+| Independent offline operation | done | `agent/jarvis_agent/node.py` (`jarvis-node`), runtime falls back to local models |
+| Distributed emergency stop + permissions | done | last-writer-wins e-stop gossip, APPROVE scope required |
+| Hub optional | done | node runs without the hub; hub pages are marked optional in the dashboard |
+| Unified intelligence interface | done | `intelligence/runtime.py` used by hub, agent and node; registry switching + rollback; in-process GGUF |
+| Continuous learning pipeline | done | `intelligence/learning.py`: immediate retrieval, versioned records, owner-approved candidates |
+| Model lab / training | partial | pipeline done and verified; real training blocked on AC power (see progress) |
+| Android / desktop local inference | pending | no Android SDK on this machine; Tauri app is phase 18 |
 
 ## 3. Security, architecture and logic issues found
 

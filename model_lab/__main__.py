@@ -44,10 +44,11 @@ def cmd_candidates(args) -> None:
 
 def cmd_dataset(args) -> None:
     from model_lab.dataset.build import build, load_jsonl
-    from model_lab.dataset.generators.seed import generate
+    from model_lab.dataset.generators import scenarios, seed
 
     out = Path(args.out or lab_dir() / "datasets")
-    examples = generate(args.per_family, seed=args.seed)
+    examples = seed.generate(args.per_family, seed=args.seed) + scenarios.generate(args.per_family,
+                                                                                    seed=args.seed + 10)
     for extra in args.extra or []:  # distilled / owner-approved examples: validated like everything else
         examples += load_jsonl(Path(extra))
     manifest = build(examples, out, args.name, args.version)
@@ -65,11 +66,11 @@ def cmd_eval(args) -> None:
 
     examples = _load_split(args.dataset, args.split)
     if args.backend == "ollama":
-        gen = ollama_generator(args.model)
+        gen = ollama_generator(args.model, max_tokens=args.max_new_tokens or 2048)
     else:
         from model_lab.train.hf import hf_generator
 
-        gen = hf_generator(args.model, adapter=args.adapter, max_new_tokens=args.max_new_tokens)
+        gen = hf_generator(args.model, adapter=args.adapter, max_new_tokens=args.max_new_tokens or 256)
     started = time.time()
     result = evaluate(examples, gen, limit=args.limit,
                       progress=lambda n, t: print(f"  {n}/{t}", file=sys.stderr, end="\r"))
@@ -162,7 +163,8 @@ def main(argv=None) -> None:
     e.add_argument("--split", default="test")
     e.add_argument("--adapter")
     e.add_argument("--limit", type=int)
-    e.add_argument("--max-new-tokens", type=int, default=256)
+    e.add_argument("--max-new-tokens", type=int, default=None,
+                   help="default: 2048 for ollama (thinking models spend tokens reasoning), 256 for hf")
     e.add_argument("--out")
     e.set_defaults(fn=cmd_eval)
 

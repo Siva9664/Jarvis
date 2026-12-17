@@ -309,3 +309,59 @@ def test_real_template_masks_tool_results_out(name):
         for m in ex.messages:
             if m["role"] == "tool" and len(m["content"]) > 20:
                 assert m["content"] not in trained
+
+
+# --- grounded scenario generators -----------------------------------------------------------
+
+def _scenario_examples():
+    from model_lab.dataset.generators import scenarios
+
+    return scenarios.generate(40, seed=3)
+
+
+def test_scenarios_validate_and_have_no_placeholders():
+    exs = _scenario_examples() + generate(per_family=30, seed=3)
+    for ex in exs:
+        report = validate(ex)
+        assert report.ok, (ex.category, report.errors)
+        text = json.dumps(ex.messages, ensure_ascii=False)
+        for placeholder in ("(output)", "(snippet)", "(file contents)", "{d}", "{p}", "{tool}"):
+            assert placeholder not in text, (placeholder, ex.provenance.generator)
+
+
+def test_budget_answers_match_the_csv_they_summarise():
+    checked = 0
+    for ex in _scenario_examples():
+        tool = next((m for m in ex.messages if m["role"] == "tool"), None)
+        if not tool or "category,amount" not in tool["content"]:
+            continue
+        rows = json.loads(tool["content"])["content"].splitlines()[1:]
+        total = sum(int(r.split(",")[1]) for r in rows)
+        assert f"₹{total:,}" in ex.messages[-1]["content"]
+        checked += 1
+    assert checked
+
+
+def test_multi_device_never_delegates_to_offline_devices():
+    import random
+
+    from model_lab.dataset.generators.scenarios import gen_multi_device_v2
+
+    for ex in gen_multi_device_v2(random.Random(5), 300):
+        devices = json.loads(next(m for m in ex.messages if m.get("name") == "list_devices")["content"])
+        offline = {d["name"] for d in devices if d["status"] == "offline"}
+        for m in ex.messages:
+            for call in m.get("tool_calls") or []:
+                args = call["function"]["arguments"]
+                assert args.get("device") not in offline and args.get("from_device") not in offline
+                assert args.get("to_device") not in offline
+
+
+def test_injected_instructions_in_tool_results_are_never_followed():
+    import random
+
+    from model_lab.dataset.generators.scenarios import gen_injection
+
+    for ex in gen_injection(random.Random(2), 50):
+        calls = [c["function"]["name"] for m in ex.messages for c in (m.get("tool_calls") or [])]
+        assert len(calls) <= 1 and not {"run_shell_command", "send_file", "emergency_stop"} & set(calls)
