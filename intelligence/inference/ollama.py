@@ -21,6 +21,8 @@ from intelligence.inference.toolcalls import parse_native
 
 DEFAULT_URL = "http://localhost:11434"
 
+NO_THOUGHT = {"role": "assistant", "content": "", "thinking": "\n\n"}
+
 
 class OllamaBackend(InferenceBackend):
     name = "ollama"
@@ -30,7 +32,7 @@ class OllamaBackend(InferenceBackend):
         self.timeout = timeout
         # Assistant replies default to no visible reasoning: lower latency on CPUs/phones.
         self.think = think
-        self._thinking_only: Dict[str, bool] = {}
+        self._abilities: Dict[str, Dict[str, bool]] = {}
 
     def available(self) -> bool:
         try:
@@ -73,21 +75,36 @@ class OllamaBackend(InferenceBackend):
         request ``think: true`` instead: the reasoning then arrives in the
         separate ``thinking`` field and the answer stays clean.
         """
-        if model not in self._thinking_only:
+        return self._thinking(model).get("only", False)
+
+    def _thinking(self, model: str) -> Dict[str, bool]:
+        """{"can": it can reason, "only": it cannot be switched off}, or {} while Ollama does not say."""
+        if model not in self._abilities:
             try:
                 info = requests.post(f"{self.base_url}/api/show", json={"model": model}, timeout=5).json()
-                caps = info.get("capabilities") or []
-                template = info.get("template") or ""
-                self._thinking_only[model] = "thinking" in caps and "not $.Think" not in template
+                can = "thinking" in (info.get("capabilities") or [])
+                self._abilities[model] = {"can": can, "only": can and "not $.Think" not in (info.get("template") or "")}
             except (requests.RequestException, ValueError):
-                return False  # unknown: do not cache, try again next time
-        return self._thinking_only[model]
+                return {}  # do not cache, try again next time
+        return self._abilities[model]
 
     def _payload(self, messages, model, tools, options, stream) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"model": model, "messages": messages, "stream": stream, "options": options or {}}
+        options = dict(options or {})
+        asked = options.pop("think", None)  # for this request only; not an option of Ollama's own
+        payload: Dict[str, Any] = {"model": model, "messages": messages, "stream": stream, "options": options}
         if tools:
             payload["tools"] = tools
-        if self.think is not None:
+        if asked is True:
+            if self._thinking(model).get("can"):  # Ollama refuses the request for a model that cannot
+                payload["think"] = True
+        elif asked is False and self.thinking_only(model):
+            # It always starts with a thought, so it gets one that is already over. Ollama lets a model continue a
+            # last message of the assistant.
+            payload["think"] = True
+            payload["messages"] = [*messages, NO_THOUGHT]
+        elif asked is False:
+            payload["think"] = False
+        elif self.think is not None:
             payload["think"] = True if (self.think is False and self.thinking_only(model)) else self.think
         return payload
 

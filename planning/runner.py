@@ -26,7 +26,7 @@ from agent.jarvis_agent.coding.patching import (
 from intelligence.memory.scrub import contains_secret
 from mesh.selection import Offer
 from planning.intents import Intent, IntentRouter, TaskType, Vocabulary
-from planning.models import ModelChoice, ModelOption, choose_model
+from planning.models import NEEDS, ModelChoice, ModelOption, choose_model
 from planning.plans import Plan, Step, make_plan
 from planning.requests import Part, Request, understand
 from planning.scheduler import QUEUE, REFUSE, Schedule, choose_device
@@ -56,7 +56,8 @@ class World(Protocol):
     async def submit(self, device_id: str, steps: List[Tuple[str, Dict[str, Any]]], *, project: Optional[str],
                      task_type: str) -> Dict[str, Any]: ...
     async def model_options(self, offers: List[Offer]) -> List[ModelOption]: ...
-    async def generate(self, option: ModelOption, messages: List[Dict[str, str]]) -> str: ...
+    async def generate(self, option: ModelOption, messages: List[Dict[str, str]],
+                       think: Optional[bool] = None) -> str: ...
     async def converse(self, option: ModelOption, text: str) -> str: ...
     async def remember(self, text: str) -> str: ...
     async def recall(self, query: str) -> List[str]: ...
@@ -563,11 +564,18 @@ class PlanRunner:
         changed: List[str] = []
         proposed: set = set()
         unusable: set = set()  # files for which the model had no usable idea
-        feedback: Optional[str] = None
+        feedback: Dict[str, str] = {}  # what came of the last try for a file
+        blamed: Dict[str, List[str]] = {}  # patched file -> the failing tests it was patched for
+        need = NEEDS["propose_patch"]
         why = ""
         for attempt in range(1, plan.max_attempts + 1):
             failure = res.get("failure") or {}
             sources = [f for f in failure.get("files") or [] if not is_test_file(f)]
+            failing = failure.get("tests") if isinstance(failure.get("tests"), dict) else {}
+            still = {test for tests in failing.values() for test in tests}
+            # A file whose own tests pass since it was patched has done its part.
+            settled = {f for f, tests in blamed.items() if tests and not still.intersection(tests) and f not in failing}
+            sources = [f for f in sources if f not in settled] or sources
             sources = [f for f in sources if f not in unusable] or sources
             if not sources:
                 why = "I could not tell which source file causes the failure"
@@ -593,7 +601,8 @@ class PlanRunner:
                 text = await self.world.generate(model.option, [
                     {"role": "system", "content": PATCH_SYSTEM},
                     {"role": "user", "content": patch_prompt(path, code, str(failure.get("summary") or evidence),
-                                                             feedback)}])
+                                                             feedback.get(path))}],
+                    think=need.think_on_retry if path in feedback else need.think)
                 new = extract_code(text)
                 if "\r\n" in code:
                     new = new.replace("\r\n", "\n").replace("\n", "\r\n")
@@ -603,7 +612,7 @@ class PlanRunner:
             if problem is None and (path, new) in proposed:
                 problem = "the model repeated a change that did not help"
             if problem:
-                why, feedback = problem, problem
+                why = feedback[path] = problem
                 unusable.add(path)
                 self._note(run, "propose_patch", "failed", problem, attempt=attempt)
                 continue
@@ -615,6 +624,7 @@ class PlanRunner:
                     "path": path, "content": new, "expected_sha256": read["sha256"], **here}, origin="untrusted")
             if path not in changed:
                 changed.append(path)
+            blamed[path] = list(failing.get(path) or [])
             self._note(run, "apply_patch", "done", written.get("diff") or "", attempt=attempt, device=device)
 
             passed, evidence, res = await self._test(run, steps["rerun_tests"], device, intent, here,
@@ -623,7 +633,7 @@ class PlanRunner:
                 return changed, evidence, attempt
             summary = (res.get("failure") or {}).get("summary") or evidence
             why = f"the tests still fail ({evidence})"
-            feedback = f"{(written.get('diff') or '')[:3000]}\nResult: {summary[-1500:]}"
+            feedback[path] = f"{(written.get('diff') or '')[:3000]}\nResult: {summary[-1500:]}"
         else:
             why = f"{why}; I stopped after {plan.max_attempts} attempts"
         raise _Stop(f"I could not fix {project}: {why}.")

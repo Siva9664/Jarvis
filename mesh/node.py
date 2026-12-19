@@ -193,7 +193,7 @@ class PeerNode:
         port: int = P.DEFAULT_MESH_PORT,
         executor=None,
         chat_handler: Optional[ChatHandler] = None,
-        generate_handler: Optional[Callable[[str, List[Dict[str, str]], Optional[str]], str]] = None,
+        generate_handler: Optional[Callable[[str, List[Dict[str, str]], Optional[str], Optional[bool]], str]] = None,
         on_advert: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         capabilities: Any = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -210,7 +210,7 @@ class PeerNode:
         self.port = port
         self.executor = executor
         self.chat_handler = chat_handler
-        self.generate_handler = generate_handler  # (peer_id, messages, model) -> text; no memory, no tools
+        self.generate_handler = generate_handler  # (peer_id, messages, model, think) -> text; no memory, no tools
         self.on_advert = on_advert
         self.capabilities = capabilities or {}  # CapabilityAdvert fields, or a function that returns them
         self.advert_interval = advert_interval
@@ -758,10 +758,11 @@ class PeerNode:
             and isinstance(m["content"], str) for m in messages)
         if not valid or sum(len(m["content"]) for m in messages) > MAX_GENERATE_CHARS:
             return await refuse("invalid", "malformed or too long")
-        model = body.get("model")
+        model, think = body.get("model"), body.get("think")
         try:
             text = await asyncio.to_thread(self.generate_handler, peer.device_id, messages,
-                                           model if isinstance(model, str) else None)
+                                           model if isinstance(model, str) else None,
+                                           think if isinstance(think, bool) else None)
             await self.send(peer.device_id, P.CHAT_REPLY, {"rid": rid, "reply": text, "by": self.device_id})
         except Exception as exc:  # noqa: BLE001
             await refuse("generate_failed", str(exc)[:500])
@@ -973,9 +974,10 @@ class PeerNode:
         return str(body.get("reply", ""))
 
     async def generate(self, peer_id: str, messages: List[Dict[str, str]], model: Optional[str] = None,
-                       timeout: float = 900.0) -> str:
+                       timeout: float = 900.0, think: Optional[bool] = None) -> str:
         """Have a peer's model write text, without its memory or chat history."""
-        body = await self._request(peer_id, P.CHAT, {"messages": messages, "model": model}, timeout)
+        asked = {"messages": messages, "model": model, **({} if think is None else {"think": think})}
+        body = await self._request(peer_id, P.CHAT, asked, timeout)
         return str(body.get("reply", ""))
 
     async def run_local(self, tool: str, arguments: Dict[str, Any], *, project: Optional[str] = None,

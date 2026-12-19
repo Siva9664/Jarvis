@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from agent.jarvis_agent.coding.patching import MAX_FILE_CHARS, failure_files
+from agent.jarvis_agent.coding.patching import MAX_FILE_CHARS, failure_files, failure_tests
 from agent.jarvis_agent.coding.runner import ProjectRunner
 from agent.jarvis_agent.coding.workspace import Workspaces
 
@@ -157,5 +157,6 @@ def explain_failure(root: str, result: Dict[str, Any]) -> Optional[Dict[str, Any
     if result.get("success"):
         return None
     stdout, stderr = result.get("stdout") or "", result.get("stderr") or ""
+    output = f"{stdout}\n{stderr}"
     return {"summary": ProjectRunner(root)._extract_error_summary(stdout, stderr)[:4000],
-            "files": failure_files(Path(root), f"{stdout}\n{stderr}")}
+            "files": failure_files(Path(root), output), "tests": failure_tests(Path(root), output)}

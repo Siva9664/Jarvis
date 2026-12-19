@@ -86,7 +86,8 @@ class OpenAICompatBackend(InferenceBackend):
         if tools:
             payload["tools"] = tools
         if self.template_kwargs:
-            payload["chat_template_kwargs"] = self.template_kwargs
+            payload["chat_template_kwargs"] = {**self.template_kwargs, **(
+                {"enable_thinking": options["think"]} if options.get("think") is not None else {})}
         if cancel is not None:
             cancel.raise_if_cancelled()
         start = time.monotonic()
