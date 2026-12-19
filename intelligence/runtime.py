@@ -256,7 +256,8 @@ class IntelligenceRuntime:
         res = self.router.chat(messages, options={"temperature": 0.1, "num_ctx": 16384, "num_predict": 4096,
                                                   **options}, only=model)
         if res.finish_reason == "length":
-            raise InferenceError("the answer was cut off; the file is too long for this model")
+            raise InferenceError("the model used up its answer length while thinking" if len(res.thinking) > len(res.content)
+                                 else "the answer was cut off; the file is too long for this model")
         return res.content
 
     # --- engine ---------------------------------------------------------------

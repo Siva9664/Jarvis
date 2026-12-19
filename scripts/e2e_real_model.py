@@ -1,7 +1,7 @@
 """Phone -> GPU PC: "fix the failing tests in <project>", with a real local model writing the patch.
 
     python scripts/e2e_real_model.py --out trace.json [--after-training] [--repeat 2] [--only two_files]
-                                     [--model qwen3:4b] [--think default|on|off] [--limit-minutes 30]
+                                     [--model qwen3:4b] [--think default|on|off|code] [--limit-minutes 30]
 
 Two complete nodes on this computer (mutual TLS, policy gate, signed approvals). The phone has no model. The owner is
 simulated (security/auto_approval.py, which only works for this script): every CONFIRM is granted, and recorded. `--scripted` replaces the model with fixed answers, to try out this
@@ -40,6 +40,7 @@ from planning.models import NEEDS  # noqa: E402
 from security.auto_approval import AutoApprover  # noqa: E402
 from security.scopes import Scope  # noqa: E402
 
+CODE_START = "```python\n"
 MODEL = "qwen3:4b"  # unless --model names another one
 SCENARIOS: Dict[str, Dict[str, str]] = {
     "one_wrong_operator": {
@@ -65,9 +66,9 @@ SCENARIOS: Dict[str, Dict[str, str]] = {
 class Recorder(OllamaBackend):
     """The real backend, keeping what was asked and the raw answers."""
 
-    def __init__(self, scripted: bool):
+    def __init__(self, scripted: bool, start_code: bool = False):
         super().__init__()
-        self.scripted, self.calls = scripted, []
+        self.scripted, self.start_code, self.calls = scripted, start_code, []
 
     def available(self) -> bool:
         return self.scripted or super().available()
@@ -78,6 +79,11 @@ class Recorder(OllamaBackend):
     def chat(self, messages, model, tools=None, options=None, cancel=None) -> ChatResult:
         call: Dict[str, Any] = {"model": model, "options": options, "prompt": messages, "started_at": time.time()}
         self.calls.append(call)
+        # Ollama continues a last message of the assistant. A retry (think: True) may think as usual.
+        started = self.start_code and (options or {}).get("think") is None
+        call["answer_started"] = started
+        if started:
+            messages = [*messages, {"role": "assistant", "thinking": "\n\n", "content": CODE_START}]
         try:
             result = ChatResult("```python\ndef add(a, b):\n    return a + b\n\n\ndef double(a):\n    return a * 2\n```",
                                 completion_tokens=40, duration_s=1) if self.scripted else \
@@ -85,6 +91,8 @@ class Recorder(OllamaBackend):
         except Exception as exc:
             call.update(error=str(exc), wall_s=round(time.time() - call["started_at"], 1))
             raise
+        if started:
+            result.content = CODE_START + result.content
         call.update(wall_s=round(time.time() - call["started_at"], 1), answer=result.content,
                     thinking_chars=len(result.thinking), prompt_tokens=result.prompt_tokens,
                     completion_tokens=result.completion_tokens, finish_reason=result.finish_reason,
@@ -207,12 +215,13 @@ def main() -> None:
     p.add_argument("--after-training", action="store_true")
     p.add_argument("--scripted", action="store_true")
     p.add_argument("--model", default=MODEL)
-    p.add_argument("--think", choices=["default", "on", "off"], default="default",
-                   help="whether the model may think before its first patch for a file")
+    p.add_argument("--think", choices=["default", "on", "off", "code"], default="default",
+                   help="whether the model may think before its first patch for a file; code: the thought is already "
+                        "finished and the answer already starts with a code block")
     p.add_argument("--limit-minutes", type=float, default=30, help="stop a run that takes longer")
     args = p.parse_args()
     MODEL = args.model
-    if args.think != "default":
+    if args.think in ("on", "off"):
         NEEDS["propose_patch"] = replace(NEEDS["propose_patch"], think=args.think == "on")
     os.environ["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"  # python3 with pytest
     os.environ["JARVIS_MODEL"], os.environ["JARVIS_EMBED_MODEL"] = MODEL, ""
@@ -223,7 +232,7 @@ def main() -> None:
         "training_stage": training, "started_at": time.time(),
         "machine": {"cpu": hw.cpu_model, "ram_available_mb": hw.ram_available_mb, "on_ac_power": hw.on_ac_power},
         "note": "both nodes on one computer; approvals were granted automatically", "runs": []}
-    backend = Recorder(args.scripted)
+    backend = Recorder(args.scripted, start_code=args.think == "code")
     for number in range(args.repeat):
         for scenario in [args.only] if args.only else SCENARIOS:
             with tempfile.TemporaryDirectory(prefix="jarvis-e2e-") as tmp:
