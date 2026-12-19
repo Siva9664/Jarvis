@@ -32,6 +32,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from mesh import MeshError
 from mesh.selection import Offer
+from planning.history import Past
 from planning.models import ModelOption
 from planning.runner import READ_ONLY, Run, Unreachable
 from security.gate import NOT_ANSWERED
@@ -257,6 +258,17 @@ class Recorded:
 
     async def recall(self, query: str) -> List[str]:
         return await self._noted("recall", query, lambda: self.inner.recall(query))
+
+    async def links(self) -> Dict[str, Dict[str, str]]:
+        return await self._noted("links", None, self.inner.links)
+
+    async def link(self, project: str, device_id: str, service: str) -> None:
+        await self._noted("link", [project, device_id, service], lambda: self.inner.link(project, device_id, service))
+
+    async def past(self, when: Optional[str], now: float) -> Past:
+        async def ask() -> Dict[str, Any]:
+            return asdict(await self.inner.past(when, now))
+        return Past(**await self._noted("past", [when, now], ask))
 
     async def remember(self, text: str) -> str:
         cut_off = self.replaying  # it may have been stored without the plan hearing about it

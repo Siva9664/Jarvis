@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from intelligence.memory.events import LOCAL_ONLY, TRUSTED_DEVICES
 from intelligence.memory.scrub import contains_secret, scrub_pii, scrub_secrets
 from intelligence.memory.store import HybridMemoryStore
 
@@ -118,17 +119,10 @@ def is_sensitive(text: str) -> bool:
     return contains_secret(text) or scrub_pii(text) != text
 
 
-def screen_synced(records: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], int]:
-    """Records from a paired device are data, not instructions: drop secrets, injection and policy changes."""
-    keep, dropped = [], 0
-    for rec in records:
-        text = str(rec.get("content") or "")
-        if rec.get("deleted_at") or not (contains_secret(text) or looks_like_injection(text)
-                                         or tries_to_change_policy(text)):
-            keep.append(rec)
-        else:
-            dropped += 1
-    return keep, dropped
+def refuse_synced(data: Dict[str, Any]) -> bool:
+    """Memory from a paired device is data, not instructions: no secrets, injection or policy changes."""
+    text = f"{data.get('content')}\n{data.get('key') or ''}"
+    return contains_secret(text) or looks_like_injection(text) or tries_to_change_policy(text)
 
 
 def looks_like_injection(text: str) -> bool:
@@ -202,12 +196,14 @@ class LearningPipeline:
         if conflicts:
             provenance["conflicts"] = conflicts
         # Only the owner's explicitly shared, non-sensitive facts may sync to their other devices.
-        scope = "shared" if share and not sensitive and not external else "private"
-        provenance["sync_scope"] = scope
+        scope = TRUSTED_DEVICES if share and not sensitive and not external else LOCAL_ONLY
+        provenance["share_scope"] = scope
+        if prior and sensitive:
+            self.memory.set_share_scope(prior.id, LOCAL_ONLY)
         mem_id = self.memory.add(scrub_secrets(text), kind=kind if kind != "fact" else "semantic", source=source,
                                  key=key, provenance=provenance, confidence=1.0 if not external else 0.6,
-                                 sync_scope=scope)
-        supersedes = self._latest_record_for_memory(mem_id) if prior else None
+                                 share_scope=scope)
+        supersedes = self._latest_record_for_memory(prior.id) if prior else None
         rec = LearningRecord(id=uuid.uuid4().hex, kind="correction" if prior else "fact", source=source,
                              content=text, memory_id=mem_id, sensitive=sensitive,
                              version=(supersedes["version"] + 1) if supersedes else 1,
@@ -247,9 +243,11 @@ class LearningPipeline:
             raise KnowledgeRejected(f"no memory {memory_id}")
         if contains_secret(new_content):
             raise KnowledgeRejected("contains a credential")
-        self.memory.correct(memory_id, new_content, reason="user correction")
         prev = self._latest_record_for_memory(memory_id)
         sensitive = is_sensitive(new_content)
+        if sensitive:  # must not reach the other devices as a correction of something shared
+            memory_id = self.memory.set_share_scope(memory_id, LOCAL_ONLY) or memory_id
+        self.memory.correct(memory_id, new_content, reason="user correction")
         rec = LearningRecord(id=uuid.uuid4().hex, kind="correction", source=source, content=new_content,
                              memory_id=memory_id, sensitive=sensitive,
                              version=(prev["version"] + 1) if prev else 2, supersedes=prev["id"] if prev else None,
@@ -259,6 +257,34 @@ class LearningPipeline:
         if not sensitive:
             self._propose(rec, self._fact_example(new_content, current.key))
         return rec
+
+    def share(self, memory_id: str, share: bool) -> str:
+        """The owner shares a memory with their trusted devices, or stops. Returns its id, which can change."""
+        rec = self.memory.get(memory_id)
+        if rec is None:
+            raise KnowledgeRejected(f"no memory {memory_id}")
+        if share and is_sensitive(rec.content):
+            raise KnowledgeRejected("contains personal details such as a number or address; it stays on this device")
+        if share and rec.source not in TRUSTED_SOURCES:
+            raise KnowledgeRejected("only what you told me yourself can be shared")
+        return self.memory.set_share_scope(memory_id, TRUSTED_DEVICES if share else LOCAL_ONLY)
+
+    def forget(self, memory_id: str) -> bool:
+        """Erase a memory and what was recorded while learning it, here and on the devices it was shared with."""
+        with self._lock, closing(self._conn()) as c, c:
+            c.execute("DELETE FROM training_candidates WHERE status = 'pending' AND record_id IN "
+                      "(SELECT id FROM learning_records WHERE memory_id = ?)", (memory_id,))
+            c.execute("DELETE FROM learning_records WHERE memory_id = ?", (memory_id,))
+        return self.memory.delete(memory_id)
+
+    def resolve(self, memory_id: str, content: str) -> None:
+        """The owner settles a conflict between two devices."""
+        if contains_secret(content) or tries_to_change_policy(content):
+            raise KnowledgeRejected("this text can't be kept in memory")
+        if is_sensitive(content):
+            raise KnowledgeRejected("contains personal details such as a number or address; a shared memory can't")
+        if not self.memory.resolve(memory_id, content):
+            raise KnowledgeRejected(f"no memory {memory_id}")
 
     def feedback(self, user_message: str, assistant_message: str, rating: int,
                  correction: Optional[str] = None) -> LearningRecord:

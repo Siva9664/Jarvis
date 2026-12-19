@@ -34,9 +34,9 @@ CHAT = "chat"
 CHAT_REPLY = "chat.reply"
 ESTOP = "estop"
 ERROR = "error"
-MEMORY_PULL = "memory.pull"  # ask a peer for its shared memory changes since a timestamp
-MEMORY_PUSH = "memory.push"  # offer our shared memory changes to a peer
-MEMORY_CHANGES = "memory.changes"  # reply to a pull (records) or a push (merge stats)
+MEMORY_PULL = "memory.pull"  # ask a peer for shared memory events we lack: {"have": {log: [upto, ...]}}
+MEMORY_PUSH = "memory.push"  # offer a peer shared memory events it lacks
+MEMORY_CHANGES = "memory.changes"  # reply to a pull (events, more, have) or a push (merge stats)
 
 CAPABILITIES = "capabilities"  # CapabilityAdvert
 
@@ -73,7 +73,7 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
 # matched against our own outstanding requests, so they cannot trigger work.
 REPLY_TYPES = {PONG, CHAT_REPLY, CAPABILITIES, TASK_UPDATE, TASK_RESULT, TASK_STATE_REPLY, APPROVAL_CHALLENGE,
                ERROR, MEMORY_CHANGES, CONTROL_ACK}
-MAX_SYNC_RECORDS = 500
+MAX_SYNC_EVENTS = 500
 
 
 def allowed(peer_scopes_check, msg_type: str) -> bool:

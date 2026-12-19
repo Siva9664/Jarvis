@@ -10,7 +10,6 @@ import pytest
 
 from agent.jarvis_agent.core.executor import TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
-from intelligence.memory import HybridMemoryStore
 from mesh import MeshError, PeerNode, PeerUnavailable
 from mesh.selection import Need, Offer, rank
 from security.approvals import sign_answer
@@ -194,43 +193,3 @@ def test_peer_found_at_a_new_address_after_a_network_change(tmp_path):
         assert await phone.ping(gpu.device_id) >= 0
         await m.close()
     run(scenario(), timeout=40)
-
-
-# --- memory on several devices ---------------------------------------------------------------------------
-
-def store(tmp, name):
-    return HybridMemoryStore(tmp / f"{name}.db", device_id=name)
-
-
-def sync(a, b, since=0.0):
-    b.apply_changes(a.export_changes(since, to_device=b.device_id), a.device_id)
-    a.apply_changes(b.export_changes(since, to_device=a.device_id), b.device_id)
-
-
-def test_simultaneous_edits_settle_on_one_value_and_keep_the_other_in_history(tmp_path):
-    a, b = store(tmp_path, "a"), store(tmp_path, "b")
-    mid = a.add("Meeting room is 101", sync_scope="shared")
-    sync(a, b)
-    a.correct(mid, "Meeting room is 202")
-    b.correct(mid, "Meeting room is 303")
-    from contextlib import closing
-    for s in (a, b):  # exactly the same moment
-        with closing(s._conn()) as c, c:
-            c.execute("UPDATE memories SET updated_at = 2e9 WHERE id = ?", (mid,))
-    sync(a, b)
-    assert a.get(mid).content == b.get(mid).content == "Meeting room is 303"
-    assert "Meeting room is 202" in [h["old_content"] for h in a.history(mid)]
-
-
-def test_late_record_still_reaches_a_third_device_and_edits_return_to_the_origin(tmp_path):
-    a, b, c = (store(tmp_path, n) for n in "abc")
-    mid = c.add("Router is in the hall", sync_scope="shared")
-    time.sleep(0.01)
-    cursor = time.time()  # a already synced with b up to here, before b had heard from c
-    time.sleep(0.01)
-    sync(c, b)
-    a.apply_changes(b.export_changes(cursor, to_device="a"), "b")
-    assert a.get(mid).content == "Router is in the hall"
-    assert b.export_changes(0, to_device="c") == []  # no echo
-    b.correct(mid, "Router is upstairs")
-    assert [r["content"] for r in b.export_changes(0, to_device="c")] == ["Router is upstairs"]

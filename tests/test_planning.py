@@ -7,6 +7,7 @@ import pytest
 from agent.jarvis_agent.coding.patching import extract_code, failure_files, failure_tests, patch_problem
 from mesh.selection import Offer
 from planning import IntentRouter, PlanRunner, TaskType, Vocabulary, choose_device, choose_model, make_plan
+from planning.history import Past
 from planning.intents import Intent
 from planning.models import NEEDS, ModelOption, params_b
 from planning.plans import MAX_FIX_ATTEMPTS
@@ -410,6 +411,15 @@ class FakeWorld:
     async def recall(self, query):
         return []
 
+    async def past(self, when, now):
+        return Past(True)
+
+    async def links(self):
+        return getattr(self, "known_links", {})
+
+    async def link(self, project, device_id, service):
+        self.known_links = {project: {service: device_id}}
+
     def log(self, event, run_id, detail):
         self.logged.append((event, detail))
 
@@ -480,6 +490,21 @@ def test_passing_tests_mean_nothing_is_changed():
     world.code = FIXED
     assert "already pass" in ask(world, "fix app-a").reply
     assert "pass (1 passed, exit code 0)" in ask(world, "run the tests of app-a").reply
+
+
+def test_the_owner_is_told_when_a_command_ran_without_isolation():
+    world = FakeWorld()
+    world.code = FIXED
+    plain = world.execute
+
+    async def execute(*args, **kwargs):
+        done = await plain(*args, **kwargs)
+        done["result"]["isolation"] = {"mode": "restricted", "warning": "This ran without isolation."}
+        return done
+
+    world.execute = execute
+    run = ask(world, "run the tests of app-a")
+    assert run.reply.endswith("Warning: This ran without isolation.") and run.reply.count("Warning:") == 1
 
 
 def test_offline_device_gets_the_task_later_and_the_reply_says_nothing_ran():

@@ -11,6 +11,7 @@ from typing import Optional
 from pydantic import BaseModel
 
 from agent.jarvis_agent.coding.process import run_command as run_process
+from agent.jarvis_agent.coding.sandbox import prepare
 
 
 class ProjectInspection(BaseModel):
@@ -200,7 +201,7 @@ class UniversalProjectRunner:
             )
 
         try:
-            exit_code, stdout, stderr = run_process(cmd, str(self.project_path), timeout)
+            exit_code, stdout, stderr = run_process(*prepare(cmd, self.project_path, timeout=timeout).how(timeout))
             success = exit_code == 0
             err_summary = self._extract_diagnostics(stdout, stderr) if not success else None
 

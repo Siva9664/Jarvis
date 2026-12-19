@@ -119,6 +119,10 @@ export interface TrainingRun {
   curve: { step: number; loss: number }[]; checkpoints: string[]
   result: { status: string; steps: number; val_loss_before: number; val_loss_after: number } | null
 }
+export interface FinishedTask { id: string; run_id: string; project: string; device: string; task_type: string; state: 'done' | 'failed'; result: string; finished_at: number; feedback: { good: boolean; note: string } | null }
+export interface NodeSettings { task_history: boolean; timezone: string | null }
+export interface Memory { id: string; kind: string; key: string | null; content: string; source: string; share_scope: 'local_only' | 'trusted_devices'; device: string | null; updated_at: number }
+export interface MemoryConflict { memory_id: string; versions: { content: string; device: string | null; shown: boolean; changed_at: number }[] }
 export interface Conflict { record_id: string; memory_id: string; content: string; conflicts_with: { memory_id: string; content: string }[] }
 export interface UpgradeResult { status: 'upgraded' | 'rolled_back'; active: string | null; health: { ok: boolean; error?: string } }
 
@@ -127,6 +131,7 @@ export interface ControlEntry {
   what: 'approve' | 'refuse' | 'cancel' | 'emergency stop' | 'lift emergency stop'
   status: 'unconfirmed' | 'confirmed' | 'refused' | 'withdrawn'
 }
+export interface ProjectRules { network_in_tests: boolean; memory_mb: number | null }
 
 export const nodeApi = {
   control: () => call<ControlEntry[]>('/control'),
@@ -138,6 +143,11 @@ export const nodeApi = {
   setScopes: (id: string, scopes: string[]) =>
     post<{ updated: boolean }>(`/peers/${encodeURIComponent(id)}/scopes`, { scopes }),
   projects: () => call<Record<string, string>>('/projects'),
+  projectRules: () => call<{ isolated: boolean; why_not: string | null; projects: Record<string, ProjectRules> }>('/projects/rules'),
+  setProjectRules: (name: string, rules: ProjectRules, pin: string) =>
+    call<{ ok: boolean }>(`/projects/${encodeURIComponent(name)}/rules`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...rules, pin }),
+    }),
   addProject: (path: string) => post<{ name: string }>('/projects', { path }),
   allowProject: (path: string, pin: string) => post<{ projects: string[] }>('/policy/projects', { path, pin }),
   offer: (scopes: string[]) => post<{ code: string; expires_at: number; scopes: string[] }>('/pair/offer', { scopes }),
@@ -163,7 +173,16 @@ export const nodeApi = {
   switchModel: (model: string) => post('/models/switch', { model }),
   rollback: () => post<{ name: string }>('/models/rollback'),
   learn: (content: string, share = false) => post('/memory', { content, share }),
-  memorySync: (id: string) => post<{ pulled: number; pushed: number; applied: Record<string, number> }>(`/peers/${id}/memory/sync`),
+  memorySync: (id: string) => post<{ pulled: number; pushed: number; refused: number; error: string | null }>(`/peers/${id}/memory/sync`),
+  settings: () => call<NodeSettings>('/settings'),
+  changeSettings: (changes: Partial<NodeSettings>) => call<NodeSettings>('/settings', { method: 'PUT', body: JSON.stringify(changes) }),
+  history: () => call<FinishedTask[]>('/history'),
+  rateRun: (id: string, good: boolean) => post(`/runs/${id}/feedback`, { good }),
+  memories: () => call<Memory[]>('/memory'),
+  memoryConflicts: () => call<MemoryConflict[]>('/memory/conflicts'),
+  resolveMemory: (id: string, content: string) => post(`/memory/${id}/resolve`, { content }),
+  shareMemory: (id: string, share: boolean) => post<{ id: string }>(`/memory/${id}/share`, { share }),
+  forgetMemory: (id: string) => call(`/memory/${id}`, { method: 'DELETE' }),
   discover: () => call<{ packages: InstalledPackage[]; ollama: string[]; registered: RegisteredModel[] }>('/models/discover'),
   resources: () => call<Resources>('/models/resources'),
   install: (package_dir: string, quant?: string) => post<RegisteredModel>('/models/install', { package_dir, quant }),

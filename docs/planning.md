@@ -170,6 +170,7 @@ the backend and only the frontend runs, the answer is no, with that remark.
 - Each test run and patch of a project asks for approval, unless the project's tests were allowed with the PIN.
 - A fix branch contains only what git tracks, plus approved uncommitted files. A project that needs ignored files
   (a local `.env`, a virtual environment inside the folder) can fail its tests there for that reason.
-- Project commands are not sandboxed. A test that writes to an absolute path can still change files anywhere.
+- Project commands are isolated only on Linux with bubblewrap (see [policy-gate.md](policy-gate.md#project-commands)).
+  Elsewhere a test that writes to an absolute path can still change files anywhere; the reply then says so.
 - An app counts as started if it is still running after 8 seconds. It ends when the node stops.
 - Speeds are estimated until a model has been used once since the node started.

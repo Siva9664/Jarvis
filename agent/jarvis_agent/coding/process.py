@@ -7,7 +7,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 _OWN_SECRETS = ("SECRET", "TOKEN", "PIN", "PASSWORD", "KEY")
 
@@ -28,11 +28,12 @@ def kill_tree(pid: int) -> None:
         pass
 
 
-def run_command(command: str, cwd: str, timeout: float,
-                stop: Optional[threading.Event] = None) -> Tuple[int, str, str]:
+def run_command(command: Union[str, Sequence[str]], cwd: str, timeout: float, stop: Optional[threading.Event] = None,
+                env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     """(exit code, stdout, stderr). Raises subprocess.TimeoutExpired, or InterruptedError when `stop` is set."""
-    proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            errors="replace", cwd=cwd, start_new_session=True, env=child_env())
+    proc = subprocess.Popen(command, shell=isinstance(command, str), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors="replace", cwd=cwd, start_new_session=True,
+                            env=child_env() if env is None else env)
     deadline = time.monotonic() + timeout
     while True:
         try:

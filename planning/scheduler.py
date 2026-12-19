@@ -30,8 +30,10 @@ def _name(offer: Offer) -> str:
 
 
 def choose_device(offers: Sequence[Offer], *, tools: Sequence[str] = (), project: Optional[str] = None,
-                  named: Optional[str] = None, prefer: Optional[str] = None, can_queue: bool = False) -> Schedule:
-    """`named` is the device the owner asked for: no other one is used instead. `prefer` wins when it is suitable
+                  named: Optional[str] = None, named_why: str = "", prefer: Optional[str] = None,
+                  can_queue: bool = False) -> Schedule:
+    """`named` is the device the owner asked for: no other one is used instead. `named_why` says how that is known, if
+    not from this message. `prefer` wins when it is suitable
     (opening an app belongs on the device in front of the owner)."""
     need = Need(tools=tuple(tools), project=project, allow_low_battery=named is not None)
     by_id = {o.device_id: o for o in offers}
@@ -40,11 +42,11 @@ def choose_device(offers: Sequence[Offer], *, tools: Sequence[str] = (), project
     considered = {_name(by_id[d]): why for d, why in refused.items()}
     considered.update({_name(o): f"suitable, score {score(o):.1f}" for o in good})
     if named is not None:
-        considered.update({_name(o): "not the device you named" for o in offers if o.device_id != named})
+        considered.update({_name(o): f"not used: {named_why}" if named_why else "not the device you named" for o in offers if o.device_id != named})
 
     if good:
         best = next((o for o in good if o.device_id == prefer), good[0])
-        why = ("you named it" if named else "it is the device you are using" if best.device_id == prefer
+        why = (named_why or "you named it" if named else "it is the device you are using" if best.device_id == prefer
                else f"it has {project}" if project and len(good) == 1
                else "it is the only suitable device" if len(good) == 1 else "it has the most free capacity")
         return Schedule(RUN, best.device_id, f"Using {_name(best)}: {why}.", considered)

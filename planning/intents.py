@@ -30,6 +30,7 @@ class TaskType(str, Enum):
     RUN_TESTS = "run_tests"
     FIX_ERRORS = "fix_errors"
     RUN_APP = "run_app"
+    LINK_PROJECT = "link_project"
     MEMORY_STORE = "memory_store"
     MEMORY_QUERY = "memory_query"
     CHAT = "chat"
@@ -46,7 +47,9 @@ class Vocabulary:
     projects: List[str] = field(default_factory=list)
     devices: Dict[str, str] = field(default_factory=dict)  # device id -> name
     this_device: str = ""
-    chosen: Optional[str] = None  # the owner's answer to "which project?" for this message
+    systems: Dict[str, str] = field(default_factory=dict)  # device id -> operating system, "Ubuntu 24.04"
+    links: Dict[str, Dict[str, str]] = field(default_factory=dict)  # project -> service -> device, as the owner said
+    chosen: Optional[str] = None  # the owner's answer to "which project?" for this message, or known from the history
 
 
 @dataclass
@@ -60,6 +63,7 @@ class Intent:
     decided_by: str = "rule"  # "rule", "model" or "default"
     question: Optional[str] = None  # what must be asked before anything can be planned
     choices: List[str] = field(default_factory=list)  # projects to choose from
+    device_why: str = ""  # why it is this device, when the owner did not name it in this message
     named: bool = False  # the project was named in this text, not taken over from another part
 
 
@@ -116,7 +120,7 @@ _REQUEST_WORDS = GENERIC_WORDS | tanglish.FILLER | set(
     "by a an any some its their is are was be there have has had what which where when issue issues problem problems fail "
     "fails failure failures warning warnings report result results show tell give backend frontend website site web "
     "service folder called named using use up out first then also vidu thappu python3 pytest if whether still currently right up down alive started stopped listening port home yet "
-    "already api please".split())
+    "already api please pending remaining open left".split())
 _PLAIN = re.compile("|".join((tanglish.DO, tanglish.SEE, tanglish.RUN, tanglish.OPEN)), re.I)
 # Said in several words, or also likely to be part of a project's name.
 _APP_NAMES = {"visual studio code": "code", "vs code": "code", "vscode": "code", "google chrome": "google-chrome"}
@@ -126,6 +130,30 @@ _STORE_WORDS = re.compile(r"^\s*(?:please\s+)?(?:remember|note|keep in mind)(?:\
                           r"\s*\b(?:nyabagam|gnabagam) \w+\s*$|\s*ஞாபகம் \S+\s*$|\s*நினைவில் \S+\s*$", re.I)
 _QUERY_WORDS = re.compile(r"\b(?:what do you (?:remember|know) about|what did i (?:tell|say to) you(?: about)?|"
                           r"do you remember|recall|(?:nyabagam|gnabagam) \w+)\b|ஞாபகம் இருக்கா|நினைவிருக்கா|[?]", re.I)
+
+
+SERVICES = ("website", "server", "backend", "frontend", "api", "database", "bot", "service", "app")
+_SERVICE = re.compile(r"\b(?:(website|web\s?site|site|web app)|(" + "|".join(SERVICES[1:]) + r"))\b", re.I)
+# "my AI club website is (hosted) on my Ubuntu system"
+_LINK = re.compile(
+    r"^\s*(?:please\s+)?(?P<told>(?:remember|note)\s+(?:that\s+)?)?(?:(?:my|the|our)\s+)?(?P<what>(?!(?:what|which|who|where|"
+    r"is|are|it|this|that|there)\b)\S.*?)\s+(?:(?:is|are)\s+(?:now\s+)?(?:(?:hosted|installed|deployed|located|kept|stored|"
+    r"(?P<runs>running))\s+)?|(?:runs|lives)\s+)(?:on|in|at)\s+(?P<where>[^?]+?)\s*[.!]*\s*$", re.I)
+
+
+def service(text: str) -> str:
+    """The part of a project a text speaks of, or "" for all of it."""
+    found = _SERVICE.search(text)
+    word = "" if not found else "website" if found.group(1) else found.group(2).lower()
+    return "" if word == "app" else word  # "the app" is all of it
+
+
+def linked_device(links: Dict[str, Dict[str, str]], project: Optional[str], text: str) -> Optional[str]:
+    """The device the owner linked to this project, or to the part of it that the text names."""
+    known = links.get(project or "") or {}
+    if service(text) in known:
+        return known[service(text)]
+    return next(iter(known.values())) if len(set(known.values())) == 1 else known.get("")
 
 
 def _words(name: str) -> str:
@@ -192,6 +220,11 @@ def _find_device(text: str, vocabulary: Vocabulary) -> Optional[str]:
             fits = [d for d, n in names.items() if set(_words("".join(word)).split()) & set(_words(n).split())]
             if len(fits) == 1:
                 return fits[0]
+    if found is None:  # "my Ubuntu system"
+        fits = [d for d, system in vocabulary.systems.items() for word in _words(system).split()[:1]
+                if re.search(rf"\b{re.escape(word)}\s+(?:system|machine|computer|pc|laptop|box|server|device)\b", text, re.I)]
+        if len(fits) == 1:
+            return fits[0]
     return found
 
 
@@ -228,6 +261,14 @@ class IntentRouter:
         text = strip_wake(text, vocabulary.projects) or text.strip()
         if len(text) > MAX_COMMAND_CHARS or HOW_TO.search(text) or _NEGATED.search(text):
             return Intent(TaskType.CHAT, text, decided_by="rule")
+        link = self._link(text, vocabulary)
+        if link is not None:
+            return link
+        if _SERVICE.search(text) and not re.search(r"\b(?:tests?|errors?|bugs?)\b", text, re.I) and (
+                re.match(r"\s*(?:please\s+)?check\b", text, re.I) or _CHECK.search(text)):
+            project = self._project(TaskType.APP_STATUS, text, vocabulary).project
+            if project in vocabulary.links:  # "check my AI club server": what the owner said runs somewhere
+                return self._fill(TaskType.APP_STATUS, text, vocabulary, "rule", about)
         for task_type, pattern in _RULES:
             if pattern.search(text):
                 return self._fill(task_type, text, vocabulary, "rule", about)
@@ -243,11 +284,31 @@ class IntentRouter:
                 label = TaskType(str(self.classify(text) or "").strip().lower())
             except Exception:  # noqa: BLE001 - no model, or not a label: treat it as conversation
                 label = TaskType.CHAT
+            if label == TaskType.LINK_PROJECT:  # only the rules can tell which project and device
+                label = TaskType.CHAT
             intent = self._fill(label, text, vocabulary, "model")
             grounded = intent.question is None and (label not in NEEDS_PROJECT or intent.named)
             if grounded:
                 return intent
         return Intent(TaskType.CHAT, text, decided_by="default")
+
+    def _link(self, text: str, vocabulary: Vocabulary) -> Optional[Intent]:
+        """Where the owner says a project is. Anything that is not about a known device is ordinary talk."""
+        said = _LINK.match(text)
+        if not said or (said.group("runs") and not said.group("told")):  # "app-a is running on the laptop" may be a question
+            return None
+        device = _find_device(f"on {said.group('where')}", vocabulary)
+        if device is None:
+            return None
+        intent = Intent(TaskType.LINK_PROJECT, text, device=device, content=service(said.group("what")))
+        match = self._project(TaskType.APP_STATUS, said.group("what"), vocabulary)
+        intent.project = match.project or vocabulary.chosen
+        if intent.project is None and match.choices:
+            return self._ask_which(intent, match, vocabulary)
+        if intent.project is None:
+            return None
+        intent.named = match.project is not None
+        return intent
 
     def _fill(self, task_type: TaskType, text: str, vocabulary: Vocabulary, by: str,
               about: Optional[Intent] = None) -> Intent:

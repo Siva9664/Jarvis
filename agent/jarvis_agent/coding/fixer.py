@@ -20,6 +20,7 @@ from agent.jarvis_agent.coding.patching import (
     patch_prompt,
 )
 from agent.jarvis_agent.coding.runner import ExecutionResult, ProjectRunner
+from agent.jarvis_agent.coding.sandbox import Rules
 from agent.jarvis_agent.coding.workspace import WorkspaceError, Workspaces
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
@@ -31,13 +32,14 @@ console = Console()
 class AutonomousFixer:
     def __init__(self, project_path: str, client: Optional[OllamaClient] = None,
                  perform: Callable[..., Any] = no_gate, stop: Optional[threading.Event] = None,
-                 workspaces: Optional[Workspaces] = None):
+                 workspaces: Optional[Workspaces] = None, rules: Rules = Rules()):  # noqa: B008 - frozen
         """`perform` (PolicyGate.performer) runs each command and each patch through the policy gate."""
         self.perform = perform
         self.stop = stop
+        self.rules = rules
         self.workspaces = workspaces or Workspaces()
         self.project_path = Path(project_path).expanduser().resolve()
-        self.runner = ProjectRunner(str(self.project_path))
+        self.runner = ProjectRunner(str(self.project_path), self.rules)
         self.client = client or OllamaClient()
         self.memory = SQLiteMemory()
 
@@ -65,7 +67,7 @@ class AutonomousFixer:
         except WorkspaceError as exc:
             return {"success": False, "iterations": 0, "changes": [], "error": f"{exc}."}
         owner_path, kept = self.project_path, False
-        self.project_path, self.runner = Path(space.path), ProjectRunner(space.path)
+        self.project_path, self.runner = Path(space.path), ProjectRunner(space.path, self.rules)
         try:
             result = self._fix(command, max_iterations, verbose, owner_path)
             if result["success"] and result["changes"]:
@@ -74,7 +76,7 @@ class AutonomousFixer:
                 result["message"] += f" The fix is on branch {space.branch} for your review; nothing was merged."
             return result
         finally:
-            self.project_path, self.runner = owner_path, ProjectRunner(str(owner_path))
+            self.project_path, self.runner = owner_path, ProjectRunner(str(owner_path), self.rules)
             if not kept:
                 self.workspaces.discard(space.id)
 

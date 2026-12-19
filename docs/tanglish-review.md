@@ -35,6 +35,15 @@ When done, put your name and the date into `REVIEWED` in `planning/tanglish.py`.
 | ai club error sari pannu | fix the errors in AI_CLUB_WEBSITE (on a separate branch) | |
 | app-a va seri pannidu | fix the errors in app-a (on a separate branch) | |
 
+## Earlier work (wording in `planning/history.py`)
+
+| Said | JARVIS understands | Correct? |
+|---|---|---|
+| nethu project continue pannu | go on with the project worked on yesterday | |
+| netru project continue pannu | the same | |
+| munthanethu project continue pannunga | go on with the project worked on the day before yesterday | |
+| நேற்று project continue pannu | go on with the project worked on yesterday | |
+
 ## Must not start anything
 
 | Said | Because it is | Correct? |

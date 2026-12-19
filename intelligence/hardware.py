@@ -43,6 +43,7 @@ class HardwareProfile:
     battery_percent: Optional[float] = None
     on_ac_power: Optional[bool] = None
     max_temp_c: Optional[float] = None
+    os_name: str = ""
 
     @property
     def best_gpu_memory_mb(self) -> int:
@@ -117,6 +118,15 @@ def _max_temp() -> Optional[float]:
     return max(readings) if readings else None
 
 
+def _os_name() -> str:
+    """What people call the system: "Ubuntu 24.04", "Windows 11"."""
+    try:
+        release = platform.freedesktop_os_release()
+        return f"{release.get('NAME', '')} {release.get('VERSION_ID', '')}".strip()
+    except (OSError, AttributeError):
+        return f"{platform.system()} {platform.release()}".strip()
+
+
 def detect() -> HardwareProfile:
     is_android = "ANDROID_ROOT" in os.environ or "ANDROID_DATA" in os.environ
     vm = psutil.virtual_memory() if psutil else None
@@ -134,6 +144,7 @@ def detect() -> HardwareProfile:
         accs.append(Accelerator("apple_mps", "Apple Silicon GPU", None, trainable=True))
     return HardwareProfile(
         os="android" if is_android else platform.system().lower(),
+        os_name="Android" if is_android else _os_name(),
         arch=platform.machine(),
         is_android=is_android,
         cpu_cores=os.cpu_count() or 1,
