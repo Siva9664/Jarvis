@@ -7,7 +7,7 @@ subprocesses with live output, process-group kill on cancel / timeout /
 emergency stop.
 
 The executor speaks the task message dialect of `shared.protocols`
-(task.dispatch / task.cancel / approval.resolved / agent.emergency_stop /
+(task.dispatch / task.cancel / approval.resolved / approval.rejected / agent.emergency_stop /
 agent.resume in; task.output_stream / approval.challenge / task.completed out)
 through a `Channel`: anything with `async send(raw_json: str)`. The hub client
 passes its WebSocket; the mesh passes a channel that seals each message to the
@@ -112,6 +112,10 @@ class TaskExecutor:
             task.add_done_callback(lambda _t, tid=task_id: self.running_tasks.pop(tid, None))
         elif msg_type == "approval.resolved":
             self.resolve_approval(str(data.get("approval_id")), bool(data.get("approved", False)))
+        elif msg_type == "approval.rejected":  # policy refused the challenge itself: no approval will come
+            logger.warning("Approval %s rejected [%s]: %s", data.get("approval_id"), data.get("code"),
+                           data.get("reason"))
+            self.resolve_approval(str(data.get("approval_id")), False)
         elif msg_type == "task.cancel":
             self.cancel(str(data.get("task_id")))
         elif msg_type == "agent.emergency_stop":

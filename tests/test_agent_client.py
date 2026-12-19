@@ -125,6 +125,22 @@ class TestDaemon(unittest.TestCase):
 
         self.run_async(scenario())
 
+    def test_rejected_challenge_ends_the_task_without_running(self):
+        marker = self.tmp / "ran-rejected"
+
+        async def scenario():
+            ws = FakeWS()
+            await self.daemon.handle_hub_message(ws, dispatch("t-rej", f"touch {marker}"))
+            challenge = await ws.wait_for("approval.challenge")
+            await self.daemon.handle_hub_message(ws, {
+                "type": "approval.rejected", "approval_id": challenge["approval_id"], "code": "policy_blocked",
+                "reason": "not allowed"})
+            done = await ws.wait_for("task.completed")
+            self.assertFalse(done["success"])
+            self.assertFalse(marker.exists())
+
+        self.run_async(scenario())
+
     def test_declined_command_does_not_run(self):
         marker = self.tmp / "ran"
 
