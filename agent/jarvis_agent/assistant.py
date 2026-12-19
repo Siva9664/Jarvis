@@ -13,8 +13,10 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from mesh import MeshError
+from mesh.node import PeerUnavailable
 from mesh.selection import Offer
 from planning.intents import CLASSIFY_PROMPT, IntentRouter, choose
+from planning.journal import AGAIN, RESUME_SECONDS, STOP, PlanStore, Recorded
 from planning.models import ModelOption, choose_model
 from planning.runner import PlanRunner, Run, Unreachable
 from security.scopes import Scope
@@ -27,10 +29,18 @@ logger = logging.getLogger("jarvis.assistant")
 KEEP_RUNS = 50
 ANSWER_SECONDS = 600  # an answer to "which project?" counts for this long
 PROBE_SECONDS = 5
+SETTLE_SECONDS = 10
+_AGAIN = re.compile(rf"^\s*(?:{AGAIN}|yes|yeah|yep|ok|okay|again|aa?maa?|thirumba(?: run)? pannu|ஆமா|ஆமாம்)\s*[.!]*\s*$", re.I)
+_STOP = re.compile(rf"^\s*(?:{STOP}|no|nope|stop|don'?t|vend[ae]m|illa|வேண்டாம்|இல்லை)\s*[.!]*\s*$", re.I)
 
 
 _FILLER = set("the and for are was were what which when where who how that this with from about have has had you your "
               "our out did does tell told remember know knew said mine".split())
+
+
+def again_or_stop(text: str) -> Optional[bool]:
+    """Only a message that is nothing else than an answer counts."""
+    return True if _AGAIN.match(text) else False if _STOP.match(text) else None
 
 
 def _stems(text: str) -> set:
@@ -43,27 +53,79 @@ class Assistant:
         self.device_id = node.identity.device_id
         self.runs: "OrderedDict[str, Run]" = OrderedDict()
         self._tasks: Dict[str, asyncio.Task] = {}
-        self.runner = PlanRunner(self, IntentRouter(self._classify))
+        self._worlds: Dict[str, Recorded] = {}  # of the plans that are running
+        self.store = PlanStore(node.data_dir / "plans.db")
+        for run, _ in self.store.runs(finished=True):
+            self.runs[run.id] = run
 
     # --- requests from the owner ------------------------------------------------------------------
     def start(self, text: str) -> Run:
+        waiting = self._decided(text)
+        if waiting is not None:
+            return waiting
         run = self._answered(text) or Run(text)
+        self.store.save(run)
+        return self._begin(run)
+
+    def _begin(self, run: Run) -> Run:
         self.runs[run.id] = run
+        self.runs.move_to_end(run.id)
         while len(self.runs) > KEEP_RUNS:
             oldest = next((i for i in self.runs if i not in self._tasks), None)
             if oldest is None:
                 break
             del self.runs[oldest]
-        task = asyncio.get_running_loop().create_task(self.runner.handle(run.text, run))
+        world = self._worlds[run.id] = Recorded(self, self.store, run)
+        task = asyncio.get_running_loop().create_task(self._carry_out(run, world))
         self._tasks[run.id] = task
-        task.add_done_callback(lambda t: (self._tasks.pop(run.id, None), t.cancelled() or t.exception()))
+        task.add_done_callback(lambda t: (self._tasks.pop(run.id, None), self._worlds.pop(run.id, None),
+                                          t.cancelled() or t.exception()))
         return run
+
+    async def _carry_out(self, run: Run, world: Recorded) -> None:
+        try:
+            await PlanRunner(world, IntentRouter(world.classify), world.changed).handle(run.text, run)
+        finally:
+            if not world.closing:
+                self.store.finish(run)
+
+    def resume(self) -> List[Run]:
+        """Continue the plans that were running when this device stopped. Called once, at the start."""
+        continued = []
+        for old, seen in self.store.runs(finished=False):
+            problem = "the emergency stop is active" if self.node.mesh.estop_state.get("active") else \
+                "that was more than a day ago" if time.time() - seen > RESUME_SECONDS else None
+            if problem:
+                done = ", ".join(s["name"] for s in old.steps if s["status"] == "done") or "nothing"
+                old.state, old.finished_at, old.choices, old.asked_at = "failed", time.time(), [], None
+                old.reply = f"This was interrupted, and I did not continue because {problem}. Finished before: {done}."
+                self.log("plan_result", old.id, {"state": "failed", "reason": problem})
+                self.store.finish(old)
+                self.runs[old.id] = old
+                continue
+            self.log("plan_resumed", old.id, {"finished_steps": [s["name"] for s in old.steps]})
+            continued.append(self._begin(Run(old.text, id=old.id, chosen=old.chosen, steps=old.steps,
+                                             resumed=old.resumed + 1, started_at=old.started_at)))
+        return continued
+
+    def decide_repeat(self, run_id: str, again: bool) -> bool:
+        """The owner decided whether a step that may already have run should run again."""
+        world = self._worlds.get(run_id)
+        return world is not None and world.answer(again)
+
+    def _decided(self, text: str) -> Optional[Run]:
+        """The plan this message answers, when exactly one waits for "run it again" or "stop here"."""
+        asked = [r for r in self.runs.values() if r.asked_at and time.time() - r.asked_at < ANSWER_SECONDS]
+        decision = again_or_stop(text)
+        if len(asked) != 1 or decision is None or not self.decide_repeat(asked[0].id, decision):
+            return None
+        return asked[0]
 
     def _answered(self, text: str) -> Optional[Run]:
         """The earlier request again, when this only says which project was meant ("the AI club one")."""
         last = next(reversed(self.runs.values()), None)
         if last is None or last.state != "needs_input" or not last.choices \
-                or time.time() - (last.finished_at or 0) > ANSWER_SECONDS or self.runner.router.is_action(text):
+                or time.time() - (last.finished_at or 0) > ANSWER_SECONDS or IntentRouter.is_action(text):
             return None
         chosen = choose(text, last.choices)
         return Run(last.text, chosen=chosen) if chosen else None
@@ -78,16 +140,36 @@ class Assistant:
         return bool(task and task.cancel())
 
     async def stop(self) -> None:
+        """This device stops. Running plans are left as they are and continue at the next start."""
+        for world in self._worlds.values():
+            world.closing = True
         tasks = list(self._tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     # --- devices ----------------------------------------------------------------------------------
-    async def offers(self) -> List[Offer]:
-        """This device and every paired one, with live data from those that answer."""
+    def reachable(self, device_id: str) -> bool:
+        return device_id == self.device_id or self.node.mesh.is_connected(device_id)
+
+    def name_of(self, device_id: str) -> str:
+        peer = self.node.trust.get(device_id)
+        return self.node.name if device_id == self.device_id else peer.identity.name if peer else device_id
+
+    async def step_state(self, device_id: str, task_id: str) -> Dict[str, Any]:
+        try:
+            return await self.node.mesh.task_state(device_id, task_id)
+        except (PeerUnavailable, asyncio.TimeoutError) as exc:
+            raise Unreachable(str(exc) or "no answer in time") from exc
+
+    async def offers(self, settle: bool = False) -> List[Offer]:
+        """This device and every paired one, with live data from those that answer. `settle`: this device has just
+        started, so wait a little for the others to connect."""
         node, mesh = self.node, self.node.mesh
         peers = node.trust.list()
+        until = time.monotonic() + SETTLE_SECONDS
+        while settle and time.monotonic() < until and any(p.address and not mesh.is_connected(p.device_id) for p in peers):
+            await asyncio.sleep(0.1)
         own_caps, own_live, probes = await asyncio.gather(
             asyncio.to_thread(node.capabilities), asyncio.to_thread(node.live_status),
             asyncio.gather(*(self._probe(p.device_id) for p in peers)))
@@ -116,14 +198,21 @@ class Assistant:
                                            origin=origin, task_id=task_id)
             except (MeshError, asyncio.TimeoutError) as exc:
                 raise Unreachable(str(exc) or "no answer in time") from exc
-        if (done.get("result") or {}).get("running"):
-            mesh.apps[task_id] = device_id
+        self.app_started(device_id, done)
         return done
 
+    def app_started(self, device_id: str, done: Dict[str, Any]) -> None:
+        if (done.get("result") or {}).get("running") and done.get("task_id"):
+            self.node.mesh.apps[done["task_id"]] = device_id  # so that it can be stopped
+
     async def submit(self, device_id: str, steps: List[Tuple[str, Dict[str, Any]]], *, project: Optional[str],
-                     task_type: str) -> Dict[str, Any]:
+                     task_type: str, task_id: Optional[str] = None) -> Dict[str, Any]:
+        known = next((e for e in self.node.mesh.queue.entries(500) if e["task_id"] == task_id), None)
+        if known:  # handed over just before this device stopped
+            return {"task_id": task_id, "device": device_id, "queued": known["state"] == "waiting",
+                    "message": f"The task for {self.name_of(device_id)} was handed over before I was interrupted."}
         return await self.node.mesh.submit(device_id, [TaskStep(tool=t, arguments=a) for t, a in steps],
-                                           project=project, task_type=task_type)
+                                           project=project, task_type=task_type, task_id=task_id)
 
     # --- models -----------------------------------------------------------------------------------
     def _own_options(self, live: Dict[str, Any], caps: Dict[str, Any]) -> List[ModelOption]:
@@ -157,7 +246,7 @@ class Assistant:
                             for model in offer.capabilities.get("available_models") or []]
         return options
 
-    def _classify(self, text: str) -> Optional[str]:
+    def classify(self, text: str) -> Optional[str]:
         """Ask the quickest model on this device for a label. Runs in a worker thread."""
         choice = choose_model("classify", self._own_options(self.node.live_status(), self.node.capabilities()))
         if choice.option is None:
@@ -182,7 +271,11 @@ class Assistant:
         return result.content
 
     # --- memory -----------------------------------------------------------------------------------
-    async def remember(self, text: str) -> str:
+    async def remember(self, text: str, unless_known: bool = False) -> str:
+        if unless_known:
+            known = await asyncio.to_thread(self.node.runtime.memory.list, limit=20)
+            if text.strip() in [r.content for r in known]:
+                return text.strip()
         return (await asyncio.to_thread(self.node.runtime.learning.learn, text)).content
 
     async def recall(self, query: str) -> List[str]:

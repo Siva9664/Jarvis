@@ -40,9 +40,11 @@ MEMORY_CHANGES = "memory.changes"  # reply to a pull (records) or a push (merge 
 
 CAPABILITIES = "capabilities"  # CapabilityAdvert
 
-# Schemas: shared/protocols.py TaskRequest, TaskUpdate, TaskResult, ApprovalRequest, ApprovalResponse
+# Schemas: shared/protocols.py TaskRequest, TaskUpdate, TaskResult, TaskState, ApprovalRequest, ApprovalResponse
 TASK_REQUEST = "task.request"
 TASK_CANCEL = "task.cancel"
+TASK_STATE = "task.state"  # what became of a task I sent you?
+TASK_STATE_REPLY = "task.state_reply"
 TASK_UPDATE = "task.update"
 TASK_RESULT = "task.result"
 APPROVAL_CHALLENGE = "approval.challenge"
@@ -55,6 +57,7 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
     PING: {Scope.STATUS, Scope.CHAT, Scope.DELEGATE, Scope.APPROVE},
     CHAT: {Scope.CHAT},
     TASK_REQUEST: {Scope.DELEGATE},
+    TASK_STATE: {Scope.DELEGATE},
     TASK_CANCEL: {Scope.DELEGATE, Scope.APPROVE},
     APPROVAL_RESOLVED: {Scope.APPROVE},
     ESTOP: {Scope.APPROVE},
@@ -64,7 +67,8 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
 
 # Replies to requests *we* made: accepted from any trusted peer, but only
 # matched against our own outstanding requests, so they cannot trigger work.
-REPLY_TYPES = {PONG, CHAT_REPLY, CAPABILITIES, TASK_UPDATE, TASK_RESULT, APPROVAL_CHALLENGE, ERROR, MEMORY_CHANGES}
+REPLY_TYPES = {PONG, CHAT_REPLY, CAPABILITIES, TASK_UPDATE, TASK_RESULT, TASK_STATE_REPLY, APPROVAL_CHALLENGE,
+               ERROR, MEMORY_CHANGES}
 MAX_SYNC_RECORDS = 500
 
 

@@ -75,7 +75,8 @@ Found by giving the target document's own examples to the current code.
 - **The planner has never been run with a real model writing the patch.** Step C.
 - **CI has not run on the development branch.** Step D.
 - **The hub dashboard only knows about hub tasks.** It has an approval screen for those (`docs/policy-gate.md`).
-- A plan is kept in memory only. If the asking node restarts, the plan is lost, although queued tasks are not.
+- **Fixed:** a plan was kept in memory only and lost when the asking node restarted. It now continues
+  (`planning/journal.py`).
 
 ## Section by section
 

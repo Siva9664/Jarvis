@@ -78,6 +78,7 @@ export interface QueuedTask {
 }
 
 export interface AssistantRun {
+  waiting_for: string | null; asked_at: number | null; resumed: number
   id: string; choices: string[]; state: 'planning' | 'running' | 'done' | 'partial' | 'failed' | 'queued' | 'needs_input' | 'cancelled'
   reply: string; plan: string[]; finished_at: number | null; app_task: string | null
   schedule: { reason: string; considered: Record<string, string> } | null
@@ -119,6 +120,8 @@ export const nodeApi = {
   setPin: (pin: string, current: string) => post('/pin', { pin, current }),
   policy: () => call<{ version: string; pin_set: boolean; projects: string[] }>('/policy'),
   audit: (limit = 30) => call<{ entries: AuditEntry[]; first_bad_entry: number | null }>(`/audit?limit=${limit}`),
+  assistantRuns: () => call<AssistantRun[]>('/runs'),
+  repeatStep: (id: string, again: boolean) => post<{ ok: boolean }>(`/runs/${id}/repeat`, { again }),
   assist: (text: string) => post<AssistantRun>('/assist', { text, wait_seconds: 1 }),
   assistantRun: (id: string) => call<AssistantRun>(`/runs/${id}`),
   cancelRun: (id: string) => post<{ cancelled: boolean }>(`/runs/${id}/cancel`),

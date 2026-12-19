@@ -325,18 +325,26 @@ class JarvisNode:
         """Show an approval on this device's screen (control API) until it is answered or expires."""
         fut = asyncio.get_running_loop().create_future()
         approval_id = str(challenge.get("approval_id"))
+        if approval_id in self.challenges:
+            return None  # sent again after a reconnect; it is on the screen already
+        self.assistant.store.asked(challenge)
         self.challenges[approval_id] = {"challenge": challenge, "executor": executor_id, "future": fut,
                                         "received_at": time.time()}
         try:
-            return await asyncio.wait_for(fut, max(0.0, float(challenge.get("expires_at") or 0) - time.time()))
+            decision = await asyncio.wait_for(fut, max(0.0, float(challenge.get("expires_at") or 0) - time.time()))
+            self.assistant.store.answered(approval_id, "answered elsewhere or withdrawn" if decision is None else
+                                          "approved" if decision[0] else "declined")
+            return decision
         except asyncio.TimeoutError:
+            self.assistant.store.answered(approval_id, "not answered")
             return None
         finally:
             self.challenges.pop(approval_id, None)
 
     # --- lifecycle --------------------------------------------------------------
     async def start(self) -> None:
-        await asyncio.to_thread(self.executor.workspaces.recover)
+        await asyncio.to_thread(self.executor.workspaces.recover,
+                                self.assistant.store.fix_copies(self.identity.device_id))
         await self.mesh.start()
         for peer in self.trust.list():
             if peer.address:
@@ -351,6 +359,7 @@ class JarvisNode:
                 self.discovery = None
         if self.hub_enabled:
             self._start_hub()
+        self.assistant.resume()
         logger.warning("JARVIS node %s (%s) up: mesh port %s, fingerprint %s", self.name, self.identity.device_id,
                        self.mesh.port, fingerprint(self.identity.signing_key))
 
@@ -386,6 +395,7 @@ class JarvisNode:
                 pass
         if self.discovery:
             await self.discovery.stop()
+        self.executor.closing = True
         self.executor.emergency_stop()
         await self.mesh.stop()
 
@@ -481,6 +491,9 @@ class AllowProject(BaseModel):
 class Assist(BaseModel):
     text: str = Field(min_length=1, max_length=20_000)
     wait_seconds: float = Field(default=0, ge=0, le=300)  # return earlier than the end; poll /runs/{id} after that
+
+class Repeat(BaseModel):
+    again: bool
 
 class Ask(BaseModel):
     message: str
@@ -659,6 +672,17 @@ def build_control_app(node: JarvisNode):
         if run_id not in node.assistant.runs:
             raise HTTPException(404, "unknown run")
         return node.assistant.runs[run_id].to_dict()
+
+    @app.get("/runs/{run_id}/approvals")
+    def run_approvals(run_id: str):
+        return node.assistant.store.approvals(run_id)
+
+    @app.post("/runs/{run_id}/repeat")
+    async def repeat(run_id: str, req: Repeat):
+        """Answer to a plan that asks whether a step that may already have run should run again."""
+        if not node.assistant.decide_repeat(run_id, req.again):
+            raise HTTPException(409, "this request is not waiting for that decision")
+        return {"ok": True}
 
     @app.post("/runs/{run_id}/cancel")
     async def cancel_run(run_id: str):
