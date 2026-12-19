@@ -6,6 +6,7 @@ when present, is just another optional client.
 """
 
 from mesh.discovery import DiscoveredPeer, Discovery
-from mesh.node import MeshError, PeerNode, PeerUnavailable, sign_approval
+from mesh.node import MeshError, PeerNode, PeerUnavailable
+from security.approvals import sign_approval
 
 __all__ = ["DiscoveredPeer", "Discovery", "MeshError", "PeerNode", "PeerUnavailable", "sign_approval"]

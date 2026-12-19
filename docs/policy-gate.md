@@ -40,6 +40,21 @@ model are treated the same way. Tasks from a paired device without the `approve`
 
 Approving `run_and_fix_project` covers rerunning its one test command. Each code change needs its own approval.
 
+### On the hub dashboard
+
+The page "Hub approvals" shows the action, the device, the diff with its line counts and the time left. Log in with
+the cluster secret; the dashboard keeps only a token that expires, for that browser tab.
+
+The answer goes through the same check as one from a phone: the hub signs it with its own key, and the device
+verifies signature, action, expiry and PIN in its policy gate. The device then tells the hub whether it accepted.
+"Approved" is shown only after that. After a wrong PIN, or when the device does not reply, the request stays open.
+
+- For CONFIRM_PIN the same PIN must be set on the hub (`JARVIS_OWNER_PIN_HASH`) and on the device (`POST /pin`, or
+  the same variable for `jarvis-agent`).
+- Devices keep the hub's key in `hubs.json`. After reinstalling the hub, remove its entry there, or the device
+  refuses to connect.
+- Hub and devices must be updated together: devices no longer accept the old unsigned answers.
+
 ## Audit log
 
 `<node data>/audit.db` records each request, decision, approver and result. The database refuses changes and
@@ -62,6 +77,8 @@ itself: `POST /pin`, `POST /policy/projects`, `GET /policy`, `GET /audit`.
   shown, so the owner is the last check.
 - Text the owner pastes into a chat counts as the owner's own.
 - Someone with full control of a machine can replace the whole audit file or cut entries off its end.
-- The optional hub authenticates the owner and checks the PIN itself. Its answers are not signed by a device key,
-  and it can only answer for tasks it sent.
-- The hub dashboard and the Android app have no approval screen. Use the node page of the dashboard.
+- The hub can only answer for tasks it sent. Approvals for tasks between devices appear on the node page.
+- The PIN typed on the hub dashboard goes through the hub to the device. Use the hub only over Tailscale, which
+  encrypts both links; the hub itself speaks plain HTTP.
+- A device remembers the hub's key on first contact. It cannot tell a false hub at that very first contact.
+- The Android app has no approval screen yet.

@@ -16,6 +16,7 @@ from backend.app.core.auth import (
     verify_cluster_secret,
     verify_registration_signature,
 )
+from backend.app.core.identity import hub_identity
 from backend.app.db.models import DBManager
 from backend.app.router.registry import get_connection_manager
 from shared.protocols import DeviceRegistrationRequest, DeviceRegistrationResponse
@@ -51,6 +52,7 @@ def register_device(req: DeviceRegistrationRequest):
         device_id=req.device_id,
         auth_token=token,
         message=f"Device '{req.name}' successfully registered.",
+        hub=hub_identity().public.to_dict(),
     )
 
 

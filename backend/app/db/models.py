@@ -272,6 +272,25 @@ class DBManager:
             conn.commit()
             return cursor.rowcount > 0
 
+    def reopen_approval(self, approval_id: str) -> bool:
+        """The device did not take the answer (e.g. a wrong PIN) and still waits for one."""
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE approvals SET status = 'PENDING', resolved_at = NULL WHERE approval_id = ? AND status = ?",
+                (approval_id, ApprovalStatus.APPROVED.value))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def close_approval(self, approval_id: str, approved: bool) -> bool:
+        """The device no longer waits: answered there, cancelled or expired. Keeps an answer given here."""
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE approvals SET status = CASE WHEN ? THEN 'APPROVED' WHEN expires_at <= datetime('now', '+1 second') "
+                "THEN 'EXPIRED' ELSE 'REJECTED' END, resolved_at = CURRENT_TIMESTAMP "
+                "WHERE approval_id = ? AND status = 'PENDING'", (approved, approval_id))
+            conn.commit()
+            return cursor.rowcount > 0
+
     def get_approval(self, approval_id: str) -> Optional[Dict[str, Any]]:
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
@@ -287,7 +306,8 @@ class DBManager:
 
     def list_pending_approvals(self) -> List[Dict[str, Any]]:
         with self.db.get_connection() as conn:
-            rows = conn.execute("SELECT * FROM approvals WHERE status = 'PENDING' AND expires_at > datetime('now') ORDER BY created_at ASC").fetchall()
+            rows = conn.execute("SELECT *, CAST(strftime('%s', expires_at) - strftime('%s', 'now') AS INTEGER) "
+                                "AS expires_in_seconds FROM approvals WHERE status = 'PENDING' AND expires_at > datetime('now') ORDER BY created_at ASC").fetchall()
             res = []
             for r in rows:
                 d = dict(r)

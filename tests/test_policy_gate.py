@@ -17,6 +17,7 @@ from agent.jarvis_agent.tools.registry import ToolRegistry, default_registry
 from intelligence.core import ConversationLog, IntelligenceEngine
 from intelligence.inference.base import ChatResult, ToolCall
 from mesh import sign_approval
+from security.approvals import sign_answer
 from security.audit import AuditLog
 from security.gate import PolicyDenied, PolicyGate
 from security.identity import DeviceIdentity
@@ -344,6 +345,8 @@ def test_hub_cannot_answer_for_mesh_tasks_or_skip_the_pin(tmp_path, gate):
 
     async def scenario():
         ex = TaskExecutor(work_dir=tmp_path, gate=gate)
+        hub_key = DeviceIdentity.generate("hub")
+        ex.hub = hub_key.public
         mesh, hub = Chan(peer_id="jv-phone", prefix="jv-phone/"), Chan()
         task = {"type": "task.dispatch", "tool_name": SHELL}
         await ex.handle(mesh, {**task, "task_id": "jv-phone/a", "arguments": {"command": "touch a"}})
@@ -351,11 +354,12 @@ def test_hub_cannot_answer_for_mesh_tasks_or_skip_the_pin(tmp_path, gate):
         await ex.handle(hub, {**task, "task_id": "b", "arguments": {"command": "rm keep"}})
         await until(lambda: mesh.asked() and hub.asked())
         for asked in (mesh.asked(), hub.asked()):
-            await ex.handle(hub, {"type": "approval.resolved", "approval_id": asked["approval_id"], "approved": True,
-                                  "action_hash": asked["action_hash"]})
-        await until(lambda: hub.sent and hub.sent[-1]["type"] == "task.completed")
-        assert not hub.sent[-1]["success"] and (tmp_path / "keep").exists()
-        assert ex.pending_approvals and not (tmp_path / "a").exists()  # still waiting for a signed answer
+            answer = sign_answer(hub_key, asked["approval_id"], asked["task_id"], asked["action_hash"], True)
+            await ex.handle(hub, {"type": "approval.answer", "response": answer.model_dump()})
+        results = [m for m in hub.sent if m["type"] == "approval.result"]
+        assert [(r["accepted"], r["open"]) for r in results] == [(False, False), (False, True)]
+        assert "PIN" in results[1]["reason"] and (tmp_path / "keep").exists()
+        assert len(ex.pending_approvals) == 2 and not (tmp_path / "a").exists()  # still waiting for a signed answer
         ex.emergency_stop()
         await until(lambda: not ex.running_tasks)
     run(scenario())

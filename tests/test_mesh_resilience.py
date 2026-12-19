@@ -13,6 +13,8 @@ from agent.jarvis_agent.core.ledger import TaskLedger
 from intelligence.memory import HybridMemoryStore
 from mesh import MeshError, PeerNode, PeerUnavailable
 from mesh.selection import Need, Offer, rank
+from security.approvals import sign_answer
+from security.identity import DeviceIdentity
 from shared.protocols import TaskStep
 from tests.test_mesh import Mesh, approve_all, run
 
@@ -60,7 +62,10 @@ def test_ledger_decides_what_may_run_after_a_restart(tmp_path):
         await ex.handle(chan, {**msg, "task_id": "waiting"})  # had not started: allowed, after approval
         await until(lambda: ex.pending_approvals)
         challenge = next(m for m in chan.sent if m["type"] == "approval.challenge")
-        await ex.handle(chan, {**challenge, "type": "approval.resolved", "approved": True})
+        hub = DeviceIdentity.generate("hub")
+        ex.hub = hub.public
+        answer = sign_answer(hub, challenge["approval_id"], "waiting", challenge["action_hash"], True)
+        await ex.handle(chan, {"type": "approval.answer", "response": answer.model_dump()})
         await until(lambda: ledger.get("waiting")[0] == "completed")
         assert marker.read_text() == "x\n"
     run(scenario())

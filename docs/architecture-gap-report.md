@@ -22,7 +22,7 @@ Nothing has been tested between two physical machines.
 | 7 Models working together | Works, different shape | The asking device runs the plan, not the laptop |
 | 8 Memory | Partial | 4 of 8 memory types; facts you tell it are not used to find a device |
 | 9 Learning | Partial | Nothing is recorded from completed tasks |
-| 10 Security | Works | No branch or restore when a fix fails; hub dashboard cannot approve node actions |
+| 10 Security | Works | Hub dashboard approves only tasks the hub sent; no approval screen on Android |
 | 11 Voice | Not working | Untested stubs, dependencies not installed |
 | 12 Repository | Differs | `planning/` is new and missing from the document |
 | 13 Roadmap | Differs | Phase 15 is missing from the document |
@@ -74,7 +74,7 @@ Found by giving the target document's own examples to the current code.
   in the same file is mixed with the fix. This is step B of the current task list.
 - **The planner has never been run with a real model writing the patch.** Step C.
 - **CI has not run on the development branch.** Step D.
-- **The hub dashboard has an approval API but no screen,** and it only knows about hub tasks. Step E.
+- **The hub dashboard only knows about hub tasks.** It has an approval screen for those (`docs/policy-gate.md`).
 - A plan is kept in memory only. If the asking node restarts, the plan is lost, although queued tasks are not.
 
 ## Section by section

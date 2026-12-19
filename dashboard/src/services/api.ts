@@ -4,6 +4,21 @@
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000'
 const WS_BASE = import.meta.env.VITE_WS_BASE || 'ws://localhost:8000'
 
+// The hub answers only the owner's clients: the cluster secret is exchanged once for a token that expires.
+// The token is kept for this browser tab only, the secret is never stored.
+const TOKEN_KEY = 'jarvis.hub.token'
+const LOGIN_EVENT = 'jarvis-hub-login'
+
+export const hubToken = {
+  get: () => sessionStorage.getItem(TOKEN_KEY) || '',
+  set: (t: string) => { sessionStorage.setItem(TOKEN_KEY, t); window.dispatchEvent(new Event(LOGIN_EVENT)) },
+  clear: () => { sessionStorage.removeItem(TOKEN_KEY); window.dispatchEvent(new Event(LOGIN_EVENT)) },
+  onChange: (changed: () => void) => {
+    window.addEventListener(LOGIN_EVENT, changed)
+    return () => window.removeEventListener(LOGIN_EVENT, changed)
+  },
+}
+
 // --- Types ---
 export interface Device {
   device_id: string
@@ -53,12 +68,14 @@ export interface Approval {
   task_id: string
   device_id: string
   action_type: string
+  tool_name?: string
+  risk_level?: string
   description: string
   payload: Record<string, unknown>
-  diff?: string
+  diff?: string | null
   status: string
   created_at: string
-  expires_at: string
+  expires_in_seconds: number // counted by the hub, so a wrong clock here does not matter
 }
 
 export interface Fact {
@@ -77,23 +94,29 @@ export interface OllamaStatus {
 }
 
 // --- REST API calls ---
-async function apiGet<T>(path: string): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`)
-  if (!resp.ok) throw new Error(`API error ${resp.status}: ${path}`)
-  return resp.json()
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const resp = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hubToken.get()}` },
+  })
+  if (resp.ok) return resp.json()
+  if (resp.status === 401 && hubToken.get()) hubToken.clear() // expired: ask to log in again
+  let detail = `${resp.status} ${resp.statusText}`
+  try {
+    const body = await resp.json()
+    if (typeof body.detail === 'string') detail = body.detail
+  } catch { /* not JSON */ }
+  throw new Error(detail)
 }
 
-async function apiPost<T>(path: string, body: unknown): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  if (!resp.ok) throw new Error(`API error ${resp.status}: ${path}`)
-  return resp.json()
-}
+const apiGet = <T>(path: string) => request<T>(path)
+const apiPost = <T>(path: string, body: unknown) => request<T>(path, { method: 'POST', body: JSON.stringify(body) })
 
 export const api = {
+  login: async (clusterSecret: string) => {
+    const { token } = await apiPost<{ token: string }>('/api/auth/client-token', { cluster_secret: clusterSecret })
+    hubToken.set(token)
+  },
   health: () => apiGet<{ status: string; version: string }>('/health'),
   
   // Devices
@@ -116,8 +139,8 @@ export const api = {
 
   // Approvals
   listPendingApprovals: () => apiGet<Approval[]>('/api/approvals/pending'),
-  resolveApproval: (id: string, approved: boolean, reason?: string) =>
-    apiPost<{ success: boolean }>(`/api/approvals/${id}/resolve`, { approval_id: id, approved, reason }),
+  resolveApproval: (id: string, approved: boolean, pin?: string) =>
+    apiPost<{ success: boolean }>(`/api/approvals/${id}/resolve`, { approved, pin }),
 
   // Memory
   listFacts: () => apiGet<Fact[]>('/api/memory/facts'),
@@ -153,7 +176,7 @@ export function createClientWebSocket(onMessage: (msg: WSMessage) => void): () =
   let stopped = false
 
   function connect() {
-    ws = new WebSocket(`${WS_BASE}/ws/client`)
+    ws = new WebSocket(`${WS_BASE}/ws/client?token=${encodeURIComponent(hubToken.get())}`)
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as WSMessage

@@ -137,20 +137,12 @@ class PolicyGate:
         return problem is None, problem or ""
 
     def accept(self, response: ApprovalResponse, signer: PublicIdentity) -> Tuple[bool, str]:
-        """An answer signed by a device. The caller has checked that this device may approve."""
+        """An answer signed by a device or the hub. The caller has checked that this signer may approve."""
         if response.approver != signer.device_id or \
                 not verify_signature(signer.signing_key, response.signature, response.signing_bytes()):
             return False, "bad signature"
         return self._answer(response.approval_id, response.task_id, response.action_hash, response.approved,
                             signer.device_id, lambda: self.pin_verifier.verify(signer.device_id, response.pin or ""))
-
-    def accept_from_hub(self, approval_id: str, approved: bool, digest: Optional[str],
-                        pin_verified: bool) -> Tuple[bool, str]:
-        """An answer given through the optional hub, which authenticates the owner and checks the PIN itself."""
-        with self._lock:
-            entry = self._pending.get(approval_id)
-        return self._answer(approval_id, entry.request.task_id if entry else None, digest if approved else
-                            (entry.request.action_hash if entry else None), approved, "hub", lambda: pin_verified)
 
     def close(self, approval_id: str) -> None:
         """Nobody answered in time, or the task ended."""

@@ -7,7 +7,7 @@ subprocesses with live output, process-group kill on cancel / timeout /
 emergency stop.
 
 The executor speaks the task message dialect of `shared.protocols`
-(task.dispatch / task.cancel / approval.resolved / approval.rejected / agent.emergency_stop /
+(task.dispatch / task.cancel / approval.answer / approval.rejected / agent.emergency_stop /
 agent.resume in; task.output_stream / approval.challenge / task.completed out)
 through a `Channel`: anything with `async send(raw_json: str)`. The hub client
 passes its WebSocket; the mesh passes a channel that seals each message to the
@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
+from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed
 
 from agent.jarvis_agent.coding.process import child_env, kill_tree
@@ -118,6 +119,7 @@ class TaskExecutor:
         self.on_challenge_closed: Optional[Callable[[str], None]] = None  # answered, timed out or cancelled
         self.projects: Optional[Callable[[], Dict[str, Path]]] = None  # project name -> folder on this device
         self._hub_approvals: set = set()  # approvals the hub may answer: only those of its own tasks
+        self.hub: Optional[PublicIdentity] = None  # whose signature such an answer must carry
         self.workspaces = Workspaces(workspaces, self.gate)
         self.emergency_stopped = False
         self.pending_approvals: Dict[str, asyncio.Future] = {}
@@ -162,15 +164,8 @@ class TaskExecutor:
             task = asyncio.create_task(self._run_task(channel, data))
             self.running_tasks[task_id] = task
             task.add_done_callback(lambda _t, tid=task_id: self.running_tasks.pop(tid, None))
-        elif msg_type == "approval.resolved":
-            approval_id = str(data.get("approval_id"))
-            if approval_id in self._hub_approvals:
-                approved = data.get("approved") is True
-                ok, problem = self.gate.accept_from_hub(approval_id, approved, data.get("action_hash"),
-                                                        data.get("pin_verified") is True)
-                self._settle(approval_id, approved and ok)
-                if not ok:
-                    logger.warning("Hub approval %s refused: %s", approval_id, problem)
+        elif msg_type == "approval.answer":
+            await self._hub_answer(channel, data)
         elif msg_type == "approval.rejected":  # policy refused the challenge itself: no approval will come
             logger.warning("Approval %s rejected [%s]: %s", data.get("approval_id"), data.get("code"),
                            data.get("reason"))
@@ -192,6 +187,24 @@ class TaskExecutor:
             self._settle(response.approval_id, response.approved)
         return ok, problem
 
+    async def _hub_answer(self, channel: Channel, data: Dict[str, Any]) -> None:
+        """The owner answered on the hub's dashboard: checked like an answer from any other device."""
+        try:
+            response = ApprovalResponse.model_validate(data.get("response"))
+        except ValidationError:
+            logger.warning("Ignoring a malformed approval answer from the hub")
+            return
+        if response.approval_id not in self._hub_approvals:
+            ok, problem = False, "no such open approval (already answered or expired)"
+        elif self.hub is None:
+            ok, problem = False, "this device does not know the hub's key"
+        else:
+            ok, problem = await self.answer(self.hub, response)
+        if not ok:
+            logger.warning("Hub approval %s refused: %s", response.approval_id, problem)
+        await self._send(channel, {"type": "approval.result", "approval_id": response.approval_id, "accepted": ok,
+                                   "reason": problem, "open": not ok and response.approval_id in self._hub_approvals})
+
     def open_request(self, approval_id: str) -> Optional[ApprovalRequest]:
         return self._requests.get(approval_id)
 
@@ -203,15 +216,12 @@ class TaskExecutor:
         return False
 
     def cancel(self, task_id: str) -> bool:
-        task = self.running_tasks.get(task_id)
-        if task:
-            task.cancel()
-            return True
-        app = self.apps.get(task_id)
-        if app is not None:
+        task, app = self.running_tasks.get(task_id), self.apps.get(task_id)
+        if app is not None:  # checked first: its task may have reported "started" and not have ended yet
             kill_tree(app.pid)
-            return True
-        return False
+        if task and task_id not in self.completed:
+            task.cancel()
+        return bool(task or app)
 
     def emergency_stop(self) -> None:
         self.emergency_stopped = True
@@ -416,19 +426,23 @@ class TaskExecutor:
         approval_id = request.approval_id
         self.pending_approvals[approval_id] = fut
         self._requests[approval_id] = request
-        if getattr(channel, "peer_id", None) is None:
+        from_hub = getattr(channel, "peer_id", None) is None
+        if from_hub:
             self._hub_approvals.add(approval_id)
+        approved = False
         spec = DISPATCHABLE_TOOLS.get(request.tool_name)
         request.action_type = (spec.action_type if spec else ActionType.FILE_WRITE).value
         try:
             if self.on_challenge is not None:
                 self.on_challenge(request)
             sent = await self._send(channel, {"type": "approval.challenge", **request.model_dump(mode="json"),
-                                              "task_id": task_id})
+                                              "task_id": task_id,
+                                              "expires_in_seconds": max(0, int(request.expires_at - time.time()))})
             if not sent and self.on_challenge is None:
                 return False
             await self._stream_output(channel, task_id, "stdout", f"Waiting for approval: {reason}\n")
-            return await asyncio.wait_for(fut, timeout=max(0.0, request.expires_at - time.time()))
+            approved = await asyncio.wait_for(fut, timeout=max(0.0, request.expires_at - time.time()))
+            return approved
         except asyncio.TimeoutError:
             return False
         finally:
@@ -437,17 +451,28 @@ class TaskExecutor:
             self._hub_approvals.discard(approval_id)
             if self.on_challenge_closed is not None:
                 self.on_challenge_closed(approval_id)
+            if from_hub:  # also answered here, expired or cancelled: the dashboard must not keep showing it
+                await self._send(channel, {"type": "approval.closed", "approval_id": approval_id, "approved": approved})
+
+    @staticmethod
+    async def _launch(command: str, cwd: str) -> asyncio.subprocess.Process:
+        creating = asyncio.ensure_future(asyncio.create_subprocess_shell(
+            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=cwd,
+            start_new_session=True, env=child_env()))
+        try:
+            return await asyncio.shield(creating)
+        except asyncio.CancelledError:
+            # asyncio would end only the shell, not what the shell has started
+            creating.add_done_callback(lambda f: f.cancelled() or f.exception() or kill_tree(f.result().pid))
+            await asyncio.wait([creating])
+            raise
 
     async def _run_shell(self, channel: Channel, task_id: str, command: str, cwd: Optional[str],
                          timeout: int, started_after: Optional[float] = None) -> Dict[str, Any]:
         """`started_after`: a program still running after this many seconds is left running and reported as started.
         It ends with `cancel(task_id)`, an emergency stop, or when this node stops."""
         await self._stream_output(channel, task_id, "stdout", f"$ {command}\n")
-        proc = await asyncio.create_subprocess_shell(
-            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=cwd or str(self.work_dir if self.work_dir.exists() else Path.home()),
-            start_new_session=True, env=child_env(),
-        )
+        proc = await self._launch(command, cwd or str(self.work_dir if self.work_dir.exists() else Path.home()))
         tails: Dict[str, list] = {"stdout": [], "stderr": []}
 
         async def pump(stream, name):

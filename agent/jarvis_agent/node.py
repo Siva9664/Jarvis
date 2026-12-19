@@ -358,7 +358,8 @@ class JarvisNode:
         if not config.cluster_secret:
             logger.warning("Hub compatibility requested but JARVIS_CLUSTER_SECRET is not set; staying hubless.")
             return
-        self.hub = DeviceAgentDaemon(config=config, identity=self.identity, executor=self.executor)
+        self.hub = DeviceAgentDaemon(config=config, identity=self.identity, executor=self.executor,
+                                     hub_keys=self.data_dir / "hubs.json")
         self._hub_task = asyncio.create_task(self.hub.run(), name="hub-client")
 
     def _on_discovered(self, found) -> None:
