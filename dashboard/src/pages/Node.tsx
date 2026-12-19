@@ -1,6 +1,7 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
 import { Dictate, Speak, Unlock } from '../components/DesktopTools'
+import { TaskHistory } from '../components/TaskHistory'
 import { LocalProjects, PeerPermissions, RunDecisions } from '../components/NodeControls'
 import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, Memory, MemoryConflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
@@ -205,6 +206,7 @@ function Workspace({ lock }: { lock: () => void }) {
         </Section>}
 
         {pane === 'Projects' && <LocalProjects />}
+        {pane === 'Projects' && status && <TaskHistory run={run} />}
         {pane === 'Devices' && status && <Section title="This device">
           <p>Peer port {status.mesh_port}</p>
           <p className="text-xs">Device ID <code>{status.device_id}</code></p>

@@ -30,6 +30,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
@@ -58,6 +59,13 @@ DEFAULT_APP_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,tauri://local
 
 def default_data_dir() -> Path:
     return Path(os.getenv("JARVIS_NODE_DIR", Path.home() / ".jarvis" / "node"))
+
+
+def known_timezone(name: Any) -> bool:
+    try:
+        return isinstance(name, str) and bool(name) and ZoneInfo(name) is not None
+    except (ValueError, OSError, ZoneInfoNotFoundError):
+        return False
 
 
 class JarvisNode:
@@ -111,6 +119,7 @@ class JarvisNode:
                                                            and os.getenv("JARVIS_CLUSTER_SECRET"))
         self.hub = None
         self._hub_task: Optional[asyncio.Task] = None
+        self.settings = self._load_settings()
         self.assistant = Assistant(self)
 
     def _worktrees_dir(self) -> Path:
@@ -139,6 +148,27 @@ class JarvisNode:
         return token
 
     # --- owner PIN --------------------------------------------------------------
+    def _load_settings(self) -> Dict[str, Any]:
+        """The owner's choices for this device."""
+        saved: Any = {}
+        try:
+            saved = json.loads((self.data_dir / "settings.json").read_text())
+        except (OSError, ValueError):
+            pass
+        saved = saved if isinstance(saved, dict) else {}
+        zone = saved.get("timezone")
+        return {"task_history": saved.get("task_history") is True, "timezone": zone if known_timezone(zone) else None}
+
+    def change_settings(self, **changes: Any) -> Dict[str, Any]:
+        if "timezone" in changes and changes["timezone"] and not known_timezone(changes["timezone"]):
+            raise ValueError(f"unknown timezone '{changes['timezone']}'; use a name like Asia/Kolkata")
+        self.settings = {**self.settings, **changes}
+        tmp = self.data_dir / "settings.json.tmp"
+        tmp.write_text(json.dumps(self.settings, indent=2))
+        os.replace(tmp, self.data_dir / "settings.json")
+        self.gate.audit.record("settings", tool="change_settings", requester="this device", detail=changes)
+        return self.settings
+
     def _load_pin_hash(self) -> Optional[str]:
         path = self.data_dir / "pin.hash"
         if os.getenv("JARVIS_OWNER_PIN_HASH"):
@@ -542,6 +572,14 @@ class Assist(BaseModel):
     text: str = Field(min_length=1, max_length=20_000)
     wait_seconds: float = Field(default=0, ge=0, le=300)  # return earlier than the end; poll /runs/{id} after that
 
+class Feedback(BaseModel):
+    good: bool
+    note: str = Field(default="", max_length=500)
+
+class SettingsChange(BaseModel):
+    task_history: bool = False  # only what is sent is changed
+    timezone: Optional[str] = None  # of the owner, like Asia/Kolkata; None: that of this device
+
 class Repeat(BaseModel):
     again: bool
 
@@ -732,6 +770,28 @@ def build_control_app(node: JarvisNode):
     @app.get("/runs/{run_id}/approvals")
     def run_approvals(run_id: str):
         return node.assistant.store.approvals(run_id)
+
+    @app.post("/runs/{run_id}/feedback")
+    def feedback(run_id: str, req: Feedback):
+        if not node.assistant.feedback(run_id, req.good, req.note):
+            raise HTTPException(404, "that task is not in the task history")
+        return {"ok": True}
+
+    @app.get("/history")
+    def history(limit: int = 50):
+        """Finished tasks, if the owner switched the history on."""
+        return node.assistant.history()[:max(1, min(limit, 500))]
+
+    @app.get("/settings")
+    def settings():
+        return node.settings
+
+    @app.put("/settings")
+    def change_settings(req: SettingsChange):
+        try:
+            return node.change_settings(**req.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/runs/{run_id}/repeat")
     async def repeat(run_id: str, req: Repeat):

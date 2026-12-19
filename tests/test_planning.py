@@ -7,6 +7,7 @@ import pytest
 from agent.jarvis_agent.coding.patching import extract_code, failure_files, failure_tests, patch_problem
 from mesh.selection import Offer
 from planning import IntentRouter, PlanRunner, TaskType, Vocabulary, choose_device, choose_model, make_plan
+from planning.history import Past
 from planning.intents import Intent
 from planning.models import NEEDS, ModelOption, params_b
 from planning.plans import MAX_FIX_ATTEMPTS
@@ -409,6 +410,9 @@ class FakeWorld:
 
     async def recall(self, query):
         return []
+
+    async def past(self, when, now):
+        return Past(True)
 
     def log(self, event, run_id, detail):
         self.logged.append((event, detail))

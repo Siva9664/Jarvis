@@ -119,6 +119,8 @@ export interface TrainingRun {
   curve: { step: number; loss: number }[]; checkpoints: string[]
   result: { status: string; steps: number; val_loss_before: number; val_loss_after: number } | null
 }
+export interface FinishedTask { id: string; run_id: string; project: string; device: string; task_type: string; state: 'done' | 'failed'; result: string; finished_at: number; feedback: { good: boolean; note: string } | null }
+export interface NodeSettings { task_history: boolean; timezone: string | null }
 export interface Memory { id: string; kind: string; key: string | null; content: string; source: string; share_scope: 'local_only' | 'trusted_devices'; device: string | null; updated_at: number }
 export interface MemoryConflict { memory_id: string; versions: { content: string; device: string | null; shown: boolean; changed_at: number }[] }
 export interface Conflict { record_id: string; memory_id: string; content: string; conflicts_with: { memory_id: string; content: string }[] }
@@ -159,6 +161,10 @@ export const nodeApi = {
   rollback: () => post<{ name: string }>('/models/rollback'),
   learn: (content: string, share = false) => post('/memory', { content, share }),
   memorySync: (id: string) => post<{ pulled: number; pushed: number; refused: number; error: string | null }>(`/peers/${id}/memory/sync`),
+  settings: () => call<NodeSettings>('/settings'),
+  changeSettings: (changes: Partial<NodeSettings>) => call<NodeSettings>('/settings', { method: 'PUT', body: JSON.stringify(changes) }),
+  history: () => call<FinishedTask[]>('/history'),
+  rateRun: (id: string, good: boolean) => post(`/runs/${id}/feedback`, { good }),
   memories: () => call<Memory[]>('/memory'),
   memoryConflicts: () => call<MemoryConflict[]>('/memory/conflicts'),
   resolveMemory: (id: string, content: string) => post(`/memory/${id}/resolve`, { content }),

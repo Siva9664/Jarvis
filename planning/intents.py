@@ -46,7 +46,7 @@ class Vocabulary:
     projects: List[str] = field(default_factory=list)
     devices: Dict[str, str] = field(default_factory=dict)  # device id -> name
     this_device: str = ""
-    chosen: Optional[str] = None  # the owner's answer to "which project?" for this message
+    chosen: Optional[str] = None  # the owner's answer to "which project?" for this message, or known from the history
 
 
 @dataclass
@@ -60,6 +60,7 @@ class Intent:
     decided_by: str = "rule"  # "rule", "model" or "default"
     question: Optional[str] = None  # what must be asked before anything can be planned
     choices: List[str] = field(default_factory=list)  # projects to choose from
+    device_why: str = ""  # why it is this device, when the owner did not name it in this message
     named: bool = False  # the project was named in this text, not taken over from another part
 
 
@@ -116,7 +117,7 @@ _REQUEST_WORDS = GENERIC_WORDS | tanglish.FILLER | set(
     "by a an any some its their is are was be there have has had what which where when issue issues problem problems fail "
     "fails failure failures warning warnings report result results show tell give backend frontend website site web "
     "service folder called named using use up out first then also vidu thappu python3 pytest if whether still currently right up down alive started stopped listening port home yet "
-    "already api please".split())
+    "already api please pending remaining open left".split())
 _PLAIN = re.compile("|".join((tanglish.DO, tanglish.SEE, tanglish.RUN, tanglish.OPEN)), re.I)
 # Said in several words, or also likely to be part of a project's name.
 _APP_NAMES = {"visual studio code": "code", "vs code": "code", "vscode": "code", "google chrome": "google-chrome"}

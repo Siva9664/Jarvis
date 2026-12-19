@@ -214,6 +214,16 @@ class HybridMemoryStore:
                 self._log(conn, mem_id)
             return True
 
+    def annotate(self, mem_id: str, **details: Any) -> bool:
+        """Add details to a memory. They stay on this device, like everything in `provenance` that is not a source."""
+        with self._lock, closing(self._conn()) as conn, conn:
+            row = conn.execute("SELECT provenance FROM memories WHERE id = ? AND deleted_at IS NULL", (mem_id,)).fetchone()
+            if row is None:
+                return False
+            conn.execute("UPDATE memories SET provenance = ? WHERE id = ?",
+                         (json.dumps({**json.loads(row["provenance"]), **details}), mem_id))
+            return True
+
     def delete(self, mem_id: str) -> bool:
         """Forget: the text is erased here and, if it was shared, on the other devices once they connect."""
         with self._lock, closing(self._conn()) as conn, conn:

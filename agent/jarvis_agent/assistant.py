@@ -10,11 +10,15 @@ import logging
 import re
 import time
 from collections import OrderedDict
+from datetime import datetime, tzinfo
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
+from intelligence.memory.scrub import scrub_secrets
 from mesh import MeshError
 from mesh.node import PeerUnavailable
 from mesh.selection import Offer
+from planning.history import Past, describe, period
 from planning.intents import CLASSIFY_PROMPT, IntentRouter, choose
 from planning.journal import AGAIN, RESUME_SECONDS, STOP, PlanStore, Recorded
 from planning.models import ModelOption, choose_model
@@ -27,6 +31,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("jarvis.assistant")
 KEEP_RUNS = 50
+HISTORY = "task_history"  # source of the memories that hold finished tasks
 ANSWER_SECONDS = 600  # an answer to "which project?" counts for this long
 PROBE_SECONDS = 5
 SETTLE_SECONDS = 10
@@ -88,6 +93,7 @@ class Assistant:
         finally:
             if not world.closing:
                 self.store.finish(run)
+                await asyncio.shield(asyncio.to_thread(self.keep_history, run))
 
     def resume(self) -> List[Run]:
         """Continue the plans that were running when this device stopped. Called once, at the start."""
@@ -288,6 +294,51 @@ class Assistant:
         hits = await asyncio.to_thread(self.node.runtime.memory.search, query, 10)
         wanted = _stems(query)
         return [h.content for h in hits if wanted & _stems(h.content)][:5]
+
+    # --- task history (only when the owner switched it on) ---------------------------------------------
+    def zone(self) -> Optional[tzinfo]:
+        """The owner's timezone; without one, that of this device."""
+        name = self.node.settings["timezone"]
+        return ZoneInfo(name) if name else datetime.now().astimezone().tzinfo
+
+    def keep_history(self, run: Run) -> None:
+        if not self.node.settings["task_history"]:
+            return
+        for number, part in enumerate(run.parts):
+            if not part.get("project") or not part.get("device_id") or part["status"] not in ("done", "failed"):
+                continue
+            task = {"run_id": run.id, "project": part["project"], "device_id": part["device_id"],
+                    "device": self.name_of(part["device_id"]), "task_type": part["task_type"], "state": part["status"],
+                    "result": scrub_secrets(part["reply"].splitlines()[0])[:200] if part["reply"] else "",
+                    "finished_at": run.finished_at or time.time(), "feedback": None}
+            try:
+                self.node.runtime.memory.add(describe(task, self.zone()) + ".", kind="episodic", source=HISTORY,
+                                             mem_id=f"{run.id}-{number}", provenance={"task": task})
+            except Exception:  # noqa: BLE001 - the task itself is finished and reported
+                logger.exception("Could not add %s to the task history", run.id)
+
+    def history(self, limit: int = 1000) -> List[Dict[str, Any]]:
+        """Finished tasks, newest first."""
+        found = [dict(r.provenance["task"], id=r.id) for r in self.node.runtime.memory.list("episodic", limit=limit)
+                 if r.source == HISTORY and isinstance(r.provenance.get("task"), dict)]
+        return sorted(found, key=lambda t: t["finished_at"], reverse=True)
+
+    def feedback(self, run_id: str, good: bool, note: str = "") -> bool:
+        """What the owner thought of a finished task. Kept with it in the history."""
+        tasks = [t for t in self.history() if t["run_id"] == run_id]
+        for task in tasks:
+            mem_id = task.pop("id")
+            self.node.runtime.memory.annotate(mem_id, task={**task, "feedback": {"good": good, "note": note}})
+        return bool(tasks)
+
+    async def past(self, when: Optional[str], now: float) -> Past:
+        if not self.node.settings["task_history"]:
+            return Past(False)
+        zone = self.zone()
+        start, end = period(when, datetime.fromtimestamp(now, zone))
+        tasks = await asyncio.to_thread(self.history)
+        return Past(True, [dict(t, told=describe(t, zone)) for t in tasks
+                           if start.timestamp() <= t["finished_at"] < end.timestamp()])
 
     def log(self, event: str, run_id: str, detail: Dict[str, Any]) -> None:
         logger.info("%s %s: %s", run_id, event, detail)
