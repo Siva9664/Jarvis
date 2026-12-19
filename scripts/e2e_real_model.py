@@ -1,0 +1,206 @@
+"""Phone -> GPU PC: "fix the failing tests in <project>", with a real local model writing the patch.
+
+    python scripts/e2e_real_model.py --out trace.json [--after-training] [--repeat 2]
+
+Two complete nodes on this computer (mutual TLS, policy gate, signed approvals). The phone has no model. The owner is
+simulated: every approval is granted, and recorded. `--scripted` replaces the model with fixed answers, to try out this
+script itself; such a trace says so and is not a result.
+
+Takes the machine-wide lab lock, so it never runs beside training or a benchmark. It starts no training.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agent.jarvis_agent.coding.patching import extract_code, patch_problem  # noqa: E402
+from agent.jarvis_agent.node import JarvisNode  # noqa: E402
+from intelligence.hardware import detect  # noqa: E402
+from intelligence.inference.base import ChatResult  # noqa: E402
+from intelligence.inference.ollama import OllamaBackend  # noqa: E402
+from intelligence.runtime import IntelligenceRuntime  # noqa: E402
+from model_lab import lab_dir  # noqa: E402
+from security.scopes import Scope  # noqa: E402
+
+MODEL = "qwen3:4b"
+SCENARIOS: Dict[str, Dict[str, str]] = {
+    "one_wrong_operator": {
+        "calc.py": "def add(a, b):\n    return a - b\n\n\ndef double(a):\n    return a * 2\n",
+        "test_calc.py": "from calc import add, double\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\n"
+                        "def test_double():\n    assert double(4) == 8\n"},
+    "crash_on_empty_input": {
+        "stats.py": '"""Small helpers for marks."""\n\n\ndef mean(values):\n    return sum(values) / len(values)\n\n\n'
+                    "def highest(values):\n    best = 0\n    for v in values:\n        if v > best:\n            best = v\n"
+                    "    return best\n",
+        "test_stats.py": "from stats import highest, mean\n\n\ndef test_mean():\n    assert mean([1, 2, 3]) == 2\n\n\n"
+                         "def test_mean_of_nothing_is_zero():\n    assert mean([]) == 0\n\n\n"
+                         "def test_highest_of_negative_numbers():\n    assert highest([-5, -2, -9]) == -2\n"},
+    "two_files": {
+        "slug.py": "def slug(title):\n    return title.lower().replace(' ', '_')\n",
+        "price.py": "def total(prices, discount=0):\n    return sum(prices) * discount\n",
+        "test_shop.py": "from price import total\nfrom slug import slug\n\n\ndef test_slug():\n"
+                        "    assert slug('Blue Shoes') == 'blue-shoes'\n\n\ndef test_total():\n"
+                        "    assert total([10, 20]) == 30\n    assert total([10, 20], discount=0.5) == 15\n"},
+}
+
+
+class Recorder(OllamaBackend):
+    """The real backend, keeping what was asked and the raw answers."""
+
+    def __init__(self, scripted: bool):
+        super().__init__()
+        self.scripted, self.calls = scripted, []
+
+    def available(self) -> bool:
+        return self.scripted or super().available()
+
+    def list_models(self) -> List[str]:
+        return [MODEL] if self.scripted else [m for m in super().list_models() if m == MODEL]
+
+    def chat(self, messages, model, tools=None, options=None, cancel=None) -> ChatResult:
+        call: Dict[str, Any] = {"model": model, "options": options, "prompt": messages, "started_at": time.time()}
+        self.calls.append(call)
+        try:
+            result = ChatResult("```python\ndef add(a, b):\n    return a + b\n\n\ndef double(a):\n    return a * 2\n```",
+                                completion_tokens=40, duration_s=1) if self.scripted else \
+                super().chat(messages, model, tools, options, cancel)
+        except Exception as exc:
+            call.update(error=str(exc), wall_s=round(time.time() - call["started_at"], 1))
+            raise
+        call.update(wall_s=round(time.time() - call["started_at"], 1), answer=result.content,
+                    thinking_chars=len(result.thinking), prompt_tokens=result.prompt_tokens,
+                    completion_tokens=result.completion_tokens, finish_reason=result.finish_reason,
+                    prompt_seconds=result.first_token_s, tokens_per_second=round(result.tokens_per_second, 2))
+        return result
+
+
+def make_project(root: Path, name: str) -> Path:
+    folder = root / "projects" / name.replace("_", "-")
+    folder.mkdir(parents=True)
+    for file, text in {**SCENARIOS[name], ".gitignore": "__pycache__/\n.pytest_cache/\n"}.items():
+        (folder / file).write_text(text)
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                 ["-c", "user.name=e2e", "-c", "user.email=e2e@localhost", "commit", "-q", "-m", "start"]):
+        subprocess.run(["git", "-C", str(folder), *args], check=True)
+    return folder
+
+
+async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any]:
+    folder = make_project(root, scenario)
+    phone = JarvisNode(root / "phone", name="phone", host="127.0.0.1", port=0, discovery=False, hub=False,
+                       runtime=IntelligenceRuntime(root / "phone" / "ai", backends={}))
+    gpu = JarvisNode(root / "gpu", name="gpu-pc", host="127.0.0.1", port=0, discovery=False, hub=False,
+                     runtime=IntelligenceRuntime(root / "gpu" / "ai", backends={"ollama": backend}))
+    if backend.scripted:  # nothing is loaded, so a busy computer must not stop the dry run
+        gpu.live_status = gpu.mesh.live_status = lambda: {"ram_available_mb": 12000, "running_tasks": 0}
+    for n in (phone, gpu):
+        await n.start()
+    approvals: List[Dict[str, Any]] = []
+    try:
+        gpu.add_project(str(folder))
+        everything = [s.value for s in Scope]
+        offer = gpu.create_pair_offer(everything)
+        await phone.join(f"127.0.0.1:{gpu.mesh.port}", offer["code"])
+        await phone.mesh.wait_connected(gpu.identity.device_id)
+        phone.set_scopes(gpu.identity.device_id, everything)
+        while gpu.identity.device_id not in phone.mesh.remote_capabilities:
+            await asyncio.sleep(0.05)
+        calls_before = len(backend.calls)
+        work = phone.assistant.start(f"fix the failing tests in {folder.name}")
+        while not work.finished_at:
+            for pending in phone.pending_approvals():
+                if pending["approval_id"] not in [a["approval_id"] for a in approvals]:
+                    approvals.append({k: pending.get(k) for k in ("approval_id", "tool_name", "risk_level", "origin",
+                                                                  "payload")} | {"at": time.time(), "approved": True})
+                    phone.decide(pending["approval_id"], True)
+            await asyncio.sleep(0.05)
+        previous, steps = work.started_at, []
+        for step in work.steps:
+            steps.append({**step, "seconds": round(step["at"] - previous, 2)})
+            previous = step["at"]
+        calls = backend.calls[calls_before:]
+        for call in calls:
+            if "answer" in call:
+                asked = call["prompt"][-1]["content"]
+                name = asked.split("content of '")[1].split("'")[0]
+                before = asked.split("```\n", 1)[1].split("\n```", 1)[0]
+                call["problem"] = patch_problem(name, before, extract_code(call["answer"]))
+        git = ["git", "-C", str(folder)]
+        return {"scenario": scenario, "state": work.state, "reply": work.reply, "branch": work.branch,
+                "total_seconds": round(work.finished_at - work.started_at, 1), "plan": work.plan,
+                "attempts": max((s.get("attempt") or 0 for s in steps), default=0), "steps": steps,
+                "schedule": work.schedule, "model_choices": work.models, "model_calls": calls, "approvals": approvals,
+                "owner_folder_clean": subprocess.run([*git, "status", "--porcelain"], capture_output=True,
+                                                     text=True).stdout == "",
+                "fix_diff": subprocess.run([*git, "diff", "main", work.branch], capture_output=True,
+                                           text=True).stdout if work.branch else None}
+    finally:
+        await phone.stop()
+        await gpu.stop()
+
+
+def wait_for_turn(after_training: bool):
+    """The machine lock, once the training stage is over (or at once)."""
+    state_file = lab_dir() / "pipeline" / "phase16.json"
+    lock = open(lab_dir() / ".heavy.lock", "a+")  # noqa: SIM115 - held until this process ends
+    while True:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # queues behind the running job
+        time.sleep(10 if after_training else 0)  # the pipeline records a stage's end just after the lock is free
+        status = json.loads(state_file.read_text()).get("train", {}).get("status") if after_training else "done"
+        if status in ("done", "failed"):
+            lock.seek(0)
+            lock.truncate()
+            lock.write(str(os.getpid()))
+            lock.flush()
+            return lock, status
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        time.sleep(60)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--repeat", type=int, default=2)
+    p.add_argument("--after-training", action="store_true")
+    p.add_argument("--scripted", action="store_true")
+    args = p.parse_args()
+    os.environ["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"  # python3 with pytest
+    os.environ["JARVIS_MODEL"], os.environ["JARVIS_EMBED_MODEL"] = MODEL, ""
+    lock, training = (None, None) if args.scripted else wait_for_turn(args.after_training)
+    hw = detect()
+    trace: Dict[str, Any] = {
+        "scripted": args.scripted, "model": MODEL, "training_stage": training, "started_at": time.time(),
+        "machine": {"cpu": hw.cpu_model, "ram_available_mb": hw.ram_available_mb, "on_ac_power": hw.on_ac_power},
+        "note": "both nodes on one computer; approvals were granted automatically", "runs": []}
+    backend = Recorder(args.scripted)
+    for number in range(args.repeat):
+        for scenario in SCENARIOS:
+            with tempfile.TemporaryDirectory(prefix="jarvis-e2e-") as tmp:
+                os.environ["XDG_CACHE_HOME"] = f"{tmp}/cache"
+                try:
+                    result = asyncio.run(one_run(Path(tmp), scenario, backend))
+                except Exception as exc:  # noqa: BLE001 - a crash is a result too
+                    result = {"scenario": scenario, "state": "crashed", "error": repr(exc)}
+                trace["runs"].append({"repeat": number + 1, **result})
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(trace, indent=1, ensure_ascii=False, default=str).replace(tmp, "<tmp>")
+                                .replace(str(Path.home()), "~"))
+            print(scenario, result["state"], result.get("attempts"), result.get("total_seconds"), flush=True)
+    if lock is not None:
+        lock.close()
+
+
+if __name__ == "__main__":
+    main()
