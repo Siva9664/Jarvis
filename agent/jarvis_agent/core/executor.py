@@ -251,7 +251,7 @@ class TaskExecutor:
         for app in list(self.apps.values()):
             kill_tree(app.pid)
         for fut in self.pending_approvals.values():
-            if not fut.done():
+            if not fut.done() and not self.closing:  # stopping is not a refusal: the plan asks again afterwards
                 fut.set_result(False)
         logger.warning("EMERGENCY STOP: all tasks cancelled; new tasks refused until resumed.")
 
