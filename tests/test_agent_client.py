@@ -13,8 +13,11 @@ from agent.jarvis_agent.core.client import (
     validate_dispatch,
 )
 from agent.jarvis_agent.core.config import AgentConfig
+from security.approvals import sign_answer
 from security.identity import DeviceIdentity, verify_signature
 from shared.protocols import registration_message
+
+HUB = DeviceIdentity.generate("hub")
 
 
 class FakeWS:
@@ -43,7 +46,14 @@ class FakeWS:
 
 def make_daemon(tmp: Path) -> DeviceAgentDaemon:
     config = AgentConfig(device_id="dev-test", device_name="test-node", work_dir=tmp)
-    return DeviceAgentDaemon(config=config, identity=DeviceIdentity.generate("test-node"))
+    daemon = DeviceAgentDaemon(config=config, identity=DeviceIdentity.generate("test-node"))
+    daemon.executor.hub = HUB.public  # learned at registration
+    return daemon
+
+
+def answer(challenge, approved):
+    return {"type": "approval.answer", "response": sign_answer(
+        HUB, challenge["approval_id"], challenge["task_id"], challenge["action_hash"], approved).model_dump()}
 
 
 def dispatch(task_id, command, tool="run_shell_command"):
@@ -116,8 +126,7 @@ class TestDaemon(unittest.TestCase):
             self.assertEqual(challenge["task_id"], "t3")
             self.assertEqual(challenge["action_type"], "SHELL_COMMAND")
             await self.daemon.handle_hub_message(
-                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": True,
-                     "action_hash": challenge["action_hash"]})
+                ws, answer(challenge, True))
             done = await ws.wait_for("task.completed")
             self.assertTrue(done["success"], done)
             self.assertEqual(done["result"]["exit_code"], 0)
@@ -150,7 +159,7 @@ class TestDaemon(unittest.TestCase):
             await self.daemon.handle_hub_message(ws, dispatch("t4", f"touch {marker}"))
             challenge = await ws.wait_for("approval.challenge")
             await self.daemon.handle_hub_message(
-                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": False})
+                ws, answer(challenge, False))
             done = await ws.wait_for("task.completed")
             self.assertFalse(done["success"])
 
@@ -177,8 +186,7 @@ class TestDaemon(unittest.TestCase):
             await self.daemon.handle_hub_message(ws, dispatch("t6", "sleep 30"))
             challenge = await ws.wait_for("approval.challenge")
             await self.daemon.handle_hub_message(
-                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": True,
-                     "action_hash": challenge["action_hash"]})
+                ws, answer(challenge, True))
             # wait until the command has started
             while not any("$ sleep 30" in m["content"] for m in ws.of_type("task.output_stream")):
                 await asyncio.sleep(0.01)

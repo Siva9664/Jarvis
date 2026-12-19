@@ -48,6 +48,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from mesh import protocol as P
 from mesh.queue import TaskQueue
 from mesh.selection import Need, Offer, rank
+from security.approvals import sign_approval
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint, verify_signature
 from security.pairing import PairingError, PairingManager, short_auth_string
 from security.policy import action_hash, default_engine
@@ -123,16 +124,6 @@ class DelegatedTask:
     @property
     def expired(self) -> bool:
         return self.request.expires_at < time.time()
-
-
-def sign_approval(identity: DeviceIdentity, request: ApprovalRequest, approved: bool,
-                  pin: Optional[str] = None) -> ApprovalResponse:
-    """The owner's answer on this device, signed with this device's key for exactly this action."""
-    response = ApprovalResponse(approval_id=request.approval_id, task_id=request.task_id,
-                                action_hash=request.action_hash, approved=approved, approver=identity.device_id,
-                                pin=pin)
-    response.signature = identity.sign(response.signing_bytes())
-    return response
 
 
 def _failed(task_id: str, error: str) -> Dict[str, Any]:

@@ -137,7 +137,10 @@ def _pending_approval(risk: RiskLevel, expires_seconds=300) -> str:
     return appr_id
 
 
-def test_confirm_pin_approval_requires_correct_pin():
+def test_confirm_pin_approval_requires_correct_pin(monkeypatch):
+    async def accepts(device_id, response, timeout):  # a real device: tests/test_hub_approvals.py
+        return {"accepted": True}
+    monkeypatch.setattr(ws_module.conn_mgr, "answer_approval", accepts)
     pin.set_pin_verifier(HashedPinVerifier(hash_pin("2468")))
     try:
         headers = _auth()

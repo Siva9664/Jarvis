@@ -36,7 +36,7 @@ from agent.jarvis_agent.core.executor import (  # noqa: F401 - re-exported for c
     TaskExecutor,
     validate_dispatch,
 )
-from security.identity import DeviceIdentity
+from security.identity import DeviceIdentity, PublicIdentity, fingerprint
 from shared.protocols import registration_message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -59,11 +59,12 @@ def _local_ip() -> str:
 
 class DeviceAgentDaemon:
     def __init__(self, config: Optional[AgentConfig] = None, identity: Optional[DeviceIdentity] = None,
-                 executor: Optional[TaskExecutor] = None):
+                 executor: Optional[TaskExecutor] = None, hub_keys: Optional[Path] = None):
         self.config = config or get_agent_config()
         self.adapter: BaseOSAdapter = self._detect_adapter()
         key_dir = Path(os.getenv("JARVIS_KEY_DIR", Path.home() / ".config" / "jarvis" / "keys"))
         self.identity = identity or DeviceIdentity.load_or_create(key_dir, self.config.device_name)
+        self.hub_keys = hub_keys or key_dir / "hubs.json"  # hub address -> its public identity, kept from first use
         self.auth_token: Optional[str] = None
         self.running = False
         # Shared with the peer mesh when run inside jarvis-node, so dedupe, approvals and e-stop are one state.
@@ -126,11 +127,32 @@ class DeviceAgentDaemon:
             logger.error("Registration to %s failed: %s", self.config.brain_url, e)
             return False
         if resp.status_code == 200:
-            self.auth_token = resp.json().get("auth_token")
+            body = resp.json()
+            try:
+                self.executor.hub = self._known_hub(body.get("hub"))
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                logger.error("Not connecting to the hub: %s", exc)
+                return False
+            self.auth_token = body.get("auth_token")
             logger.info("Registered with hub as %s", self.config.device_id)
             return True
         logger.error("Registration rejected: %s - %s", resp.status_code, resp.text[:300])
         return False
+
+    def _known_hub(self, offered: Any) -> PublicIdentity:
+        """Trust on first use: later the hub at this address must show the same key, or its answers are worthless."""
+        hub = PublicIdentity.from_dict(offered or {})
+        known = json.loads(self.hub_keys.read_text()) if self.hub_keys.exists() else {}
+        before = known.get(self.config.brain_url)
+        if before is None:
+            known[self.config.brain_url] = hub.to_dict()
+            self.hub_keys.parent.mkdir(parents=True, exist_ok=True)
+            self.hub_keys.write_text(json.dumps(known, indent=1))
+            logger.info("First contact with this hub, remembering its key %s", fingerprint(hub.signing_key))
+        elif before["signing_key"] != hub.signing_key:
+            raise ValueError(f"its key has changed to {fingerprint(hub.signing_key)}. If you reinstalled the hub, "
+                             f"remove its entry from {self.hub_keys}")
+        return hub
 
     # --- main loop ----------------------------------------------------------
     async def run(self):

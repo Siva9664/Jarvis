@@ -2,9 +2,10 @@
 Live connection registry for device agents and owner clients (dashboard / phone).
 """
 
+import asyncio
 import json
 import logging
-from typing import Any, Dict, Set
+from typing import Any, Dict, Optional, Set
 
 from fastapi import WebSocket
 
@@ -18,6 +19,25 @@ class ConnectionManager:
         self.active_clients: Set[WebSocket] = set()
         # Set by /api/tasks/emergency-stop; new tasks are refused while True.
         self.emergency_stopped = False
+        self._answers: Dict[str, asyncio.Future] = {}  # approval id -> the device's reply to the owner's answer
+
+    async def answer_approval(self, device_id: str, response: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
+        """Send the owner's signed answer and wait for what the device says. None: no reply."""
+        approval_id = response["approval_id"]
+        waiting = self._answers[approval_id] = asyncio.get_running_loop().create_future()
+        try:
+            if not await self.send_to_agent(device_id, {"type": "approval.answer", "response": response}):
+                return None
+            return await asyncio.wait_for(waiting, timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self._answers.pop(approval_id, None)
+
+    def approval_result(self, approval_id: str, result: Dict[str, Any]) -> None:
+        waiting = self._answers.get(approval_id)
+        if waiting is not None and not waiting.done():
+            waiting.set_result(result)
 
     async def register_agent_socket(self, device_id: str, websocket: WebSocket):
         await websocket.accept()

@@ -42,6 +42,7 @@ class DeviceRegistrationResponse(BaseModel):
     device_id: str
     auth_token: str
     message: str
+    hub: Optional[Dict[str, str]] = None  # the hub's public identity; devices remember it and check its signatures
 
 class DeviceMetrics(BaseModel):
     cpu_percent: float

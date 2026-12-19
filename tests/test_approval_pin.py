@@ -13,6 +13,14 @@ db = approvals_module.db
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def device(monkeypatch):
+    """The asking device is connected and accepts what the hub sends (tests/test_hub_approvals.py uses a real one)."""
+    async def accepts(device_id, response, timeout):
+        return {"accepted": True}
+    monkeypatch.setattr(approvals_module.conn_mgr, "answer_approval", accepts)
+
+
 @pytest.fixture
 def owner_pin():
     pin.set_pin_verifier(HashedPinVerifier(hash_pin("2468")))

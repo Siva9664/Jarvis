@@ -15,7 +15,7 @@ from backend.app.policy.mapping import build_operation_payload
 from backend.app.router.registry import get_connection_manager
 from backend.app.services.task_service import get_task_service
 from security.policy import action_hash, highest
-from shared.constants import RiskLevel
+from shared.constants import APPROVAL_TTL_SECONDS, RiskLevel
 from shared.protocols import DeviceHeartbeat
 
 logger = logging.getLogger(__name__)
@@ -89,9 +89,10 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
     action_type = data.get("action_type")
     desc = data.get("description", "")
     pld = data.get("payload") or {}
-    diff = data.get("diff")
+    diff = pld.get("diff") if isinstance(pld, dict) else None  # only what the approval is bound to is shown
 
     try:
+        expires_in = min(APPROVAL_TTL_SECONDS, max(1, int(data.get("expires_in_seconds") or APPROVAL_TTL_SECONDS)))
         operation = build_operation_payload(
             action_type=action_type,
             tool_name=data.get("tool_name"),
@@ -127,6 +128,7 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
             desc,
             pld,
             diff,
+            expires_seconds=expires_in,
             operation_hash=digest,
             policy_version=decision.policy_version,
             risk_level=risk.value,
@@ -144,6 +146,8 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
         "task_id": task_id,
         "device_id": device_id,
         "action_type": action_type,
+        "tool_name": data.get("tool_name"),
+        "expires_in_seconds": expires_in,
         "description": desc,
         "payload": pld,
         "diff": diff,
@@ -233,6 +237,16 @@ async def _dispatch_agent_message(websocket: WebSocket, device_id: str, data: di
 
     elif msg_type == "approval.challenge":
         await _handle_approval_challenge(websocket, device_id, data)
+
+    elif msg_type in ("approval.result", "approval.closed"):
+        approval_id = str(data.get("approval_id"))
+        if (db.get_approval(approval_id) or {}).get("device_id") != device_id:
+            return  # a device only speaks for its own approvals
+        if msg_type == "approval.result":
+            conn_mgr.approval_result(approval_id, data)
+        elif db.close_approval(approval_id, data.get("approved") is True):
+            await conn_mgr.broadcast_to_clients({"type": "approval.resolved", "approval_id": approval_id,
+                                                 "approved": data.get("approved") is True})
 
 
 @router.websocket("/ws/client")
