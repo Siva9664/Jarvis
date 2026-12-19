@@ -83,6 +83,9 @@ class Run:
     reuse: bool = False  # a later part needs the fixed version
     fixed: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # project -> device, workspace, branch until then
     app_task: Optional[str] = None  # cancel this task to stop the app that was started
+    resumed: int = 0  # how often it continued after a restart
+    waiting_for: Optional[str] = None  # device that went away in the middle of a step
+    asked_at: Optional[float] = None  # when it began to wait for the owner's "run it again" or "stop here"
     started_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
 
@@ -293,7 +296,7 @@ class PlanRunner:
             why = done.get("error") or result.get("error") or result.get("message") or "it failed without saying why"
             self._note(run, step.name, "failed", why, device=device_id)
             raise _Stop(f"'{step.name.replace('_', ' ')}' was not done: {why}")
-        return dict(result, success=bool(done.get("success")), task_id=task_id)
+        return dict(result, success=bool(done.get("success")), task_id=done.get("task_id") or task_id)
 
     async def _model(self, run: Run, kind: str, offers: List[Offer], project_device: Optional[str] = None,
                      secret: bool = False) -> ModelChoice:

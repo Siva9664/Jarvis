@@ -33,6 +33,8 @@ logger = logging.getLogger("jarvis.gate")
 # Asks the person at this device. Returns False / True, or (True, pin) when a PIN was typed.
 Ask = Callable[[ApprovalRequest], Union[bool, Tuple[bool, Optional[str]]]]
 
+NOT_ANSWERED = "nobody answered the approval request in time; nothing was run"
+
 
 class PolicyDenied(PermissionError):
     """The action did not pass the gate and was not run."""
@@ -169,6 +171,9 @@ class PolicyGate:
                 and entry.decision.risk == current.risk and time.time() <= entry.request.expires_at
             if usable:
                 del self._pending[approval_id]  # an approval is good for one grant
+            unanswered = entry is not None and entry.approved is None and time.time() > entry.request.expires_at - 1
+        if unanswered:
+            raise PolicyDenied(NOT_ANSWERED)
         if not usable:
             raise PolicyDenied("Declined, rejected by policy, or timed out.")
         return Grant(self, action, current, entry.approver)

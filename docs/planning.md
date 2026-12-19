@@ -107,6 +107,33 @@ Models under 2B only classify. A model must also fit in free RAM or VRAM and be 
 once there is one. Content that contains a credential never leaves the device that asked. The choice is made again for
 every attempt, because memory and batteries change.
 
+## After a restart or a lost connection
+
+Every plan is kept in `<node data>/plans.db` on the device that was asked (`planning/journal.py`): the request, its
+parts and steps, each call to a device with its result, the model answers, and which approvals were asked and given.
+When the node starts again, unfinished plans continue by themselves.
+
+The plan is run again from the top, but finished calls are answered from these notes, so it arrives at the step that
+was under way. The device that had this step is asked what became of it (`task.state`):
+
+| The device says | What happens |
+|---|---|
+| Finished | Its stored result is used |
+| Still running, or waiting for approval | The plan waits for it; an open approval is shown again |
+| Nobody answered the approval in time | Nothing ran, so the step starts again and asks for a new approval |
+| Never received | The step starts now |
+| Cut off in the middle, or it cannot tell | **The owner is asked:** "Run it again" or "Stop here" |
+
+- Steps that only read, and model answers, are repeated without asking.
+- An app that was started and no longer runs is not reported as running. The owner is asked whether to start it again.
+- If a device goes away during a step, the plan waits up to 6 hours for it and then continues as above.
+- The fix branch of an unfinished plan is kept when the node restarts. On another device it is removed after two hours
+  without use; the plan then ends and says so. If that other device itself restarts, its fix branch is removed.
+- Plans are not continued after more than a day, or while the emergency stop is active. They are then listed as failed
+  with the steps that were finished.
+- When a plan ends, its code, output and model answers are erased from the file. The request, the steps, the reply and
+  the approvals stay, for the last 50 plans. The file is readable only by its owner's account, but not encrypted.
+
 ## What the reply may say
 
 Sentences about work are built from recorded results: exit codes, test counts, approvals and file hashes. A test run
@@ -133,6 +160,5 @@ that is what the policy gate checks and the owner sees. A file that changed afte
 - A fix branch contains only what git tracks, plus approved uncommitted files. A project that needs ignored files
   (a local `.env`, a virtual environment inside the folder) can fail its tests there for that reason.
 - Project commands are not sandboxed. A test that writes to an absolute path can still change files anywhere.
-- Runs are kept in memory (the last 50) and are lost when the node restarts. Queued tasks are not.
 - An app counts as started if it is still running after 8 seconds. It ends when the node stops.
 - Speeds are estimated until a model has been used once since the node started.

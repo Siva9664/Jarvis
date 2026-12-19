@@ -72,6 +72,12 @@ export default function Node() {
     return () => { clearInterval(fast); clearInterval(slow) }
   }, [refresh, refreshSlow, token])
 
+  // After this device restarted, show the plan that it is continuing.
+  useEffect(() => {
+    if (!token) return
+    nodeApi.assistantRuns().then(all => setWork(w => w ?? all.find(r => !r.finished_at) ?? null)).catch(() => undefined)
+  }, [token])
+
   // Follow the assistant until it is finished; approvals appear in their own section meanwhile.
   useEffect(() => {
     if (!work || work.finished_at) return
@@ -185,7 +191,8 @@ export default function Node() {
           </div>
           {work && (
             <div className="text-sm space-y-2">
-              <div className="text-xs text-gray-500">{work.state} · {work.plan.join(' → ')}</div>
+              <div className="text-xs text-gray-500">{work.state}{work.resumed > 0 ? ' · continued after a restart' : ''} · {work.plan.join(' → ')}</div>
+              {work.waiting_for && <div className="text-amber-400">Waiting for {work.waiting_for} to come back.</div>}
               {work.steps.map((s, i) => (
                 <details key={i} className="text-xs">
                   <summary>{s.status === 'done' ? '✓' : s.status === 'skipped' ? '–' : '✗'} {s.name}{s.attempt ? ` (attempt ${s.attempt})` : ''}</summary>
@@ -197,7 +204,10 @@ export default function Node() {
                 <div className="flex flex-wrap gap-2">
                   {work.choices.map(name => (
                     <button key={name} className={`${btn} bg-gray-700`} disabled={busy}
-                      onClick={() => run(async () => { setWork(await nodeApi.assist(name)) })}>{name}</button>
+                      onClick={() => run(async () => {
+                        if (work.asked_at) { await nodeApi.repeatStep(work.id, name === work.choices[0]); setWork(await nodeApi.assistantRun(work.id)) }
+                        else setWork(await nodeApi.assist(name))
+                      })}>{name}</button>
                   ))}
                 </div>
               )}

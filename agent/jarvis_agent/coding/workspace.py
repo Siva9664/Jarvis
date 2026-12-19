@@ -24,7 +24,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from agent.jarvis_agent.coding.process import child_env
 
@@ -179,11 +179,13 @@ class Workspaces:
             found.verified = False
             if name not in found.changed:
                 found.changed.append(name)
+            self._note(found)
 
     def tested(self, path: Path, passed: bool) -> None:
         found = self.at(path)
         if found is not None:
             found.verified = passed
+            self._note(found)
 
     def keep(self, ident: str, stay: bool = False) -> Dict[str, Any]:
         """Commit the patched files on the fix branch and remove the worktree, or with `stay` leave it for now."""
@@ -266,8 +268,9 @@ class Workspaces:
             if not found.in_use and time.time() - found.used_at > IDLE_SECONDS:
                 self.discard(found.id)
 
-    def recover(self) -> int:
-        """Remove what an earlier run of this node left behind. Branches that were kept are not touched."""
+    def recover(self, still_used: Iterable[str] = ()) -> int:
+        """Remove what an earlier run of this node left behind, except the copies an interrupted plan will continue
+        in. Branches that were kept are not touched."""
         count = 0
         for note in self.base.glob("*.json") if self.base.is_dir() else []:
             try:
@@ -277,6 +280,11 @@ class Workspaces:
             if found.id in self._open or found.id != note.stem or Path(found.tree) != self.base / found.id:
                 continue
             self._open[found.id] = found
+            if found.id in still_used and Path(found.path).is_dir():
+                found.in_use, found.used_at = False, time.time()
+                if self.gate is not None:
+                    self.gate.engine.workspaces[Path(found.path).resolve()] = Path(found.project)
+                continue
             try:
                 self.discard(found.id)
                 count += 1

@@ -70,6 +70,7 @@ from shared.protocols import (
     CapabilityAdvert,
     TaskRequest,
     TaskResult,
+    TaskState,
     TaskStep,
     TaskUpdate,
 )
@@ -644,7 +645,12 @@ class PeerNode:
             await self._handle_memory_pull(peer, body)
         elif msg_type == P.MEMORY_PUSH:
             await self._handle_memory_push(peer, body)
-        elif msg_type in (P.PONG, P.CHAT_REPLY, P.MEMORY_CHANGES):
+        elif msg_type == P.TASK_STATE:
+            # Under the asking device's own prefix, so it only learns about its own tasks.
+            found = self.executor.state_of(f"{pid}/{body.get('task_id')}") if self.executor else {"state": "unknown"}
+            state = TaskState(task_id=str(body.get("task_id")), **found)
+            await self.send(pid, P.TASK_STATE_REPLY, {"rid": body.get("rid"), **state.model_dump()})
+        elif msg_type in (P.PONG, P.CHAT_REPLY, P.MEMORY_CHANGES, P.TASK_STATE_REPLY):
             fut = self.pending.pop(str(body.get("rid")), None)
             if fut is not None and not fut.done():
                 fut.set_result(body)
@@ -989,6 +995,19 @@ class PeerNode:
         except asyncio.CancelledError:
             self.executor.cancel(full_id)
             raise
+
+    async def task_state(self, peer_id: str, task_id: str, timeout: float = 15.0) -> Dict[str, Any]:
+        """What a device did with a task we gave it (`TaskState`). Works for this device as well."""
+        if peer_id == self.device_id:
+            return self.executor.state_of(f"{peer_id}/{task_id}") if self.executor else {"state": "unknown"}
+        body = await self._request(peer_id, P.TASK_STATE, {"task_id": task_id}, timeout)
+        try:
+            found = TaskState(**{k: v for k, v in body.items() if k != "rid"}).model_dump()
+        except ValidationError as exc:
+            raise MeshError("malformed answer about a task") from exc
+        if found["completion"] is not None:
+            found["completion"]["task_id"] = task_id
+        return found
 
     def build_request(self, peer_id: str, steps: List[TaskStep], *, lifetime: float, task_id: Optional[str] = None,
                       task_type: str = "command", project: Optional[str] = None, timeout_seconds: int = 600,

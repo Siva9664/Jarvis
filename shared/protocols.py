@@ -187,6 +187,15 @@ class TaskResult(WireMessage):
     device_id: str
 
 
+class TaskState(WireMessage):
+    """What a device knows about a task it was given. The sender of the task asks after losing contact."""
+    task_id: str
+    state: Literal["running", "accepted", "executing", "completed", "unknown"]  # executing: cut off in the middle
+    completion: Optional[Dict[str, Any]] = None  # the stored TaskResult fields
+    app_running: bool = False  # it started a program that still runs
+    known_for: float = 0.0  # seconds for which its record of tasks is complete
+
+
 class CapabilityAdvert(BaseModel):
     """What a device can do right now. Sent on connect and every minute to devices that may see its status."""
     model_config = ConfigDict(extra="ignore")

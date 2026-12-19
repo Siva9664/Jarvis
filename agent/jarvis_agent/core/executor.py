@@ -124,6 +124,8 @@ class TaskExecutor:
         self.emergency_stopped = False
         self.pending_approvals: Dict[str, asyncio.Future] = {}
         self._requests: Dict[str, ApprovalRequest] = {}
+        self._waiting_tasks: Dict[str, str] = {}  # approval id -> task id
+        self.closing = False  # this device is stopping: tasks end without being reported as finished
         self.running_tasks: Dict[str, asyncio.Task] = {}
         self.apps: Dict[str, Any] = {}  # task_id -> process of a project that was started and is still running
         # task_id -> completion message, so a retried dispatch of a finished task
@@ -143,8 +145,13 @@ class TaskExecutor:
         msg_type = data.get("type")
         if msg_type == "task.dispatch":
             task_id = str(data.get("task_id") or "")
-            if not task_id or task_id in self.running_tasks:
-                return  # duplicate dispatch: never run the same task twice
+            if not task_id:
+                return
+            if task_id in self.running_tasks:  # never run the same task twice
+                for approval_id, waiting in list(self._waiting_tasks.items()):
+                    if waiting == task_id and approval_id in self._requests:  # the requester restarted: ask it again
+                        await self._send(channel, self._challenge(task_id, self._requests[approval_id]))
+                return
             if task_id in self.completed:
                 await self._send(channel, self.completed[task_id])
                 return
@@ -215,6 +222,17 @@ class TaskExecutor:
             return True
         return False
 
+    def state_of(self, task_id: str) -> Dict[str, Any]:
+        """What became of a task (see `shared.protocols.TaskState`)."""
+        state, completion = self.ledger.get(task_id) if self.ledger is not None else (None, None)
+        completion = self.completed.get(task_id) or completion
+        if completion:
+            state, completion = "completed", {k: completion.get(k) for k in ("success", "result", "error")}
+        elif task_id in self.running_tasks:
+            state = "running"
+        return {"state": state or "unknown", "completion": completion, "app_running": task_id in self.apps,
+                "known_for": self.ledger.known_for() if self.ledger is not None else 0.0}
+
     def cancel(self, task_id: str) -> bool:
         task, app = self.running_tasks.get(task_id), self.apps.get(task_id)
         if app is not None:  # checked first: its task may have reported "started" and not have ended yet
@@ -269,6 +287,8 @@ class TaskExecutor:
             async with self.slots:
                 await asyncio.wait_for(self._execute_task(channel, data), timeout=MAX_TASK_SECONDS)
         except asyncio.CancelledError:
+            if self.closing:
+                return  # the ledger keeps how far it got, for when this device is back
             await self._stream_output(channel, task_id, "stderr", "Task cancelled.\n")
             await self._complete(channel, task_id, False, error="cancelled")
         except asyncio.TimeoutError:
@@ -420,12 +440,18 @@ class TaskExecutor:
         finally:
             self.gate.close(request.approval_id)
 
+    @staticmethod
+    def _challenge(task_id: str, request: ApprovalRequest) -> Dict[str, Any]:
+        return {"type": "approval.challenge", **request.model_dump(mode="json"), "task_id": task_id,
+                "expires_in_seconds": max(0, int(request.expires_at - time.time()))}
+
     async def _request_approval(self, channel: Channel, task_id: str, request: ApprovalRequest, reason: str) -> bool:
         """Show the request on the owner's screens and wait for the first valid answer."""
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         approval_id = request.approval_id
         self.pending_approvals[approval_id] = fut
         self._requests[approval_id] = request
+        self._waiting_tasks[approval_id] = task_id
         from_hub = getattr(channel, "peer_id", None) is None
         if from_hub:
             self._hub_approvals.add(approval_id)
@@ -435,9 +461,7 @@ class TaskExecutor:
         try:
             if self.on_challenge is not None:
                 self.on_challenge(request)
-            sent = await self._send(channel, {"type": "approval.challenge", **request.model_dump(mode="json"),
-                                              "task_id": task_id,
-                                              "expires_in_seconds": max(0, int(request.expires_at - time.time()))})
+            sent = await self._send(channel, self._challenge(task_id, request))
             if not sent and self.on_challenge is None:
                 return False
             await self._stream_output(channel, task_id, "stdout", f"Waiting for approval: {reason}\n")
@@ -448,6 +472,7 @@ class TaskExecutor:
         finally:
             self.pending_approvals.pop(approval_id, None)
             self._requests.pop(approval_id, None)
+            self._waiting_tasks.pop(approval_id, None)
             self._hub_approvals.discard(approval_id)
             if self.on_challenge_closed is not None:
                 self.on_challenge_closed(approval_id)
