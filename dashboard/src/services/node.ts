@@ -122,7 +122,14 @@ export interface TrainingRun {
 export interface Conflict { record_id: string; memory_id: string; content: string; conflicts_with: { memory_id: string; content: string }[] }
 export interface UpgradeResult { status: 'upgraded' | 'rolled_back'; active: string | null; health: { ok: boolean; error?: string } }
 
+export interface ControlEntry {
+  id: string; device: string; device_name: string; about: string; detail: string; created_at: number; expires_at: number
+  what: 'approve' | 'refuse' | 'cancel' | 'emergency stop' | 'lift emergency stop'
+  status: 'unconfirmed' | 'confirmed' | 'refused' | 'withdrawn'
+}
+
 export const nodeApi = {
+  control: () => call<ControlEntry[]>('/control'),
   transcribe: (audio: ArrayBuffer) => call<{ text: string }>('/voice/transcribe', {
     method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: audio,
   }),
