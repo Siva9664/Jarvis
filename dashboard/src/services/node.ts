@@ -64,7 +64,12 @@ export interface Approval {
   description: string
   payload: Record<string, unknown>
   risk_level?: string
+  origin?: string
+  expires_at?: number
+  error?: string | null
 }
+
+export interface AuditEntry { seq: number; ts: number; event: string; tool: string | null; risk: string | null; origin: string | null; requester: string | null; approver: string | null; outcome: string | null; detail: string | null }
 
 export interface Candidate {
   id: string
@@ -95,8 +100,11 @@ export const nodeApi = {
   join: (address: string, code: string) => post<{ device_id: string; name: string; sas: string }>('/pair/join', { address, code }),
   revoke: (id: string) => post<{ revoked: boolean }>(`/peers/${id}/revoke`),
   approvals: () => call<Approval[]>('/approvals'),
-  decide: (id: string, approved: boolean) => post(`/approvals/${id}`, { approved }),
-  estop: (active: boolean) => post('/estop', { active }),
+  decide: (id: string, approved: boolean, pin?: string) => post(`/approvals/${id}`, { approved, pin }),
+  estop: (active: boolean) => post<{ devices: Record<string, string> }>('/estop', { active }),
+  setPin: (pin: string, current: string) => post('/pin', { pin, current }),
+  policy: () => call<{ version: string; pin_set: boolean; projects: string[] }>('/policy'),
+  audit: (limit = 30) => call<{ entries: AuditEntry[]; first_bad_entry: number | null }>(`/audit?limit=${limit}`),
   chat: (message: string, device?: string) => post<{ reply: string; ok?: boolean; error?: string; model?: string }>('/chat', { message, device }),
   delegate: (device: string, tool: string, args: Record<string, unknown>) => post('/delegate', { device, tool, arguments: args }),
   models: () => call<{ profile: string; active_model: { name: string } | null; routes: Record<string, string[]>; backends: Record<string, boolean> }>('/models'),

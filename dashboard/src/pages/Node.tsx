@@ -1,6 +1,6 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
-import { Approval, Candidate, Conflict, NodeError, NodeStatus, Peer, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
+import { Approval, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -33,6 +33,10 @@ export default function Node() {
   const [chat, setChat] = useState({ message: '', device: '', reply: '' })
   const [memory, setMemory] = useState({ fact: '', share: false, query: '', hits: [] as { id: string; content: string }[] })
   const [busy, setBusy] = useState(false)
+  const [pins, setPins] = useState<Record<string, string>>({})
+  const [newPin, setNewPin] = useState({ current: '', pin: '' })
+  const [pinSet, setPinSet] = useState(true)
+  const [audit, setAudit] = useState<{ entries: AuditEntry[]; first_bad_entry: number | null } | null>(null)
 
   const refresh = useCallback(async () => {
     if (!nodeToken.get()) return
@@ -46,13 +50,15 @@ export default function Node() {
 
   const refreshSlow = useCallback(async () => {
     if (!nodeToken.get()) return
-    const [m, inv, res, tr, cf] = await Promise.allSettled([nodeApi.models(), nodeApi.discover(), nodeApi.resources(),
-      nodeApi.training(), nodeApi.conflicts()])
+    const [m, inv, res, tr, cf, au, po] = await Promise.allSettled([nodeApi.models(), nodeApi.discover(), nodeApi.resources(),
+      nodeApi.training(), nodeApi.conflicts(), nodeApi.audit(), nodeApi.policy()])
     if (m.status === 'fulfilled') setModels(m.value)
     if (inv.status === 'fulfilled') setInventory(inv.value)
     if (res.status === 'fulfilled') setResources(res.value)
     if (tr.status === 'fulfilled') setRuns(tr.value)
     if (cf.status === 'fulfilled') setConflicts(cf.value)
+    if (au.status === 'fulfilled') setAudit(au.value)
+    if (po.status === 'fulfilled') setPinSet(po.value.pin_set)
   }, [])
 
   useEffect(() => {
@@ -91,7 +97,10 @@ export default function Node() {
         <button
           className={`${btn} ${estopActive ? 'bg-emerald-700' : 'bg-red-700'} text-white`}
           disabled={busy}
-          onClick={() => run(() => nodeApi.estop(!estopActive))}
+          onClick={() => run(async () => {
+            const { devices } = await nodeApi.estop(!estopActive)
+            setNotice(Object.entries(devices).map(([id, st]) => `${peers.find(p => p.device_id === id)?.name ?? id}: ${st}`).join(' · '))
+          })}
         >{estopActive ? 'Lift emergency stop' : 'EMERGENCY STOP (all devices)'}</button>
       </header>
       {error && <div className="text-amber-400 text-sm">{error}</div>}
@@ -104,12 +113,35 @@ export default function Node() {
             <div key={a.approval_id} className="border border-gray-700 rounded p-2 text-sm space-y-1">
               <div className="font-medium">{a.tool_name} on {peers.find(p => p.device_id === a.executor)?.name ?? a.executor}</div>
               <pre className="terminal-output">{JSON.stringify(a.payload, null, 2)}</pre>
+              <div className="text-gray-400">{a.description}</div>
+              {a.origin === 'untrusted' && <div className="text-amber-400">Requested after reading content you did not write.</div>}
+              {a.error && <div className="text-red-400">{a.error}</div>}
+              {a.risk_level === 'CONFIRM_PIN' && <input className={input} type="password" autoComplete="off" placeholder="Owner PIN" value={pins[a.approval_id] ?? ''}
+                onChange={e => setPins({ ...pins, [a.approval_id]: e.target.value })} />}
               <div className="flex gap-2">
-                <button className={`${btn} bg-emerald-700`} onClick={() => run(() => nodeApi.decide(a.approval_id, true))}>Approve</button>
+                <button className={`${btn} bg-emerald-700`} disabled={a.risk_level === 'CONFIRM_PIN' && !pins[a.approval_id]}
+                  onClick={() => run(async () => { const pin = pins[a.approval_id]; setPins({}); await nodeApi.decide(a.approval_id, true, pin) })}>Approve</button>
                 <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.decide(a.approval_id, false))}>Decline</button>
               </div>
             </div>
           ))}
+        </Section>
+
+        <Section title="Audit log">
+          {audit?.first_bad_entry != null && <p className="text-sm text-red-400">Entry {audit.first_bad_entry} was altered or removed.</p>}
+          {!pinSet && <p className="text-sm text-amber-400">No owner PIN is set on this device, so deleting files and security changes are refused.</p>}
+          <div className="flex gap-2">
+            {pinSet && <input className={input} type="password" placeholder="current PIN" value={newPin.current} onChange={e => setNewPin({ ...newPin, current: e.target.value })} />}
+            <input className={input} type="password" placeholder="new PIN" value={newPin.pin} onChange={e => setNewPin({ ...newPin, pin: e.target.value })} />
+            <button className={`${btn} bg-gray-700`} disabled={newPin.pin.length < 4} onClick={() => run(async () => {
+              const p = newPin; setNewPin({ current: '', pin: '' }); await nodeApi.setPin(p.pin, p.current); setPinSet(true); setNotice('PIN saved')
+            })}>Set PIN</button>
+          </div>
+          <div className="max-h-64 overflow-auto text-xs space-y-1">
+            {audit?.entries.map(e => (
+              <div key={e.seq}><span className="text-gray-500">{new Date(e.ts * 1000).toLocaleString()}</span> {e.event} {e.tool} {e.risk} — {e.outcome}{e.approver ? ` (${peers.find(p => p.device_id === e.approver)?.name ?? e.approver})` : ''}</div>
+            ))}
+          </div>
         </Section>
 
         <Section title="Chat">
