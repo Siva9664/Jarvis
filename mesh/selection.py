@@ -32,9 +32,9 @@ def unsuitable(offer: Offer, need: Need) -> Optional[str]:
         return "emergency stop is active there"
     if need.tool and need.tool not in (caps.get("tools") or []):
         return f"cannot run {need.tool}"
-    if need.chat and not caps.get("models"):
+    if need.chat and not caps.get("available_models"):
         return "has no model"
-    if need.gpu and not (caps.get("hardware") or {}).get("best_gpu_memory_mb"):
+    if need.gpu and not (caps.get("gpu") or {}).get("memory_mb"):
         return "has no GPU"
     ram = live.get("ram_available_mb")
     if need.min_ram_mb and (ram is None or ram < need.min_ram_mb):
@@ -47,9 +47,9 @@ def unsuitable(offer: Offer, need: Need) -> Optional[str]:
 
 def score(offer: Offer) -> float:
     """Higher is better: free memory and GPU help, running tasks, battery operation and latency hurt."""
-    live, hw = offer.live, offer.capabilities.get("hardware") or {}
+    live, gpu = offer.live, offer.capabilities.get("gpu") or {}
     value = (live.get("ram_available_mb") or 0) / 1024
-    value += 1.5 * (hw.get("best_gpu_memory_mb") or 0) / 1024
+    value += 1.5 * (gpu.get("memory_mb") or 0) / 1024
     value -= 4.0 * (live.get("running_tasks") or 0)
     if live.get("on_ac_power") is False:
         value -= 3.0

@@ -1,20 +1,18 @@
 """Peer mesh without a hub: pairing, encrypted links, delegation, scopes, e-stop, reconnect, discovery."""
 
 import asyncio
-import json
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
 import pytest
 
 from agent.jarvis_agent.core.executor import TaskExecutor
-from mesh import Discovery, MeshError, PeerNode
-from security.envelope import ReplayGuard, seal
+from mesh import MeshError, PeerNode
 from security.identity import DeviceIdentity
-from security.pairing import PairingError, PairingManager, short_auth_string
+from security.pairing import PairingError, short_auth_string
 from security.scopes import Scope
+from security.tls import certificate_pem
 from security.trust import TrustStore
 
 OWNER_GRANT = {Scope.STATUS, Scope.CHAT, Scope.DELEGATE, Scope.SHELL, Scope.APPROVE}
@@ -36,7 +34,7 @@ class Mesh:
         trust = TrustStore(self.root / f"{name}-{ident.device_id}.db")
         node = PeerNode(ident, trust, host="127.0.0.1", port=port,
                         executor=TaskExecutor(work_dir=self.root) if executor else None,
-                        chat_handler=chat, capabilities={"name": name, "models": ["test-model"]})
+                        chat_handler=chat, capabilities={"name": name, "available_models": ["test-model"]})
         await node.start()
         self.nodes.append(node)
         return node
@@ -173,7 +171,8 @@ def test_unpaired_node_cannot_connect_or_run_tasks(tmp):
         m = Mesh(tmp)
         gpu, stranger = await m.node("gpu"), await m.node("stranger")
         # The stranger trusts gpu (e.g. copied its identity) but gpu never paired with it.
-        stranger.trust.add(gpu.identity.public, {Scope.STATUS}, address=f"127.0.0.1:{gpu.port}")
+        stranger.trust.add(gpu.identity.public, {Scope.STATUS}, address=f"127.0.0.1:{gpu.port}",
+                           certificate=certificate_pem(gpu.identity))
         stranger.dial(gpu.device_id)
         await asyncio.sleep(1.0)
         assert not gpu.is_connected(stranger.device_id)
@@ -291,32 +290,6 @@ def test_chat_is_answered_by_the_peers_own_model(tmp):
     run(scenario())
 
 
-def test_discovery_beacons_are_verified(tmp):
-    async def scenario():
-        a_id, b_id = DeviceIdentity.generate("a"), DeviceIdentity.generate("b")
-        found = []
-        a = Discovery(a_id, 47470, listen_port=0, broadcast=False, interval=0.1, on_peer=found.append)
-        await a.start()
-        b = Discovery(b_id, 47999, listen_port=0, broadcast=False, interval=0.1,
-                      extra_targets=[("127.0.0.1", a.listen_port)])
-        await b.start()
-        for _ in range(50):
-            if found:
-                break
-            await asyncio.sleep(0.05)
-        assert found and found[0].identity.device_id == b_id.device_id and found[0].port == 47999
-
-        # A forged beacon (identity of b, signed by someone else) is ignored.
-        forger = DeviceIdentity.generate("evil")
-        env = seal(forger, "beacon", {"identity": b_id.public.to_dict(), "port": 1}, encrypt=False)
-        env["from"] = b_id.device_id
-        a.datagram_received(json.dumps(env).encode(), ("127.0.0.66", 9))
-        assert a.peers[b_id.device_id].host == "127.0.0.1"
-        await a.stop()
-        await b.stop()
-    run(scenario())
-
-
 # --- security fixes -----------------------------------------------------------------------------
 
 class TestSecurityFixes(unittest.TestCase):
@@ -336,36 +309,6 @@ class TestSecurityFixes(unittest.TestCase):
             store.add(forged, {Scope.CHAT})
         store.add(a.public, {Scope.CHAT, Scope.STATUS})  # same keys: scope update is fine
         self.assertEqual(store.get(a.device_id).scopes, {Scope.CHAT, Scope.STATUS})
-
-    def test_replay_guard_never_forgets_fresh_nonces_under_flood(self):
-        guard = ReplayGuard(max_entries=3)
-        now = time.time()
-        for n in "abc":
-            self.assertTrue(guard.check_and_store("p", n, now))
-        self.assertFalse(guard.check_and_store("p", "d", now))  # full: refuse, do not evict
-        self.assertFalse(guard.check_and_store("p", "a", now))  # 'a' is still remembered
-        self.assertTrue(guard.check_and_store("p", "e", now + guard.window + 1))  # aged out
-
-    def test_network_pair_request_must_be_signed(self):
-        issuer, joiner = DeviceIdentity.generate("i"), DeviceIdentity.generate("j")
-        mgr = PairingManager(issuer, TrustStore(self.tmp / "i.db"))
-        offer = mgr.create_offer()
-        req = PairingManager(joiner, TrustStore(self.tmp / "j.db")).build_request(offer.code, issuer.public)
-        with self.assertRaises(PairingError):
-            mgr.accept_request(req["joiner"], req["proof"], signature=None)
-        with self.assertRaises(PairingError):
-            mgr.accept_request(req["joiner"], req["proof"], signature=issuer.sign(b"x"))
-        peer, confirmation = mgr.accept_request(req["joiner"], req["proof"], req["signature"])
-        self.assertEqual(peer.device_id, joiner.device_id)
-
-    def test_joiner_rejects_issuer_that_cannot_prove_the_code(self):
-        issuer, joiner, mitm = (DeviceIdentity.generate(n) for n in ("i", "j", "m"))
-        jm = PairingManager(joiner, TrustStore(self.tmp / "j.db"))
-        offer = PairingManager(issuer, TrustStore(self.tmp / "i.db")).create_offer()
-        # A MITM presenting its own identity cannot compute the confirmation for the real code.
-        with self.assertRaises(PairingError):
-            jm.complete_as_joiner({"issuer": mitm.public.to_dict()}, code=offer.code, confirmation="0" * 64)
-        self.assertEqual(jm.trust.list(), [])
 
 
 def test_revoking_an_idle_peer_closes_its_link_immediately(tmp):

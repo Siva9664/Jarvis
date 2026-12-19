@@ -34,6 +34,7 @@ from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
 from mesh import Discovery, MeshError, PeerNode, sign_approval
 from mesh import protocol as P
+from mesh.node import QUEUE_SECONDS
 from security.audit import AuditLog
 from security.gate import PolicyGate
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
@@ -42,7 +43,7 @@ from security.pin import HashedPinVerifier, hash_pin
 from security.policy import LOCAL_FILE_NAME, PolicyEngine, PolicyError
 from security.scopes import Scope, parse_scopes
 from security.trust import TrustStore
-from shared.protocols import ApprovalRequest
+from shared.protocols import ApprovalRequest, TaskStep
 
 logger = logging.getLogger("jarvis.node")
 
@@ -55,7 +56,7 @@ def default_data_dir() -> Path:
 
 class JarvisNode:
     def __init__(self, data_dir: Optional[Path] = None, *, name: Optional[str] = None, port: int = P.DEFAULT_MESH_PORT,
-                 host: str = "0.0.0.0", discovery: bool = True, discovery_port: int = P.DEFAULT_DISCOVERY_PORT,
+                 host: str = "0.0.0.0", discovery: bool = True,
                  runtime=None, work_dir: Optional[Path] = None, hub: Optional[bool] = None):
         import platform
         import socket
@@ -73,14 +74,15 @@ class JarvisNode:
         self.executor = TaskExecutor(work_dir=work_dir or Path.home(), gate=self.gate,
                                      ledger=TaskLedger(self.data_dir / "tasks.db"))
         self.executor.on_challenge = self._on_local_challenge
+        self.executor.projects = self.projects
         self._local_prompts: set = set()
         self._runtime = runtime
         self.discovery_enabled = discovery
-        self.discovery_port = discovery_port
         self.discovery: Optional[Discovery] = None
         self.challenges: Dict[str, Dict[str, Any]] = {}  # approval_id -> challenge (+ future)
         self.mesh = PeerNode(self.identity, self.trust, host=host, port=port, executor=self.executor,
-                             chat_handler=self._peer_chat, capabilities={},
+                             chat_handler=self._peer_chat, capabilities=self.capabilities,
+                             queue_path=self.data_dir / "queue.db",
                              memory_export=self._memory_export, memory_apply=self._memory_apply,
                              live_status=self.live_status, estop_path=self.data_dir / "estop.json")
         self.mesh.approval_handler = self._on_challenge
@@ -138,19 +140,48 @@ class JarvisNode:
                                outcome="changed" if ok else "refused: PIN missing, wrong or locked")
         return projects
 
+    # --- projects on this device ----------------------------------------------------
+    def projects(self) -> Dict[str, Path]:
+        """Name -> folder: projects the owner registered, and those whose tests may run without asking."""
+        try:
+            known = json.loads((self.data_dir / "projects.json").read_text())
+        except (OSError, ValueError):
+            known = {}
+        found = {p.name: p for p in self.gate.engine.projects}
+        found.update({name: Path(path) for name, path in known.items()})
+        return {name: path for name, path in sorted(found.items()) if path.is_dir()}
+
+    def add_project(self, path: str) -> str:
+        """Make a project known by its folder name. This gives no permission to run anything in it."""
+        root = Path(path).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError("no such folder")
+        current = self.projects()
+        if current.get(root.name, root) != root:
+            raise ValueError(f"another project is already called '{root.name}'")
+        current[root.name] = root
+        tmp = self.data_dir / "projects.json.tmp"
+        tmp.write_text(json.dumps({n: str(p) for n, p in current.items()}, indent=2))
+        os.replace(tmp, self.data_dir / "projects.json")
+        return root.name
+
     def capabilities(self) -> Dict[str, Any]:
-        rt = self._runtime
-        caps: Dict[str, Any] = {"name": self.name, "tools": sorted(DISPATCHABLE_TOOLS), "mesh_version": P.MESH_VERSION}
-        if rt is not None:
-            status = rt.status()
-            hw = status["hardware"]
-            caps.update({
-                "profile": status["profile"],
-                "models": status["routes"].get("chat", []),
-                "hardware": {k: hw.get(k) for k in ("os", "arch", "cpu_cores", "ram_total_mb", "best_gpu_memory_mb",
-                                                     "is_android")},
-            })
-        return caps
+        """What this device can do, as sent to paired devices that may see its status (`CapabilityAdvert`)."""
+        import psutil
+
+        from intelligence.hardware import detect
+
+        hw = detect()
+        models = self._runtime.status()["routes"].get("chat", []) if self._runtime is not None else []
+        return {
+            "name": self.name, "os": hw.os, "tools": sorted(DISPATCHABLE_TOOLS), "projects": list(self.projects()),
+            "available_models": models,
+            "cpu": {"arch": hw.arch, "cores": hw.cpu_cores, "percent": psutil.cpu_percent()},
+            "ram": {"total_mb": hw.ram_total_mb, "available_mb": hw.ram_available_mb},
+            "gpu": {"memory_mb": hw.best_gpu_memory_mb} if hw.best_gpu_memory_mb else None,
+            "battery": None if hw.battery_percent is None else {"percent": hw.battery_percent,
+                                                                "on_ac_power": hw.on_ac_power},
+        }
 
     def live_status(self) -> Dict[str, Any]:
         from intelligence.hardware import detect
@@ -240,13 +271,12 @@ class JarvisNode:
 
     # --- lifecycle --------------------------------------------------------------
     async def start(self) -> None:
-        self.mesh.capabilities = self.capabilities()
         await self.mesh.start()
         for peer in self.trust.list():
             if peer.address:
                 self.mesh.dial(peer.device_id)
         if self.discovery_enabled:
-            self.discovery = Discovery(self.identity, self.mesh.port, listen_port=self.discovery_port,
+            self.discovery = Discovery(self.identity.device_id, self.name, self.mesh.port,
                                        on_peer=self._on_discovered)
             try:
                 await self.discovery.start()
@@ -272,8 +302,8 @@ class JarvisNode:
         self._hub_task = asyncio.create_task(self.hub.run(), name="hub-client")
 
     def _on_discovered(self, found) -> None:
-        if self.trust.get(found.identity.device_id) is not None:
-            self.mesh.dial(found.identity.device_id, found.address)
+        if self.trust.get(found.device_id) is not None:
+            self.mesh.dial(found.device_id, found.address)
 
     async def stop(self) -> None:
         for task in list(self._local_prompts):
@@ -303,7 +333,7 @@ class JarvisNode:
             "running_tasks": sorted(self.executor.running_tasks),
             "pending_approvals": len(self.pending_approvals()),
             "peers_connected": self.mesh.connected_peers(),
-            "discovered": [{"device_id": d.identity.device_id, "name": d.identity.name, "address": d.address}
+            "discovered": [{"device_id": d.device_id, "name": d.name, "address": d.address}
                            for d in (self.discovery.peers.values() if self.discovery else [])],
         }
 
@@ -373,6 +403,9 @@ class NewPin(BaseModel):
     pin: str = Field(min_length=4, max_length=64, repr=False)
     current: str = Field(default="", repr=False)
 
+class KnownProject(BaseModel):
+    path: str
+
 class AllowProject(BaseModel):
     path: str
     pin: str = Field(repr=False)
@@ -386,6 +419,8 @@ class Delegate(BaseModel):
     tool: str
     arguments: Dict[str, Any]
     timeout_seconds: int = 600
+    project: Optional[str] = None  # name of a project on the target device
+    expires_in_seconds: float = Field(default=QUEUE_SECONDS, gt=0)  # how long to wait for an offline device
 
 class Learn(BaseModel):
     content: str
@@ -508,9 +543,33 @@ def build_control_app(node: JarvisNode):
         try:
             if req.device is None:
                 return await node.mesh.delegate_best(req.tool, req.arguments, timeout_seconds=req.timeout_seconds)
-            return await node.mesh.delegate(req.device, req.tool, req.arguments, timeout_seconds=req.timeout_seconds)
+            if not node.mesh.is_connected(req.device):  # keep it for later and say so
+                return await node.mesh.submit(req.device, [TaskStep(tool=req.tool, arguments=req.arguments)],
+                                              project=req.project, timeout_seconds=req.timeout_seconds,
+                                              expires_in=req.expires_in_seconds)
+            return await node.mesh.delegate(req.device, req.tool, req.arguments, project=req.project,
+                                            timeout_seconds=req.timeout_seconds)
         except MeshError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/tasks")
+    def tasks(limit: int = 50):
+        return node.mesh.queue.entries(max(1, min(limit, 500)))
+
+    @app.post("/tasks/{task_id}/cancel")
+    async def cancel_task(task_id: str):
+        return {"cancelled": await node.mesh.cancel_delegated(task_id)}
+
+    @app.get("/projects")
+    def projects():
+        return {name: str(path) for name, path in node.projects().items()}
+
+    @app.post("/projects")
+    def add_project(req: KnownProject):
+        try:
+            return {"name": node.add_project(req.path)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/chat")
     async def chat(req: Ask):
@@ -649,7 +708,6 @@ def main(argv=None) -> None:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=P.DEFAULT_MESH_PORT)
     ap.add_argument("--control-port", type=int, default=P.DEFAULT_MESH_PORT + 1)
-    ap.add_argument("--discovery-port", type=int, default=P.DEFAULT_DISCOVERY_PORT)
     ap.add_argument("--no-discovery", action="store_true")
     ap.add_argument("--hub", action="store_true", default=None,
                     help="also connect to a hub (JARVIS_BRAIN_URL / JARVIS_BRAIN_WS_URL / JARVIS_CLUSTER_SECRET)")
@@ -658,7 +716,7 @@ def main(argv=None) -> None:
         raise SystemExit(stop_all(args.data_dir or default_data_dir(), args.command == "stop-all"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
-                      discovery=not args.no_discovery, discovery_port=args.discovery_port, hub=args.hub)
+                      discovery=not args.no_discovery, hub=args.hub)
     if args.command == "id":
         print(f"{node.identity.device_id}  {node.name}  fingerprint {fingerprint(node.identity.signing_key)}")
         return

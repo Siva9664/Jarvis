@@ -13,6 +13,7 @@ from agent.jarvis_agent.core.ledger import TaskLedger
 from intelligence.memory import HybridMemoryStore
 from mesh import MeshError, PeerNode, PeerUnavailable
 from mesh.selection import Need, Offer, rank
+from shared.protocols import TaskStep
 from tests.test_mesh import Mesh, approve_all, run
 
 SHELL = "run_shell_command"
@@ -74,14 +75,15 @@ def test_task_nobody_waits_for_is_not_started_when_the_device_returns(tmp_path):
         marker = tmp_path / "late"
         with pytest.raises(asyncio.TimeoutError):
             await phone.delegate(gpu.device_id, SHELL, {"command": f"touch {marker}"}, wait_timeout=0.2)
-        assert not phone.outbox.get(gpu.device_id)
+        assert not phone.delegated
         phone.dial(gpu.device_id, f"127.0.0.1:{gpu.port}")
         await phone.wait_connected(gpu.device_id)
         await asyncio.sleep(0.3)
         assert not marker.exists() and not gpu.executor.running_tasks
         # An old request that does arrive is refused by the device that would run it.
-        await phone.send(gpu.device_id, "task.dispatch", {"task_id": "old", "tool_name": SHELL, "expires_at": 1.0,
-                                                          "arguments": {"command": f"touch {marker}"}})
+        old = phone.build_request(gpu.device_id, [TaskStep(tool=SHELL, arguments={"command": f"touch {marker}"})],
+                                  lifetime=-300, task_id="old")
+        await phone.send(gpu.device_id, "task.request", old.model_dump())
         await until(lambda: f"{phone.device_id}/old" in gpu.executor.completed)
         assert "expired" in gpu.executor.completed[f"{phone.device_id}/old"]["error"]
         await m.close()
@@ -94,9 +96,9 @@ def test_cancelling_a_queued_task_forgets_it(tmp_path):
         phone, gpu = await m.node("phone", executor=False), await m.node("gpu")
         await m.pair(phone, gpu, connect=False)
         job = asyncio.create_task(phone.delegate(gpu.device_id, SHELL, {"command": "true"}, task_id="t1"))
-        await until(lambda: phone.outbox.get(gpu.device_id))
+        await until(lambda: "t1" in phone.delegated)
         await phone.cancel_delegated("t1")
-        assert (await job)["error"] == "cancelled" and not phone.outbox[gpu.device_id]
+        assert (await job)["error"] == "cancelled" and not phone.delegated and not phone.outbox.get(gpu.device_id)
         await m.close()
     run(scenario())
 
@@ -145,7 +147,7 @@ def test_reasoning_goes_to_the_strongest_device_and_falls_back_when_it_fails(tmp
 
 
 def test_selection_rules():
-    caps = {"tools": [SHELL], "models": ["m"]}
+    caps = {"tools": [SHELL], "available_models": ["m"]}
     idle = Offer("idle", caps, {"ram_available_mb": 8000, "on_ac_power": True})
     busy = Offer("busy", caps, {"ram_available_mb": 9000, "on_ac_power": True, "running_tasks": 2})
     flat = Offer("flat", caps, {"ram_available_mb": 9000, "on_ac_power": False, "battery_percent": 5})

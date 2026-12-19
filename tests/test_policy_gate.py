@@ -481,11 +481,11 @@ def test_one_stop_cancels_running_waiting_and_unsent_tasks_everywhere(tmp_path):
                 for n in (a, b) for i in range(3)]  # two run at a time, the third waits
         unsent = asyncio.create_task(phone.delegate(offline.device_id, SHELL, {"command": "true"}))
         await until(lambda: len(a.executor.running_tasks) == len(b.executor.running_tasks) == 3
-                    and phone.outbox.get(offline.device_id))
+                    and len(phone.delegated) == 7)
         report = await phone.emergency_stop()
         results = await asyncio.wait_for(asyncio.gather(*jobs, unsent), 10)
         assert not any(r["success"] for r in results)
-        assert not a.executor.running_tasks and not b.executor.running_tasks and not phone.outbox[offline.device_id]
+        assert not a.executor.running_tasks and not b.executor.running_tasks and not phone.outbox.get(offline.device_id)
         assert report["devices"][a.device_id] == report["devices"][b.device_id] == "stopped"
         assert "offline" in report["devices"][offline.device_id]
         await m.close()

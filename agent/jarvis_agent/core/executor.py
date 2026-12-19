@@ -101,6 +101,7 @@ class TaskExecutor:
         self.gate = gate or PolicyGate()
         # Shows an approval on this device's own screen (set by the node); called with every challenge.
         self.on_challenge: Optional[Callable[[ApprovalRequest], None]] = None
+        self.projects: Optional[Callable[[], Dict[str, Path]]] = None  # project name -> folder on this device
         self._hub_approvals: set = set()  # approvals the hub may answer: only those of its own tasks
         self.emergency_stopped = False
         self.pending_approvals: Dict[str, asyncio.Future] = {}
@@ -245,14 +246,49 @@ class TaskExecutor:
 
     async def _execute_task(self, channel: Channel, data: Dict[str, Any]) -> None:
         task_id = str(data["task_id"])
-        tool_name = data.get("tool_name")
-        args = data.get("arguments") or {}
-        problem = validate_dispatch(tool_name, args)
-        if problem:
-            await self._complete(channel, task_id, False, error=f"Rejected: {problem}")
+        steps = data.get("steps") or [{"tool": data.get("tool_name"), "arguments": data.get("arguments") or {}}]
+        try:
+            steps = [(s["tool"], self._in_project(data.get("project"), s["tool"], s["arguments"])) for s in steps]
+        except ValueError as exc:
+            await self._complete(channel, task_id, False, error=f"Rejected: {exc}")
             return
+        allowed = data.get("permissions")
+        for tool, args in steps:  # check the whole task before the first step runs
+            problem = validate_dispatch(tool, args)
+            if problem is None and allowed is not None and self.gate.engine.tools.get(tool) not in allowed:
+                problem = f"the request does not permit '{tool}'"
+            if problem:
+                await self._complete(channel, task_id, False, error=f"Rejected: {problem}")
+                return
+        names = ", ".join(tool for tool, _ in steps)
+        await self._stream_output(channel, task_id, "stdout", f"[JARVIS] Starting task {task_id} ({names})\n")
+        done = []
+        for tool, args in steps:
+            try:
+                res = await self._run_step(channel, task_id, data, tool, args)
+            except PolicyDenied as exc:
+                res = {"success": False, "error": str(exc)}
+            done.append({"tool": tool, "success": bool(res.get("success")), "result": res})
+            if not done[-1]["success"]:
+                break
+        ok = done[-1]["success"]
+        not_run = isinstance(res.get("error"), str) and "exit_code" not in res
+        await self._complete(channel, task_id, ok, error=res["error"] if not ok and not_run else None,
+                             result=res if len(steps) == 1 else {"steps": done, "planned": len(steps)})
 
-        await self._stream_output(channel, task_id, "stdout", f"[JARVIS] Starting task {task_id} ({tool_name})\n")
+    def _in_project(self, project: Optional[str], tool: str, args: Any) -> Any:
+        """Fill in where a named project lives on this device. The requester only knows its name."""
+        if project is None or not isinstance(args, dict):
+            return args
+        path = (self.projects() if self.projects else {}).get(project)
+        if path is None:
+            raise ValueError(f"project '{project}' is not known on this device")
+        key = "project_path" if tool == "run_and_fix_project" else "cwd"
+        return {key: str(path), **args}
+
+    async def _run_step(self, channel: Channel, task_id: str, data: Dict[str, Any], tool_name: str,
+                        args: Dict[str, Any]) -> Dict[str, Any]:
+        """One step, through the policy gate. Raises PolicyDenied when it was not allowed."""
         if tool_name == "run_and_fix_project":
             args = self._complete_fix_arguments(args)  # so the owner sees the command that will really run
         peer = getattr(channel, "peer_id", None)
@@ -261,14 +297,9 @@ class TaskExecutor:
         trusted = getattr(channel, "owner_device", True) and data.get("origin", Origin.OWNER.value) == Origin.OWNER.value
         action = Action(tool_name, args, self._wire_id(channel, task_id),
                         Origin.OWNER if trusted else Origin.UNTRUSTED, peer or "hub")
-        try:
-            grant = await self._authorize(channel, task_id, action)
-        except PolicyDenied as exc:
-            await self._complete(channel, task_id, False, error=str(exc))
-            return
+        grant = await self._authorize(channel, task_id, action)
         if _expired(data):
-            await self._complete(channel, task_id, False, error="expired before it was approved")
-            return
+            raise PolicyDenied("expired before it was approved")
 
         with grant.use(tool_name, args) as running:
             if self.ledger is not None:
@@ -281,7 +312,7 @@ class TaskExecutor:
                 timeout = int(min(float(data.get("timeout_seconds") or 600), MAX_TASK_SECONDS))
                 res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout)
             running.result(bool(res.get("success")), {k: res[k] for k in ("exit_code", "error") if res.get(k)})
-        await self._complete(channel, task_id, bool(res.get("success")), result=res)
+        return res
 
     @staticmethod
     def _wire_id(channel: Channel, task_id: str) -> str:

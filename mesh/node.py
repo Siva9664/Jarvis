@@ -2,22 +2,23 @@
 
 Security model
 --------------
-* Transport is plain WebSocket; confidentiality and integrity come from the
-  envelope layer, so it is safe over LAN, Wi-Fi or Tailscale alike.
-* Session frames are signed by the sender and ECIES-encrypted to the
-  recipient. The message type travels *inside* the ciphertext.
-* Every frame is checked against the trust store when it arrives, so a
-  revoked peer is cut off mid-session, and a link is pinned to the peer that
-  authenticated on it.
-* Requests need scopes (`mesh.protocol.REQUIRED_SCOPES`); tasks additionally
-  pass the executor's allowlist, the policy gate and a signed owner approval.
-* Freshness + nonce replay guard on every frame.
+* Links are WebSockets over mutual TLS 1.3. Each side accepts only certificates
+  of paired devices, so an unpaired device fails the handshake, over LAN, Wi-Fi
+  and Tailscale alike.
+* A connection without a client certificate can do one thing: pair.
+* The sender of a frame is the device that owns the link's certificate. It is
+  looked up in the trust store for every frame, so a revoked peer is cut off
+  mid-session.
+* Requests need scopes (`mesh.protocol.REQUIRED_SCOPES`). Work starts only from
+  a signed `TaskRequest`, which then passes the executor's allowlist, the policy
+  gate and a signed owner approval. Chat never starts work.
 
 Resilience
 ----------
 * Outbound links to trusted peers redial forever with jittered backoff.
-* Messages for a disconnected peer wait in a bounded outbox and are flushed
-  on reconnect; unfinished delegated tasks are re-dispatched on reconnect and
+* Submitted tasks for an unreachable device wait on disk until they expire
+  (`mesh.queue`). Small control messages wait in a bounded outbox in memory.
+* Unfinished tasks are sent again on reconnect and
   the remote executor's dedupe either ignores them (still running) or replays
   the stored completion (finished), so nothing runs twice.
 * Emergency-stop state is last-writer-wins by timestamp, gossiped to every
@@ -31,6 +32,7 @@ import asyncio
 import json
 import logging
 import os
+import ssl
 import time
 import uuid
 from collections import deque
@@ -44,14 +46,32 @@ from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from mesh import protocol as P
+from mesh.queue import TaskQueue
 from mesh.selection import Need, Offer, rank
-from security.envelope import EnvelopeError, ReplayGuard, open_envelope, seal
-from security.identity import DeviceIdentity, PublicIdentity, fingerprint
+from security.identity import DeviceIdentity, PublicIdentity, fingerprint, verify_signature
 from security.pairing import PairingError, PairingManager, short_auth_string
-from security.policy import action_hash
+from security.policy import action_hash, default_engine
 from security.scopes import Scope, scope_for_operation
+from security.tls import (
+    TLSIdentityError,
+    client_context,
+    device_of,
+    pairing_context,
+    peer_certificate,
+    server_context,
+    signing_key_of,
+)
 from security.trust import TrustedPeer, TrustStore
-from shared.protocols import ApprovalRequest, ApprovalResponse
+from shared.protocols import (
+    MAX_TASK_LIFETIME_SECONDS,
+    ApprovalRequest,
+    ApprovalResponse,
+    CapabilityAdvert,
+    TaskRequest,
+    TaskResult,
+    TaskStep,
+    TaskUpdate,
+)
 
 logger = logging.getLogger("jarvis.mesh")
 
@@ -68,6 +88,14 @@ class PeerUnavailable(MeshError):
     pass
 
 
+class FrameError(MeshError):
+    """A frame that must not be processed."""
+
+
+CLOCK_SKEW_SECONDS = 120
+QUEUE_SECONDS = 6 * 3600  # how long a submitted task waits for an offline device unless told otherwise
+
+
 @dataclass
 class Link:
     peer_id: str
@@ -78,10 +106,19 @@ class Link:
 
 @dataclass
 class DelegatedTask:
-    peer_id: str
-    message: Dict[str, Any]
+    request: TaskRequest
     future: asyncio.Future
     on_output: Optional[Callable[[str, str], None]] = None
+    sent: bool = False
+    queued: bool = False  # also kept on disk (`submit`)
+
+    @property
+    def peer_id(self) -> str:
+        return self.request.target_device
+
+    @property
+    def expired(self) -> bool:
+        return self.request.expires_at < time.time()
 
 
 def sign_approval(identity: DeviceIdentity, request: ApprovalRequest, approved: bool,
@@ -94,12 +131,12 @@ def sign_approval(identity: DeviceIdentity, request: ApprovalRequest, approved: 
     return response
 
 
-def _is_expired(message: Dict[str, Any]) -> bool:
-    return float(message.get("expires_at") or float("inf")) < time.time()
+def _failed(task_id: str, error: str) -> Dict[str, Any]:
+    return {"task_id": task_id, "success": False, "result": {}, "error": error}
 
 
 class _PeerChannel:
-    """Executor channel that seals messages to one peer and maps task ids back."""
+    """Executor channel: turns executor messages into the mesh schemas and maps task ids back."""
 
     def __init__(self, node: "PeerNode", peer_id: str):
         self.node = node
@@ -113,10 +150,17 @@ class _PeerChannel:
         msg = json.loads(raw)
         if isinstance(msg.get("task_id"), str) and msg["task_id"].startswith(self.prefix):
             msg["task_id"] = msg["task_id"][len(self.prefix):]
-        msg_type = msg.pop("type")
-        if msg_type == P.APPROVAL_CHALLENGE:
+        kind = msg.pop("type")
+        if kind == "task.output_stream":
+            msg_type, body = P.TASK_UPDATE, TaskUpdate(**msg).model_dump()
+        elif kind == "task.completed":
+            msg_type, body = P.TASK_RESULT, TaskResult(**msg, device_id=self.node.device_id).model_dump()
+        elif kind == P.APPROVAL_CHALLENGE:
+            msg_type, body = kind, msg
             await self.node._broadcast_challenge(self.peer_id, msg)
-        await self.node.send(self.peer_id, msg_type, msg, queue_if_offline=True)
+        else:
+            raise ValueError(f"unexpected executor message {kind}")
+        await self.node.send(self.peer_id, msg_type, body, queue_if_offline=True)
 
 
 class PeerNode:
@@ -129,12 +173,14 @@ class PeerNode:
         port: int = P.DEFAULT_MESH_PORT,
         executor=None,
         chat_handler: Optional[ChatHandler] = None,
-        capabilities: Optional[Dict[str, Any]] = None,
+        capabilities: Any = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
         memory_export: Optional[Callable[[str, float], List[Dict[str, Any]]]] = None,
         memory_apply: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, int]]] = None,
         live_status: Optional[Callable[[], Dict[str, Any]]] = None,
         estop_path: Optional[Path] = None,
+        queue_path: Optional[Path] = None,
+        advert_interval: float = 60.0,
     ):
         self.identity = identity
         self.trust = trust
@@ -142,12 +188,13 @@ class PeerNode:
         self.port = port
         self.executor = executor
         self.chat_handler = chat_handler
-        self.capabilities = capabilities or {}
+        self.capabilities = capabilities or {}  # CapabilityAdvert fields, or a function that returns them
+        self.advert_interval = advert_interval
+        self.queue = TaskQueue(queue_path)
         self.on_estop = on_estop
         self.memory_export = memory_export  # (peer_id, since) -> shared records only
         self.memory_apply = memory_apply  # (peer_id, records) -> merge stats (records are screened there)
         self.pairing = PairingManager(identity, trust)
-        self.replay = ReplayGuard()
         self.links: Dict[str, List[Link]] = {}
         self.outbox: Dict[str, Deque[tuple]] = {}
         self.remote_capabilities: Dict[str, Dict[str, Any]] = {}
@@ -162,7 +209,10 @@ class PeerNode:
         self._dialers: Dict[str, asyncio.Task] = {}
         self._server = None
         self._connected_events: Dict[str, asyncio.Event] = {}
+        self._last_advert = time.monotonic()
         self.running = False
+        self._tls: Optional[ssl.SSLContext] = None
+        self._housekeeper: Optional[asyncio.Task] = None
 
     # --- lifecycle ------------------------------------------------------------
     @property
@@ -191,13 +241,21 @@ class PeerNode:
 
     async def start(self) -> None:
         self.running = True
-        self._server = await ws_serve(self._serve_conn, self.host, self.port, max_size=P.MAX_FRAME_BYTES,
+        loop = asyncio.get_running_loop()
+        for request, sent in self.queue.unfinished():  # submitted before this device restarted
+            self.delegated[request.task_id] = DelegatedTask(request, loop.create_future(), sent=sent, queued=True)
+        self._tls = server_context(self.identity, [p.certificate for p in self.trust.list() if p.certificate])
+        self._server = await ws_serve(self._serve_conn, self.host, self.port, ssl=self._tls,
+                                      max_size=P.MAX_FRAME_BYTES,
                                       ping_interval=20, ping_timeout=20)
         self.port = self._server.sockets[0].getsockname()[1]
+        self._housekeeper = asyncio.create_task(self._housekeeping())
         logger.info("Mesh node %s listening on %s:%s", self.device_id, self.host, self.port)
 
     async def stop(self) -> None:
         self.running = False
+        if self._housekeeper is not None:
+            self._housekeeper.cancel()
         for task in self._dialers.values():
             task.cancel()
         await asyncio.gather(*self._dialers.values(), return_exceptions=True)
@@ -208,9 +266,48 @@ class PeerNode:
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
-        for fut in list(self.pending.values()) + [d.future for d in self.delegated.values()]:
+        for fut in list(self.pending.values()) + [d.future for d in self.delegated.values() if not d.queued]:
             if not fut.done():
                 fut.set_exception(PeerUnavailable("node stopped"))
+
+    async def _housekeeping(self) -> None:
+        """Send capability adverts and give up on tasks nobody could deliver in time."""
+        while True:
+            await asyncio.sleep(min(self.advert_interval, 15.0))
+            try:
+                self._expire_tasks()
+                if time.monotonic() - self._last_advert >= self.advert_interval:
+                    await self.advertise()
+            except Exception:  # noqa: BLE001 - must keep running
+                logger.exception("Mesh housekeeping failed")
+
+    def _expire_tasks(self) -> None:
+        for task in list(self.delegated.values()):
+            if task.queued and task.expired and not task.sent:
+                self._finish(task, _failed(task.request.task_id,
+                                           "expired: the device did not come online in time; nothing was run"))
+
+    def advert(self) -> Dict[str, Any]:
+        fields = self.capabilities() if callable(self.capabilities) else self.capabilities
+        state = "stopped" if self.estop_state.get("active") else "online"
+        return CapabilityAdvert(**{"name": self.identity.name, **fields, "device_id": self.device_id,
+                                   "online_status": state, "sent_at": time.time()}).model_dump()
+
+    async def advertise(self) -> None:
+        self._last_advert = time.monotonic()
+        advert = await asyncio.to_thread(self.advert)
+        for pid in self.connected_peers():
+            peer = self.trust.get(pid)
+            if peer is not None and peer.has_scope(Scope.STATUS):
+                await self._send_quiet(pid, P.CAPABILITIES, advert)
+
+    def _store_advert(self, peer_id: str, body: Any) -> None:
+        try:
+            advert = CapabilityAdvert(**{**body, "device_id": peer_id})  # a device can only speak for itself
+        except (TypeError, ValidationError) as exc:
+            logger.warning("Ignoring malformed capabilities from %s: %s", peer_id, exc)
+            return
+        self.remote_capabilities[peer_id] = advert.model_dump()
 
     def is_connected(self, peer_id: str) -> bool:
         return bool(self.links.get(peer_id))
@@ -225,34 +322,29 @@ class PeerNode:
         await asyncio.wait_for(event.wait(), timeout)
 
     # --- framing --------------------------------------------------------------
-    def _seal(self, peer: PublicIdentity, msg_type: str, body: Dict[str, Any]) -> str:
-        return json.dumps(seal(self.identity, "mesh", {"t": msg_type, "b": body}, recipient=peer, encrypt=True))
+    @staticmethod
+    def _frame(msg_type: str, body: Dict[str, Any]) -> str:
+        return json.dumps({"t": msg_type, "b": body})
 
-    def _open(self, raw: Any, expect_peer: Optional[str] = None) -> tuple[TrustedPeer, str, Dict[str, Any]]:
-        try:
-            env = json.loads(raw)
-        except (TypeError, ValueError) as exc:
-            raise EnvelopeError("malformed frame") from exc
-        if not isinstance(env, dict) or "enc" not in env:
-            raise EnvelopeError("session frames must be encrypted")
-        sender_id = str(env.get("from"))
-        if expect_peer is not None and sender_id != expect_peer:
-            raise EnvelopeError("frame from a different peer on a pinned link")
-        peer = self.trust.get(sender_id)
+    def _open(self, raw: Any, peer_id: str) -> tuple[TrustedPeer, str, Dict[str, Any]]:
+        """A frame from the device that owns the link's certificate, if it is still trusted."""
+        peer = self.trust.get(peer_id)
         if peer is None:
-            raise EnvelopeError("sender is not trusted (unknown or revoked)")
-        body = open_envelope(env, peer.identity, self.identity, self.replay)
-        msg_type, inner = body.get("t"), body.get("b")
-        if not isinstance(msg_type, str) or not isinstance(inner, dict):
-            raise EnvelopeError("malformed body")
-        return peer, msg_type, inner
+            raise FrameError("sender is not trusted (unknown or revoked)")
+        try:
+            frame = json.loads(raw)
+            msg_type, body = frame["t"], frame["b"]
+        except (TypeError, ValueError, KeyError) as exc:
+            raise FrameError("malformed frame") from exc
+        if not isinstance(msg_type, str) or not isinstance(body, dict):
+            raise FrameError("malformed frame")
+        return peer, msg_type, body
 
     async def send(self, peer_id: str, msg_type: str, body: Dict[str, Any], queue_if_offline: bool = False) -> bool:
         """Send to a trusted peer over any live link. Returns False if queued or dropped."""
-        peer = self.trust.get(peer_id)
-        if peer is None:
+        if self.trust.get(peer_id) is None:
             raise MeshError(f"{peer_id} is not a trusted peer")
-        frame = self._seal(peer.identity, msg_type, body)
+        frame = self._frame(msg_type, body)
         for link in reversed(self.links.get(peer_id, [])):
             try:
                 await link.ws.send(frame)
@@ -268,61 +360,54 @@ class PeerNode:
     # --- inbound connections --------------------------------------------------
     async def _serve_conn(self, ws) -> None:
         address = ws.remote_address[0] if ws.remote_address else None
+        certificate = peer_certificate(ws)
+        if certificate is None:  # not a paired device: pairing is all it can do
+            await self._handle_pairing(ws, address)
+            return
         try:
-            raw = await asyncio.wait_for(ws.recv(), timeout=15)
+            peer_id = device_of(certificate)
+            peer, msg_type, body = self._open(await asyncio.wait_for(ws.recv(), timeout=15), peer_id)
         except (asyncio.TimeoutError, ConnectionClosed):
             return
-        try:
-            first = json.loads(raw)
-        except ValueError:
-            await ws.close(1008, "malformed")
-            return
-        if isinstance(first, dict) and first.get("type") == P.IDENTITY_GET and "sig" not in first:
-            await ws.send(json.dumps(seal(self.identity, P.IDENTITY, {"identity": self.identity.public.to_dict(),
-                                                                     "mesh_version": P.MESH_VERSION},
-                                          encrypt=False)))
-            await ws.close()
-            return
-        if isinstance(first, dict) and first.get("type") == P.PAIR_REQUEST:
-            await self._handle_pair_request(ws, first, address)
-            return
-        try:
-            peer, msg_type, body = self._open(raw)
-        except EnvelopeError as exc:
+        except (FrameError, TLSIdentityError) as exc:  # e.g. revoked since this listener started
             logger.warning("Rejected connection from %s: %s", address, exc)
-            await ws.close(1008, "unauthenticated")
+            await ws.close(1008, "not paired")
             return
-        if msg_type != P.HELLO or not P.allowed(peer.has_scope, P.HELLO):
-            await ws.close(1008, "hello required")
+        if msg_type != P.HELLO or body.get("mesh_version") != P.MESH_VERSION or not P.allowed(peer.has_scope, P.HELLO):
+            await ws.close(1008, "hello with a supported version required")
             return
-        link = Link(peer.device_id, ws, outbound=False)
-        await self.send_hello(peer.device_id, ws)
+        link = Link(peer_id, ws, outbound=False)
+        await self.send_hello(peer_id, ws)
         await self._on_hello(peer, body, address)
         await self._run_link(link)
 
-    async def _handle_pair_request(self, ws, env: Dict[str, Any], address: Optional[str]) -> None:
+    async def _handle_pairing(self, ws, address: Optional[str]) -> None:
+        async def receive(expected: str) -> Dict[str, Any]:
+            message = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            if not isinstance(message, dict) or message.get("type") != expected:
+                raise PairingError(f"expected {expected}")
+            return message
+
         try:
-            body = env.get("body") or {}
-            joiner = PublicIdentity.from_dict(body.get("joiner") or {})
-            if env.get("from") != joiner.device_id:
-                raise PairingError("sender mismatch")
-            open_envelope(env, joiner, self.identity, self.replay)
-            peer, confirmation = self.pairing.accept_request(body.get("joiner"), str(body.get("proof")),
-                                                            body.get("signature"), address=None)
-        except (PairingError, EnvelopeError, ValueError, KeyError, TypeError) as exc:
+            session, reply = self.pairing.respond(await receive(P.PAIR_START))
+            await ws.send(json.dumps({"type": P.PAIR_REPLY, **reply}))
+            peer, proof = self.pairing.accept(session, await receive(P.PAIR_CONFIRM))
+        except (asyncio.TimeoutError, ConnectionClosed):
+            return
+        except (PairingError, ValueError, TypeError) as exc:
             logger.warning("Pairing request from %s refused: %s", address, exc)
-            await ws.send(json.dumps(seal(self.identity, P.PAIR_REJECT, {"reason": "pairing refused"},
-                                          encrypt=False)))
+            await ws.send(json.dumps({"type": P.PAIR_REJECT, "reason": "pairing refused"}))
             await ws.close()
             return
+        self._accept_certificate(peer)
         logger.warning("Paired with %s (%s) scopes=%s SAS=%s", peer.identity.name, peer.device_id,
                        sorted(s.value for s in peer.scopes), short_auth_string(self.identity.public, peer.identity))
-        await ws.send(json.dumps(seal(self.identity, P.PAIR_ACCEPT, {
-            "issuer": self.identity.public.to_dict(),
-            "confirmation": confirmation,
-            "granted_scopes": sorted(s.value for s in peer.scopes),
-        }, recipient=peer.identity, encrypt=True)))
+        await ws.send(json.dumps({"type": P.PAIR_ACCEPT, **proof}))
         await ws.close()
+
+    def _accept_certificate(self, peer: TrustedPeer) -> None:
+        if self._tls is not None and peer.certificate:
+            self._tls.load_verify_locations(cadata=peer.certificate)
 
     # --- outbound connections -------------------------------------------------
     def dial(self, peer_id: str, address: Optional[str] = None) -> None:
@@ -359,20 +444,26 @@ class PeerNode:
                 await asyncio.sleep(P.backoff_delay(attempt, cap=30))
                 attempt += 1
                 continue
+            if not peer.certificate:
+                logger.warning("Cannot connect to %s: it was paired before links used TLS; pair it again", peer_id)
+                return
             try:
-                async with ws_connect(P.ws_url(*target), max_size=P.MAX_FRAME_BYTES, open_timeout=10,
+                async with ws_connect(P.ws_url(*target), ssl=client_context(self.identity, peer.certificate),
+                                      max_size=P.MAX_FRAME_BYTES, open_timeout=10,
                                       ping_interval=20, ping_timeout=20) as ws:
+                    if device_of(peer_certificate(ws) or b"") != peer_id:
+                        raise FrameError("a different device answered")
                     await self.send_hello(peer_id, ws)
-                    raw = await asyncio.wait_for(ws.recv(), timeout=15)
-                    peer, msg_type, body = self._open(raw, expect_peer=peer_id)
-                    if msg_type != P.HELLO:
-                        raise EnvelopeError("expected hello")
+                    peer, msg_type, body = self._open(await asyncio.wait_for(ws.recv(), timeout=15), peer_id)
+                    if msg_type != P.HELLO or body.get("mesh_version") != P.MESH_VERSION:
+                        raise FrameError("expected hello with a supported version")
                     attempt = 0
                     await self._on_hello(peer, body, None)
                     await self._run_link(Link(peer_id, ws, outbound=True))
             except asyncio.CancelledError:
                 raise
-            except (OSError, asyncio.TimeoutError, ConnectionClosed, InvalidHandshake, EnvelopeError) as exc:
+            except (OSError, asyncio.TimeoutError, ConnectionClosed, InvalidHandshake, FrameError,
+                    TLSIdentityError) as exc:
                 logger.info("Link to %s failed: %s", peer_id, exc)
             except Exception:  # noqa: BLE001 - keep redialing whatever happens
                 logger.exception("Unexpected error on link to %s", peer_id)
@@ -385,15 +476,15 @@ class PeerNode:
         peer = self.trust.get(peer_id)
         if peer is None:
             raise MeshError("not trusted")
-        await ws.send(self._seal(peer.identity, P.HELLO, {
-            "capabilities": self.capabilities,
+        advert = await asyncio.to_thread(self.advert) if peer.has_scope(Scope.STATUS) else {"name": self.identity.name}
+        await ws.send(self._frame(P.HELLO, {
+            "capabilities": advert,
             "estop": self.estop_state,
             "mesh_version": P.MESH_VERSION,
         }))
 
     async def _on_hello(self, peer: TrustedPeer, body: Dict[str, Any], address: Optional[str]) -> None:
-        caps = body.get("capabilities")
-        self.remote_capabilities[peer.device_id] = caps if isinstance(caps, dict) else {}
+        self._store_advert(peer.device_id, body.get("capabilities"))
         self.trust.touch(peer.device_id)
         estop = body.get("estop")
         if isinstance(estop, dict) and peer.has_scope(Scope.APPROVE):
@@ -409,8 +500,8 @@ class PeerNode:
             await self._flush(link.peer_id)
             async for raw in link.ws:
                 try:
-                    peer, msg_type, body = self._open(raw, expect_peer=link.peer_id)
-                except EnvelopeError as exc:
+                    peer, msg_type, body = self._open(raw, link.peer_id)
+                except FrameError as exc:
                     logger.warning("Dropping frame on link %s: %s", link.peer_id, exc)
                     if self.trust.get(link.peer_id) is None:
                         await link.ws.close(1008, "revoked")
@@ -433,19 +524,39 @@ class PeerNode:
             links.remove(link)
             if not links:
                 self._connected_events.pop(link.peer_id, None)
+                if link.peer_id in self.remote_capabilities:
+                    self.remote_capabilities[link.peer_id]["online_status"] = "offline"
             logger.info("Link down: %s", link.peer_id)
 
     async def _flush(self, peer_id: str) -> None:
         box = self.outbox.get(peer_id)
         while box:
             msg_type, body = box.popleft()
-            if msg_type == P.TASK_DISPATCH and _is_expired(body):
-                continue  # the requester gave up long ago
             if not await self.send(peer_id, msg_type, body, queue_if_offline=True):
                 return
         for task in list(self.delegated.values()):
-            if task.peer_id == peer_id and not task.future.done() and not _is_expired(task.message):
-                await self.send(peer_id, P.TASK_DISPATCH, task.message, queue_if_offline=True)
+            if task.peer_id == peer_id and not task.future.done() and (task.sent or not task.expired):
+                await self._deliver(task)
+
+    async def _deliver(self, task: DelegatedTask) -> bool:
+        """Send a task if its device is reachable. Sending twice is harmless: the device recognises the id."""
+        try:
+            await self.send(task.peer_id, P.TASK_REQUEST, task.request.model_dump())
+        except PeerUnavailable:
+            return False
+        task.sent = True
+        if task.queued:
+            self.queue.mark_sent(task.request.task_id)
+        return True
+
+    def _finish(self, task: DelegatedTask, result: Dict[str, Any]) -> None:
+        if not task.future.done():
+            task.future.set_result(result)
+        if task.queued:
+            self.queue.finish(task.request.task_id, result)
+            self.delegated.pop(task.request.task_id, None)
+            logger.warning("Task %s on %s: %s", task.request.task_id, task.peer_id,
+                           "done" if result.get("success") else result.get("error"))
 
     async def _dispatch(self, peer: TrustedPeer, msg_type: str, body: Dict[str, Any]) -> None:
         pid = peer.device_id
@@ -459,8 +570,10 @@ class PeerNode:
             await self._on_hello(peer, body, None)
         elif msg_type == P.CHAT:
             await self._handle_chat(peer, body)
-        elif msg_type == P.TASK_DISPATCH:
-            await self._handle_task_dispatch(peer, body)
+        elif msg_type == P.TASK_REQUEST:
+            await self._handle_task_request(peer, body)
+        elif msg_type == P.CAPABILITIES:
+            self._store_advert(pid, body)
         elif msg_type == P.TASK_CANCEL:
             if self.executor is not None:
                 self.executor.cancel(f"{pid}/{body.get('task_id')}")
@@ -476,14 +589,19 @@ class PeerNode:
             fut = self.pending.pop(str(body.get("rid")), None)
             if fut is not None and not fut.done():
                 fut.set_result(body)
-        elif msg_type == P.TASK_OUTPUT:
-            task = self.delegated.get(str(body.get("task_id")))
-            if task and task.peer_id == pid and task.on_output:
-                task.on_output(str(body.get("stream")), str(body.get("content")))
-        elif msg_type == P.TASK_COMPLETED:
-            task = self.delegated.get(str(body.get("task_id")))
-            if task and task.peer_id == pid and not task.future.done():
-                task.future.set_result(body)
+        elif msg_type in (P.TASK_UPDATE, P.TASK_RESULT):
+            try:
+                message = (TaskUpdate if msg_type == P.TASK_UPDATE else TaskResult)(**body)
+            except ValidationError as exc:
+                logger.warning("Ignoring malformed %s from %s: %s", msg_type, pid, exc)
+                return
+            task = self.delegated.get(message.task_id)
+            if task is None or task.peer_id != pid:
+                return
+            if isinstance(message, TaskResult):
+                self._finish(task, message.model_dump(exclude={"schema_version"}))
+            elif task.on_output:
+                task.on_output(message.stream, message.content)
         elif msg_type == P.APPROVAL_CHALLENGE:
             await self._handle_challenge(peer, body)
         elif msg_type == P.ERROR:
@@ -496,28 +614,53 @@ class PeerNode:
             self.pending.pop(rid).set_exception(MeshError(str(body.get("message"))))
         task = self.delegated.get(str(body.get("task_id")))
         if task and task.peer_id == pid and not task.future.done():
-            task.future.set_result({"type": P.TASK_COMPLETED, "task_id": body.get("task_id"), "success": False,
-                                    "result": {}, "error": f"{body.get('code')}: {body.get('message')}"})
+            self._finish(task, _failed(task.request.task_id, f"{body.get('code')}: {body.get('message')}"))
 
     # --- requests from peers --------------------------------------------------
-    async def _handle_task_dispatch(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
+    def _check_request(self, peer: TrustedPeer, request: TaskRequest) -> Optional[str]:
+        """Why this request must not be considered at all, or None."""
+        now = time.time()
+        if request.source_device != peer.device_id:
+            return "the request names a different sender"
+        if request.target_device != self.device_id:
+            return "the request is for a different device"
+        if not verify_signature(peer.identity.signing_key, request.signature, request.signing_bytes()):
+            return "bad signature"
+        if request.created_at > now + CLOCK_SKEW_SECONDS:
+            return "created in the future; check the clocks"
+        if request.expires_at - request.created_at > MAX_TASK_LIFETIME_SECONDS:
+            return "valid for too long"
+        return None
+
+    async def _handle_task_request(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS
 
         task_id = str(body.get("task_id") or "")
-        spec = DISPATCHABLE_TOOLS.get(str(body.get("tool_name")))
-        if self.executor is None or not task_id:
-            await self.send(peer.device_id, P.ERROR, {"code": "unsupported", "task_id": task_id,
-                                                      "message": "this node does not run tasks"})
-            return
-        if spec is not None:
-            needed = scope_for_operation(spec.action_type.value.lower())
-            if not peer.has_scope(needed):
-                await self.send(peer.device_id, P.ERROR, {"code": "forbidden", "task_id": task_id,
-                                                          "message": f"peer lacks scope '{needed.value}'"})
-                return
-        # Unknown tools are refused by the executor's allowlist with a proper completion.
-        message = dict(body, type=P.TASK_DISPATCH, task_id=f"{peer.device_id}/{task_id}")
-        await self.executor.handle(_PeerChannel(self, peer.device_id), message)
+
+        async def refuse(code: str, message: str) -> None:
+            logger.warning("Refused task %s from %s: %s", task_id, peer.device_id, message)
+            await self.send(peer.device_id, P.ERROR, {"code": code, "task_id": task_id, "message": message})
+
+        if self.executor is None:
+            return await refuse("unsupported", "this node does not run tasks")
+        try:
+            request = TaskRequest(**body)
+        except ValidationError as exc:
+            return await refuse("invalid", "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
+                                                     for e in exc.errors()[:3]))
+        problem = self._check_request(peer, request)
+        if problem:
+            return await refuse("invalid", problem)
+        for step in request.steps:
+            spec = DISPATCHABLE_TOOLS.get(step.tool)  # unknown tools are refused by the executor's allowlist
+            needed = scope_for_operation(spec.action_type.value.lower()) if spec else None
+            if needed is not None and not peer.has_scope(needed):
+                return await refuse("forbidden", f"peer lacks scope '{needed.value}'")
+        await self.executor.handle(_PeerChannel(self, peer.device_id), {
+            "type": "task.dispatch", "task_id": f"{peer.device_id}/{request.task_id}",
+            "steps": [s.model_dump() for s in request.steps], "project": request.project,
+            "permissions": request.permissions, "timeout_seconds": request.timeout_seconds,
+            "expires_at": request.expires_at, "origin": request.origin})
 
     async def _handle_chat(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         rid = body.get("rid")
@@ -669,7 +812,7 @@ class PeerNode:
         if active:
             for task in list(self.delegated.values()):  # running there, or still waiting here for an offline device
                 if not task.future.done():
-                    await self.cancel_delegated(task.message["task_id"])
+                    await self.cancel_delegated(task.request.task_id)
         logger.warning("Emergency stop %s (by %s)", "ACTIVE" if active else "lifted", self.estop_state["by"])
         if self.on_estop:
             self.on_estop(dict(self.estop_state))
@@ -736,85 +879,119 @@ class PeerNode:
         body = await self._request(peer_id, P.CHAT, {"message": message}, timeout)
         return str(body.get("reply", ""))
 
-    async def delegate(self, peer_id: str, tool_name: str, arguments: Dict[str, Any], *,
-                       timeout_seconds: int = 600, on_output: Optional[Callable[[str, str], None]] = None,
-                       wait_timeout: Optional[float] = None, task_id: Optional[str] = None) -> Dict[str, Any]:
-        """Run a task on a peer and wait for its completion message.
-
-        Survives link drops: the dispatch is re-sent on reconnect and the
-        peer's dedupe guarantees it runs at most once.
-        """
+    def build_request(self, peer_id: str, steps: List[TaskStep], *, lifetime: float, task_id: Optional[str] = None,
+                      task_type: str = "command", project: Optional[str] = None, timeout_seconds: int = 600,
+                      origin: str = "owner") -> TaskRequest:
+        """A signed request. Its permissions are exactly what its steps need."""
         if self.estop_state.get("active"):
             raise MeshError("emergency stop is active")
         if self.trust.get(peer_id) is None:
             raise MeshError(f"{peer_id} is not a trusted peer")
-        task_id = task_id or f"t-{uuid.uuid4().hex}"
-        wait = wait_timeout or timeout_seconds + 600
-        # After this moment nobody is waiting for the result, so a device that was offline must not start it.
-        message = {"task_id": task_id, "tool_name": tool_name, "arguments": arguments,
-                   "timeout_seconds": timeout_seconds, "expires_at": time.time() + wait}
-        fut = asyncio.get_running_loop().create_future()
-        self.delegated[task_id] = DelegatedTask(peer_id, message, fut, on_output)
+        now = time.time()
+        tools = default_engine().tools
         try:
-            await self.send(peer_id, P.TASK_DISPATCH, message, queue_if_offline=True)
-            return await asyncio.wait_for(fut, wait)
+            request = TaskRequest(
+                task_id=task_id or f"t-{uuid.uuid4().hex}", source_device=self.device_id, target_device=peer_id,
+                task_type=task_type, project=project, steps=steps,
+                permissions=sorted({tools.get(s.tool, "unknown") for s in steps}), timeout_seconds=timeout_seconds,
+                created_at=now, expires_at=now + min(lifetime, MAX_TASK_LIFETIME_SECONDS), origin=origin)
+        except ValidationError as exc:
+            raise MeshError(f"invalid task: {exc.errors()[0]['msg']}") from exc
+        # Signed as it will arrive, so number formatting cannot differ between the two devices.
+        request = TaskRequest.model_validate_json(request.model_dump_json())
+        request.signature = self.identity.sign(request.signing_bytes())
+        return request
+
+    async def delegate(self, peer_id: str, tool_name: str, arguments: Dict[str, Any], *,
+                       timeout_seconds: int = 600, on_output: Optional[Callable[[str, str], None]] = None,
+                       wait_timeout: Optional[float] = None, task_id: Optional[str] = None,
+                       project: Optional[str] = None) -> Dict[str, Any]:
+        """Run one tool on a peer and wait for the result."""
+        return await self.run_steps(peer_id, [TaskStep(tool=tool_name, arguments=arguments)], on_output=on_output,
+                                    wait_timeout=wait_timeout, task_id=task_id, project=project,
+                                    timeout_seconds=timeout_seconds)
+
+    async def run_steps(self, peer_id: str, steps: List[TaskStep], *,
+                        on_output: Optional[Callable[[str, str], None]] = None, wait_timeout: Optional[float] = None,
+                        timeout_seconds: int = 600, **fields: Any) -> Dict[str, Any]:
+        """Run steps in order on a peer and wait for the result.
+
+        Survives link drops: the request is sent again on reconnect, and the peer runs a task id at most once.
+        """
+        wait = wait_timeout or timeout_seconds * len(steps) + 600
+        # When the request expires nobody is waiting any more, so a device that was offline must not start it.
+        request = self.build_request(peer_id, steps, lifetime=wait, timeout_seconds=timeout_seconds, **fields)
+        task = DelegatedTask(request, asyncio.get_running_loop().create_future(), on_output)
+        self.delegated[request.task_id] = task
+        try:
+            await self._deliver(task)
+            return await asyncio.wait_for(asyncio.shield(task.future), wait)
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            await self.cancel_delegated(task_id)
+            await self.cancel_delegated(request.task_id)
             raise
         finally:
-            self.delegated.pop(task_id, None)
+            self.delegated.pop(request.task_id, None)
 
-    async def cancel_delegated(self, task_id: str) -> None:
+    async def submit(self, peer_id: str, steps: List[TaskStep], *, expires_in: float = QUEUE_SECONDS,
+                     on_output: Optional[Callable[[str, str], None]] = None, **fields: Any) -> Dict[str, Any]:
+        """Hand over a task without waiting. If the device is offline the task waits on disk and is delivered when it
+        reconnects, unless it expires first. Returns what to tell the user; the result appears in `queue`."""
+        request = self.build_request(peer_id, steps, lifetime=expires_in, **fields)
+        task = DelegatedTask(request, asyncio.get_running_loop().create_future(), on_output, queued=True)
+        self.queue.add(request)
+        self.delegated[request.task_id] = task
+        delivered = await self._deliver(task)
+        peer = self.trust.get(peer_id)
+        name = peer.identity.name if peer else peer_id
+        until = time.strftime("%d %b %H:%M", time.localtime(request.expires_at))
+        return {"task_id": request.task_id, "device": peer_id, "queued": not delivered,
+                "expires_at": request.expires_at,
+                "message": f"Sent to {name}." if delivered else
+                f"{name} is offline. The task is waiting here and will be sent when it reconnects, until {until}."}
+
+    async def cancel_delegated(self, task_id: str) -> bool:
         task = self.delegated.get(task_id)
         if task is None:
-            return
-        box = self.outbox.get(task.peer_id) or deque()
-        unsent = [m for m in box if m[0] == P.TASK_DISPATCH and m[1].get("task_id") == task_id]
-        if unsent and not self.is_connected(task.peer_id):  # it never left this device: just forget it
-            for m in unsent:
-                box.remove(m)
-            if not task.future.done():
-                task.future.set_result({"task_id": task_id, "success": False, "result": {}, "error": "cancelled"})
-            return
-        await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task_id})
+            return False
+        if not task.sent:  # it never left this device: just forget it
+            self._finish(task, _failed(task_id, "cancelled"))
+        else:
+            await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task_id})
+        return True
 
     # --- pairing (joiner side) ------------------------------------------------
-    @staticmethod
-    async def fetch_identity(address: str) -> PublicIdentity:
-        """Learn a node's public identity. Unauthenticated: pairing confirms it."""
+    async def pair_with(self, address: str, code: str, issuer: Optional[PublicIdentity] = None) -> TrustedPeer:
+        """Pair with a node that shows `code`. Both sides end up trusting each other's certificate.
+
+        `issuer` comes from a scanned QR code when available. Otherwise the other side is unknown until it proves
+        that it knows the code for the certificate it presented.
+        """
         target = P.parse_address(address)
         if target is None:
             raise MeshError(f"bad address {address!r}")
-        async with ws_connect(P.ws_url(*target), open_timeout=10) as ws:
-            await ws.send(json.dumps({"type": P.IDENTITY_GET}))
-            env = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-        ident = PublicIdentity.from_dict((env.get("body") or {}).get("identity") or {})
-        open_envelope(env, ident, None, None)  # self-signed: proves key possession only
-        return ident
+        async with ws_connect(P.ws_url(*target), ssl=pairing_context(), open_timeout=10) as ws:
+            async def ask(message: Dict[str, Any], expected: str) -> Dict[str, Any]:
+                await ws.send(json.dumps(message))
+                reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                if not isinstance(reply, dict) or reply.get("type") != expected:
+                    raise PairingError("the other device refused the pairing code")
+                return reply
 
-    async def pair_with(self, address: str, code: str, issuer: Optional[PublicIdentity] = None) -> TrustedPeer:
-        """Join a node that showed `code`. Both sides end up trusting each other.
-
-        `issuer` comes from a scanned QR code when available; otherwise it is
-        fetched over the network and the issuer's confirmation MAC is what
-        proves it is the device that displayed the code.
-        """
-        issuer = issuer or await self.fetch_identity(address)
-        target = P.parse_address(address)
-        request = self.pairing.build_request(code, issuer)
-        env = seal(self.identity, P.PAIR_REQUEST, request, recipient=issuer, encrypt=False)
-        async with ws_connect(P.ws_url(*target), open_timeout=10) as ws:
-            await ws.send(json.dumps(env))
-            reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-        if reply.get("type") == P.PAIR_REJECT or "enc" not in reply:
-            raise PairingError("the other device refused the pairing code")
-        body = open_envelope(reply, issuer, self.identity, self.replay)
-        if body.get("issuer") != issuer.to_dict():
-            raise PairingError("issuer identity changed during pairing")
-        peer = self.pairing.complete_as_joiner({"issuer": issuer.to_dict(), "address": address},
-                                               code=code, confirmation=body.get("confirmation"))
-        logger.warning("Paired with %s (%s) fingerprint %s SAS %s", issuer.name, issuer.device_id,
-                       fingerprint(issuer.signing_key), short_auth_string(self.identity.public, issuer))
+            try:
+                certificate = ssl.DER_cert_to_PEM_cert(peer_certificate(ws) or b"")
+                key = signing_key_of(certificate)
+                if issuer is not None and issuer.signing_key != key:
+                    raise PairingError("a different device answered than the one in the QR code")
+                pake, start = self.pairing.start(code, key)
+                reply = await ask({"type": P.PAIR_START, **start}, P.PAIR_REPLY)
+                session, confirm = self.pairing.confirm(pake, start, reply, certificate)
+                accepted = await ask({"type": P.PAIR_CONFIRM, **confirm}, P.PAIR_ACCEPT)
+            except (TLSIdentityError, ConnectionClosed, ValueError) as exc:
+                raise PairingError(f"pairing failed: {exc}") from exc
+        peer = self.pairing.complete(session, accepted, address)
+        self._accept_certificate(peer)
+        logger.warning("Paired with %s (%s) fingerprint %s SAS %s", peer.identity.name, peer.device_id,
+                       fingerprint(peer.identity.signing_key), short_auth_string(self.identity.public, peer.identity))
         return peer
 
 

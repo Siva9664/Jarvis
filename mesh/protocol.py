@@ -1,9 +1,9 @@
 """Mesh message types, scope requirements and shared helpers.
 
-Every frame on a mesh link is a `security.envelope` envelope. Before pairing
-only `identity.get` (raw JSON) and `pair.request` (signed, plaintext) are
-accepted; after pairing every frame is signed *and* encrypted to its
-recipient, and its sender must be in the trust store at the moment it arrives.
+Links are WebSockets over mutual TLS (`security.tls`). A connection without a
+client certificate may only pair. On a paired link every frame is
+`{"t": type, "b": body}`, its sender is the device that owns the certificate,
+and that device must still be in the trust store when the frame arrives.
 """
 
 from __future__ import annotations
@@ -13,17 +13,16 @@ from typing import Dict, Optional, Set
 
 from security.scopes import Scope
 
-MESH_VERSION = 1
+MESH_VERSION = 2
 DEFAULT_MESH_PORT = 47470
-DEFAULT_DISCOVERY_PORT = 47474
 MAX_FRAME_BYTES = 4 * 2**20
 OUTBOX_LIMIT = 500
 ESTOP_FUTURE_SKEW_SECONDS = 300.0
 
 # Pre-trust frames
-IDENTITY_GET = "identity.get"
-IDENTITY = "identity"
-PAIR_REQUEST = "pair.request"
+PAIR_START = "pair.start"
+PAIR_REPLY = "pair.reply"
+PAIR_CONFIRM = "pair.confirm"
 PAIR_ACCEPT = "pair.accept"
 PAIR_REJECT = "pair.reject"
 
@@ -39,11 +38,13 @@ MEMORY_PULL = "memory.pull"  # ask a peer for its shared memory changes since a 
 MEMORY_PUSH = "memory.push"  # offer our shared memory changes to a peer
 MEMORY_CHANGES = "memory.changes"  # reply to a pull (records) or a push (merge stats)
 
-# Task dialect shared with the hub client (shared/protocols.py)
-TASK_DISPATCH = "task.dispatch"
+CAPABILITIES = "capabilities"  # CapabilityAdvert
+
+# Schemas: shared/protocols.py TaskRequest, TaskUpdate, TaskResult, ApprovalRequest, ApprovalResponse
+TASK_REQUEST = "task.request"
 TASK_CANCEL = "task.cancel"
-TASK_OUTPUT = "task.output_stream"
-TASK_COMPLETED = "task.completed"
+TASK_UPDATE = "task.update"
+TASK_RESULT = "task.result"
 APPROVAL_CHALLENGE = "approval.challenge"
 APPROVAL_RESOLVED = "approval.resolved"
 
@@ -53,7 +54,7 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
     HELLO: {Scope.STATUS, Scope.CHAT, Scope.DELEGATE, Scope.APPROVE},
     PING: {Scope.STATUS, Scope.CHAT, Scope.DELEGATE, Scope.APPROVE},
     CHAT: {Scope.CHAT},
-    TASK_DISPATCH: {Scope.DELEGATE},
+    TASK_REQUEST: {Scope.DELEGATE},
     TASK_CANCEL: {Scope.DELEGATE, Scope.APPROVE},
     APPROVAL_RESOLVED: {Scope.APPROVE},
     ESTOP: {Scope.APPROVE},
@@ -63,7 +64,7 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
 
 # Replies to requests *we* made: accepted from any trusted peer, but only
 # matched against our own outstanding requests, so they cannot trigger work.
-REPLY_TYPES = {PONG, CHAT_REPLY, TASK_OUTPUT, TASK_COMPLETED, APPROVAL_CHALLENGE, ERROR, MEMORY_CHANGES}
+REPLY_TYPES = {PONG, CHAT_REPLY, CAPABILITIES, TASK_UPDATE, TASK_RESULT, APPROVAL_CHALLENGE, ERROR, MEMORY_CHANGES}
 MAX_SYNC_RECORDS = 500
 
 
@@ -103,4 +104,4 @@ def parse_address(address: str, default_port: int = DEFAULT_MESH_PORT) -> Option
 def ws_url(host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    return f"ws://{host}:{port}/mesh"
+    return f"wss://{host}:{port}/mesh"
