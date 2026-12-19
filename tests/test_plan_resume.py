@@ -91,7 +91,7 @@ class Devices(FakeWorld):
     async def submit(self, *args, task_id=None, **kwargs):
         return await super().submit(*args, **kwargs)
 
-    async def generate(self, opt, messages, think=None):
+    async def generate(self, opt, messages, think=None, **limits):
         self.texts += 1
         return "```python\n" + FIXED + "```"
 

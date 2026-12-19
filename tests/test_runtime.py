@@ -195,6 +195,29 @@ def test_thinking_only_models_get_think_true_so_answers_stay_clean(monkeypatch):
     assert "think" not in asked("plain", True) and asked("plain", False)["think"] is False
 
 
+def test_answer_length_depends_on_whether_the_model_thinks(monkeypatch):
+    import intelligence.inference.ollama as mod
+
+    b = mod.OllamaBackend("http://x")
+    monkeypatch.setattr(b, "_thinking", lambda model: {"can": model != "plain", "only": model == "thinker"})
+
+    def asked(model, **options):
+        return b._payload([{"role": "user", "content": "x"}], model, None, {"num_predict": 4096, **options}, True)
+
+    both = {"thinking_tokens": 8192, "quick_tokens": 512}
+    quick = asked("thinker", **both)
+    assert quick["options"] == {"num_predict": 512} and quick["messages"][-1]["content"] == mod.CODE_START
+    assert asked("thinker", think=True, **both)["options"] == {"num_predict": 8192}
+    assert asked("thinker", thinking_tokens=8192)["options"] == {"num_predict": 8192}
+    assert asked("thinker", think=False, **both)["options"] == {"num_predict": 4096}
+    for model in ("plain", "hybrid"):  # these answer at once anyway
+        assert asked(model, **both)["options"] == {"num_predict": 4096} and len(asked(model, **both)["messages"]) == 1
+    assert asked("hybrid", think=True, **both)["options"] == {"num_predict": 8192}
+
+    monkeypatch.setattr(b, "_iter_chunks", lambda payload, cancel: iter([{"message": {"content": "x = 1\n```"}, "done": True}]))
+    assert b.chat([{"role": "user", "content": "x"}], "thinker", options=both).content == "```python\nx = 1\n```"
+
+
 def test_llama_server_gets_the_thinking_setting_of_a_request(monkeypatch):
     from intelligence.inference import openai_compat as mod
 

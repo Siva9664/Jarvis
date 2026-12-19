@@ -261,10 +261,11 @@ class Assistant:
         words = answer.split()
         return words[0].strip(".:\"'`*") if words else None
 
-    async def generate(self, option: ModelOption, messages: List[Dict[str, str]], think: Optional[bool] = None) -> str:
+    async def generate(self, option: ModelOption, messages: List[Dict[str, str]], think: Optional[bool] = None,
+                       **limits: int) -> str:
         if option.local:
-            return await asyncio.to_thread(self.node.runtime.generate, messages, option.model, think)
-        return await self.node.mesh.generate(option.device_id, messages, option.model, think=think)
+            return await asyncio.to_thread(self.node.runtime.generate, messages, option.model, think, **limits)
+        return await self.node.mesh.generate(option.device_id, messages, option.model, think=think, **limits)
 
     async def converse(self, option: ModelOption, text: str) -> str:
         if not option.local:
