@@ -203,15 +203,12 @@ class TaskExecutor:
         return False
 
     def cancel(self, task_id: str) -> bool:
-        task = self.running_tasks.get(task_id)
-        if task:
-            task.cancel()
-            return True
-        app = self.apps.get(task_id)
-        if app is not None:
+        task, app = self.running_tasks.get(task_id), self.apps.get(task_id)
+        if app is not None:  # checked first: its task may have reported "started" and not have ended yet
             kill_tree(app.pid)
-            return True
-        return False
+        if task and task_id not in self.completed:
+            task.cancel()
+        return bool(task or app)
 
     def emergency_stop(self) -> None:
         self.emergency_stopped = True
@@ -438,16 +435,25 @@ class TaskExecutor:
             if self.on_challenge_closed is not None:
                 self.on_challenge_closed(approval_id)
 
+    @staticmethod
+    async def _launch(command: str, cwd: str) -> asyncio.subprocess.Process:
+        creating = asyncio.ensure_future(asyncio.create_subprocess_shell(
+            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=cwd,
+            start_new_session=True, env=child_env()))
+        try:
+            return await asyncio.shield(creating)
+        except asyncio.CancelledError:
+            # asyncio would end only the shell, not what the shell has started
+            creating.add_done_callback(lambda f: f.cancelled() or f.exception() or kill_tree(f.result().pid))
+            await asyncio.wait([creating])
+            raise
+
     async def _run_shell(self, channel: Channel, task_id: str, command: str, cwd: Optional[str],
                          timeout: int, started_after: Optional[float] = None) -> Dict[str, Any]:
         """`started_after`: a program still running after this many seconds is left running and reported as started.
         It ends with `cancel(task_id)`, an emergency stop, or when this node stops."""
         await self._stream_output(channel, task_id, "stdout", f"$ {command}\n")
-        proc = await asyncio.create_subprocess_shell(
-            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=cwd or str(self.work_dir if self.work_dir.exists() else Path.home()),
-            start_new_session=True, env=child_env(),
-        )
+        proc = await self._launch(command, cwd or str(self.work_dir if self.work_dir.exists() else Path.home()))
         tails: Dict[str, list] = {"stdout": [], "stderr": []}
 
         async def pump(stream, name):
