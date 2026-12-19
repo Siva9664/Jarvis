@@ -93,6 +93,9 @@ class FrameError(MeshError):
 
 
 CLOCK_SKEW_SECONDS = 120
+MAX_WAITING_PER_PEER = 32
+# Wait for the owner, a model, a PIN check or a database; handled beside the message loop.
+_SLOW = {P.APPROVAL_CHALLENGE, P.CHAT, P.APPROVAL_RESOLVED, P.MEMORY_PULL, P.MEMORY_PUSH}
 MAX_GENERATE_CHARS = 60_000
 QUEUE_SECONDS = 6 * 3600  # how long a submitted task waits for an offline device unless told otherwise
 
@@ -237,6 +240,8 @@ class PeerNode:
         self.estop_path = Path(estop_path) if estop_path else None
         self._load_estop()
         self._dialers: Dict[str, asyncio.Task] = {}
+        self._background: Dict[int, tuple] = {}  # (peer, task id or "") and the asyncio task
+        self._turns: Dict[str, asyncio.Lock] = {}
         self._server = None
         self._connected_events: Dict[str, asyncio.Event] = {}
         self._last_advert = time.monotonic()
@@ -286,9 +291,10 @@ class PeerNode:
         self.running = False
         if self._housekeeper is not None:
             self._housekeeper.cancel()
-        for task in self._dialers.values():
+        working = [t for _, t in self._background.values()]
+        for task in [*self._dialers.values(), *working]:
             task.cancel()
-        await asyncio.gather(*self._dialers.values(), return_exceptions=True)
+        await asyncio.gather(*self._dialers.values(), *working, return_exceptions=True)
         self._dialers.clear()
         for links in list(self.links.values()):
             for link in list(links):
@@ -546,10 +552,10 @@ class PeerNode:
                                                               "task_id": about, "rid": body.get("rid"),
                                                               "message": f"missing scope for {msg_type}"})
                     continue
-                try:
-                    await self._dispatch(peer, msg_type, body)
-                except Exception:  # noqa: BLE001 - one bad message must not kill the link
-                    logger.exception("Error handling %s from %s", msg_type, peer.device_id)
+                if msg_type in _SLOW:  # an emergency stop must get through while the owner decides or a model writes
+                    self._in_background(peer, msg_type, body)
+                else:
+                    await self._dispatch_safely(peer, msg_type, body)
         except ConnectionClosed:
             pass
         finally:
@@ -559,6 +565,36 @@ class PeerNode:
                 if link.peer_id in self.remote_capabilities:
                     self.remote_capabilities[link.peer_id]["online_status"] = "offline"
             logger.info("Link down: %s", link.peer_id)
+
+    async def _dispatch_safely(self, peer: TrustedPeer, msg_type: str, body: Dict[str, Any]) -> None:
+        try:
+            await self._dispatch(peer, msg_type, body)
+        except Exception:  # noqa: BLE001 - one bad message must not kill the link
+            logger.exception("Error handling %s from %s", msg_type, peer.device_id)
+
+    def _in_background(self, peer: TrustedPeer, msg_type: str, body: Dict[str, Any]) -> None:
+        """Approvals run side by side. Other slow requests of one peer wait for each other, as before."""
+        asking = msg_type == P.APPROVAL_CHALLENGE
+        key = (peer.device_id, str(body.get("task_id")) if asking else "")
+        if len([1 for k, _ in self._background.values() if k[0] == peer.device_id]) >= MAX_WAITING_PER_PEER:
+            logger.warning("Too many open requests from %s; dropping %s", peer.device_id, msg_type)
+            return
+
+        async def work() -> None:
+            if asking:
+                return await self._dispatch_safely(peer, msg_type, body)
+            async with self._turns.setdefault(peer.device_id, asyncio.Lock()):
+                await self._dispatch_safely(peer, msg_type, body)
+
+        task = asyncio.create_task(work())
+        self._background[id(task)] = (key, task)
+        task.add_done_callback(lambda t: self._background.pop(id(t), None))
+
+    def _withdraw_prompts(self, peer_id: str, task_id: str) -> None:
+        """The task is over: nobody needs to approve anything for it any more."""
+        for key, task in list(self._background.values()):
+            if key == (peer_id, task_id):
+                task.cancel()
 
     async def _flush(self, peer_id: str) -> None:
         box = self.outbox.get(peer_id)
@@ -627,6 +663,8 @@ class PeerNode:
             except ValidationError as exc:
                 logger.warning("Ignoring malformed %s from %s: %s", msg_type, pid, exc)
                 return
+            if isinstance(message, TaskResult):  # also for a task we cancelled and no longer wait for
+                self._withdraw_prompts(pid, message.task_id)
             task = self.delegated.get(message.task_id)
             if task is None or task.peer_id != pid:
                 return

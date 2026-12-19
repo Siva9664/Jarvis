@@ -414,3 +414,37 @@ def test_unreachable_request_needs_a_paired_device(tmp_path):
             await phone.submit("jv-nobody", [step("id")])
         await m.close()
     run(scenario())
+
+
+# --- nothing waits behind an open approval ------------------------------------------------------------------
+
+def test_link_stays_responsive_while_an_approval_is_open(tmp_path):
+    """The owner has not answered yet; pings, results and the emergency stop still get through both ways."""
+    async def scenario():
+        m = Mesh(tmp_path)
+        phone, gpu = await m.node("phone", chat=lambda pid, text: time.sleep(1) or "late"), await m.node("gpu")
+        await m.pair(phone, gpu)
+        phone.trust.set_scopes(gpu.device_id, {Scope.STATUS, Scope.CHAT, Scope.APPROVE})
+        asked = asyncio.Event()
+        open_prompts = []
+
+        async def never_answered(executor, challenge):
+            open_prompts.append(challenge)
+            asked.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                open_prompts.clear()
+        phone.approval_handler = never_answered
+        waiting = asyncio.create_task(phone.delegate(gpu.device_id, SHELL, {"command": "true"}))
+        await asyncio.wait_for(asked.wait(), 5)
+        chat = asyncio.create_task(gpu.ask(phone.device_id, "slow question"))
+        await asyncio.sleep(0.1)
+        assert await phone.ping(gpu.device_id, 0.5) < 0.5 and await gpu.ping(phone.device_id, 0.5) < 0.5
+        await gpu.emergency_stop()
+        await until(lambda: phone.estop_state["active"])
+        assert not (await asyncio.wait_for(waiting, 3))["success"]
+        await until(lambda: not open_prompts)  # the prompt of a finished task disappears
+        assert await chat == "late"
+        await m.close()
+    run(scenario())
