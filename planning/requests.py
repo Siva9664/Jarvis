@@ -16,6 +16,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import List, Optional, Tuple
 
+from planning import tanglish
 from planning.intents import (
     ACTIONS,
     GENERIC_WORDS,
@@ -29,6 +30,7 @@ from planning.intents import (
     find_all,
     name_pattern,
     negated,
+    strip_wake,
 )
 
 MAX_PARTS = 6
@@ -43,7 +45,7 @@ _LEAD = re.compile(r"^(?:(?:and|then|also|now|apram|appuram|piragu|அப்ப�
 # "... and report the errors": the reply always says how it went
 _REPORT = re.compile(r"^(?:please\s+)?(?:report|show|tell|give|send)\b(?:\s+(?:back|to|me|us|the|all|any|about|its|their|"
                      r"how|it|went|errors?|results?|outcome|output|failures?|status))*$", re.I)
-_DETAIL_WORDS = (GENERIC_WORDS - {"build", "test"}) | set(
+_DETAIL_WORDS = (GENERIC_WORDS - {"build", "test"}) | tanglish.FILLER | {"vidu"} | set(
     "a an any its their on in at of to with from using by via please thanks thank you ok okay da bro sir quickly "
     "first warnings warning failures failure issues issue problems problem device machine computer laptop pc phone "
     "both immediately later today".split())
@@ -70,6 +72,7 @@ class Request:
     text: str
     parts: List[Part] = field(default_factory=list)
     question: Optional[str] = None
+    choices: List[str] = field(default_factory=list)  # projects that would answer the question
     ignored_command: bool = False  # answered as chat although it contains something that looks like a command
 
 
@@ -88,7 +91,13 @@ def split(text: str, vocabulary: Vocabulary) -> List[str]:
 
 
 def _names(text: str, vocabulary: Vocabulary) -> Tuple[List[str], List[str]]:
-    return (find_all(text, {p: p for p in vocabulary.projects}),
+    projects = find_all(text, {p: p for p in vocabulary.projects})
+    if not projects:  # "... of club and scheduler"
+        match = IntentRouter._project(TaskType.RUN_TESTS, text, vocabulary)
+        rest = re.sub(r"[\W_]+", " ", text.lower()).split()
+        projects = [match.project] if match.project and all(
+            w in match.said.split() or w in _DETAIL_WORDS for w in rest) else []
+    return (projects,
             find_all(text, {d: re.sub(r"\(.*?\)", "", n) for d, n in vocabulary.devices.items()}))
 
 
@@ -117,13 +126,13 @@ def _second_verb(part: Part, vocabulary: Vocabulary) -> str:
 
 
 def understand(router: IntentRouter, text: str, vocabulary: Vocabulary) -> Request:
-    text = text.strip()
+    text = strip_wake(text, vocabulary.projects) or text.strip()
     request = Request(text)
     pieces = split(text, vocabulary)
 
     def whole() -> Request:
         intent = router.recognize(text, vocabulary)
-        request.parts, request.question = [Part(text, intent)], intent.question
+        request.parts, request.question, request.choices = [Part(text, intent)], intent.question, intent.choices
         if intent.task_type == TaskType.CHAT:
             request.ignored_command = any(router.is_action(p) for p in pieces) if HOW_TO.search(text) \
                 else router.maybe_command(text) or router.is_action(text)
@@ -155,7 +164,7 @@ def understand(router: IntentRouter, text: str, vocabulary: Vocabulary) -> Reque
                 return request
             _join(router, last, piece, text, vocabulary)
             continue
-        if last and _only_details(piece, vocabulary):
+        if last and (_only_details(piece, vocabulary) or (not actions[number] and _names(piece, vocabulary)[0])):
             copies = _for_each_name(last, piece, vocabulary)
             if copies:
                 parts += copies
@@ -163,6 +172,11 @@ def understand(router: IntentRouter, text: str, vocabulary: Vocabulary) -> Reque
                 _join(router, last, piece, text, vocabulary)
             continue
         intent = router.recognize(piece, vocabulary, about=before)
+        if last and last.intent and intent.project and not intent.named and intent.question is None and (
+                intent.task_type, intent.project, intent.device) == (
+                last.intent.task_type, last.intent.project, last.intent.device):
+            last.text = _between(text, last.text, piece)  # "open shop and run the backend" is one thing said twice
+            continue
         parts.append(Part(piece, intent if intent.task_type in ACTIONS else None))
         if number == 0 and parts[0].intent is None and _only_details(piece, vocabulary):
             parts.pop()  # "ok, run the tests" / "app-a: ..." has no request of its own
@@ -180,7 +194,16 @@ def understand(router: IntentRouter, text: str, vocabulary: Vocabulary) -> Reque
         part.unclear = _second_verb(part, vocabulary)
     request.parts = parts
     request.question = " ".join(dict.fromkeys(p.intent.question for p in parts if p.intent and p.intent.question)) or None
+    asked = {tuple(p.intent.choices) for p in parts if p.intent and p.intent.question}
+    request.choices = list(asked.pop()) if len(asked) == 1 else []  # one answer must settle all of it
     return request
+
+
+def _between(text: str, first: str, last: str) -> str:
+    """The stretch of the message from one piece to the other, with the words that joined them."""
+    start = text.find(first)
+    end = text.find(last, start + len(first))
+    return text[start:end + len(last)] if start >= 0 and end >= 0 else f"{first} {last}"
 
 
 def _topic(text: str, vocabulary: Vocabulary) -> Optional[Intent]:
@@ -190,9 +213,7 @@ def _topic(text: str, vocabulary: Vocabulary) -> Optional[Intent]:
 
 
 def _join(router: IntentRouter, part: Part, piece: str, text: str, vocabulary: Vocabulary) -> None:
-    start = text.find(part.text)
-    end = text.find(piece, start + len(part.text))
-    joined = text[start:end + len(piece)] if start >= 0 and end >= 0 else f"{part.text} {piece}"
+    joined = _between(text, part.text, piece)
     if part.intent is not None and not _REPORT.match(piece):
         again = router.recognize(joined, vocabulary)
         if again.task_type != part.intent.task_type:  # the detail must not turn it into something else

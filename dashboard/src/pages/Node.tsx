@@ -193,6 +193,14 @@ export default function Node() {
                 </details>
               ))}
               {work.reply && <pre className="terminal-output whitespace-pre-wrap">{work.reply}</pre>}
+              {work.state === 'needs_input' && work.choices.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {work.choices.map(name => (
+                    <button key={name} className={`${btn} bg-gray-700`} disabled={busy}
+                      onClick={() => run(async () => { setWork(await nodeApi.assist(name)) })}>{name}</button>
+                  ))}
+                </div>
+              )}
               {(work.schedule || work.models.length > 0) && (
                 <details className="text-xs text-gray-400">
                   <summary>Why this device and model</summary>

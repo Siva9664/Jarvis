@@ -71,6 +71,8 @@ class Run:
     reply: str = ""
     intent: Optional[Dict[str, Any]] = None  # of the first part
     parts: List[Dict[str, Any]] = field(default_factory=list)  # each request in the message and how it ended
+    choices: List[str] = field(default_factory=list)  # projects that would answer the question in `reply`
+    chosen: Optional[str] = None  # the one the owner then picked
     plan: List[str] = field(default_factory=list)
     schedule: Optional[Dict[str, Any]] = None
     models: List[Dict[str, Any]] = field(default_factory=list)
@@ -133,7 +135,8 @@ class PlanRunner:
             offers = await self.world.offers()
             vocabulary = Vocabulary(
                 projects=sorted({p for o in offers for p in o.capabilities.get("projects") or []}),
-                devices={o.device_id: o.name or o.device_id for o in offers}, this_device=self.world.device_id)
+                devices={o.device_id: o.name or o.device_id for o in offers}, this_device=self.world.device_id,
+                chosen=run.chosen)
             request = await asyncio.to_thread(understand, self.router, text, vocabulary)
             run.parts = [{"text": p.text, "task_type": p.intent.task_type.value if p.intent else None,
                           "status": PENDING if p.intent else "unsupported",
@@ -143,6 +146,7 @@ class PlanRunner:
             if first:
                 run.intent = {"task_type": first.task_type.value, "project": first.project, "app": first.app,
                               "device": first.device, "decided_by": first.decided_by}
+            run.choices = request.choices if request.question else []
             if request.question:
                 nothing = " I have not started anything." if len(request.parts) != 1 else ""
                 raise _Stop(request.question + nothing, "needs_input")

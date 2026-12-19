@@ -78,7 +78,7 @@ export interface QueuedTask {
 }
 
 export interface AssistantRun {
-  id: string; state: 'planning' | 'running' | 'done' | 'partial' | 'failed' | 'queued' | 'needs_input' | 'cancelled'
+  id: string; choices: string[]; state: 'planning' | 'running' | 'done' | 'partial' | 'failed' | 'queued' | 'needs_input' | 'cancelled'
   reply: string; plan: string[]; finished_at: number | null; app_task: string | null
   schedule: { reason: string; considered: Record<string, string> } | null
   models: { step: string; model: string | null; reason: string }[]

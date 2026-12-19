@@ -20,7 +20,16 @@ Rules come first. If no rule matches and the message contains a command word, a 
 label is used only if it is one of the nine known types and the project it needs is named in the message. Otherwise
 the message is treated as chat.
 
-- An unknown or missing project is asked about, not guessed. With exactly one known project, that one is used.
+- "Hey Jarvis", "Jarvis," and similar are removed first. If a project is called `jarvis`, "jarvis tests run pannu" keeps
+  the name, but "jarvis, ..." does not.
+- Projects can be named in part or misspelt: "the AI club project" is `AI_CLUB_WEBSITE` (`planning/names.py`). Only names
+  that a device has, or that are remembered from one that is offline, are considered.
+- If several projects fit, JARVIS asks which one. The next message may just say it ("the website one"), or use the
+  buttons on the node page. A weak resemblance is asked about as well.
+- An unknown or missing project is asked about, not guessed. With exactly one known project and no other name in the
+  message, that one is used.
+- Tanglish wording for run, open, check, fix and test is in `planning/tanglish.py`. **It needs review by a native
+  speaker**: `docs/tanglish-review.md` is the list to go through.
 - "How do I run the tests?" and "don't run the tests" are chat.
 - Messages over 300 characters are chat, so pasted text cannot start anything.
 
@@ -118,7 +127,8 @@ that is what the policy gate checks and the owner sees. A file that changed afte
 ## Limits
 
 - The patch step was tested with scripted model answers, not yet with a real model.
-- The Tamil and Tanglish rules were written by a developer and need review by a native speaker.
+- The Tamil and Tanglish rules were written by a developer and need review by a native speaker
+  (`docs/tanglish-review.md`). Questions and replies are in English.
 - Each test run and patch of a project asks for approval, unless the project's tests were allowed with the PIN.
 - A fix branch contains only what git tracks, plus approved uncommitted files. A project that needs ignored files
   (a local `.env`, a virtual environment inside the folder) can fail its tests there for that reason.

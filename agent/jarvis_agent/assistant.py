@@ -8,12 +8,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from mesh import MeshError
 from mesh.selection import Offer
-from planning.intents import CLASSIFY_PROMPT, IntentRouter
+from planning.intents import CLASSIFY_PROMPT, IntentRouter, choose
 from planning.models import ModelOption, choose_model
 from planning.runner import PlanRunner, Run, Unreachable
 from security.scopes import Scope
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("jarvis.assistant")
 KEEP_RUNS = 50
+ANSWER_SECONDS = 600  # an answer to "which project?" counts for this long
 PROBE_SECONDS = 5
 
 
@@ -45,17 +47,26 @@ class Assistant:
 
     # --- requests from the owner ------------------------------------------------------------------
     def start(self, text: str) -> Run:
-        run = Run(text)
+        run = self._answered(text) or Run(text)
         self.runs[run.id] = run
         while len(self.runs) > KEEP_RUNS:
             oldest = next((i for i in self.runs if i not in self._tasks), None)
             if oldest is None:
                 break
             del self.runs[oldest]
-        task = asyncio.get_running_loop().create_task(self.runner.handle(text, run))
+        task = asyncio.get_running_loop().create_task(self.runner.handle(run.text, run))
         self._tasks[run.id] = task
         task.add_done_callback(lambda t: (self._tasks.pop(run.id, None), t.cancelled() or t.exception()))
         return run
+
+    def _answered(self, text: str) -> Optional[Run]:
+        """The earlier request again, when this only says which project was meant ("the AI club one")."""
+        last = next(reversed(self.runs.values()), None)
+        if last is None or last.state != "needs_input" or not last.choices \
+                or time.time() - (last.finished_at or 0) > ANSWER_SECONDS or self.runner.router.is_action(text):
+            return None
+        chosen = choose(text, last.choices)
+        return Run(last.text, chosen=chosen) if chosen else None
 
     async def wait(self, run_id: str, seconds: float) -> None:
         task = self._tasks.get(run_id)

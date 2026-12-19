@@ -53,7 +53,7 @@ def test_fix_them_and_run_the_application():
 
 @pytest.mark.parametrize("text, asks", [
     ("fix them and run the application", "Which project"),
-    ("test app-a and run firefox", "Which app or project"),  # never app-a, which was not meant
+    ("test app-a and run foobar", "Which app or project"),  # never app-a, which was not meant
     ("fix app-a and run the tests of nope", "nope"),
     ("don't run the tests of app-a and fix it", "not to do something"),
     ("run the tests of app-a but first stop the app and open firefox", "not to do something"),

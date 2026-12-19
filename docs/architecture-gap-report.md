@@ -36,10 +36,10 @@ Found by giving the target document's own examples to the current code.
 | # | Example from the document | What happens now | Target |
 |---|---|---|---|
 | 1 | "…check for errors, fix them **and run the application**" | **Fixed:** fix, test, then start from the fix branch. Before, the application was silently not started. | Steps 10–14: fix, test, then start |
-| 2 | "Analyze my Python project … run the tests and report errors" | Only `run_tests`; the analysis is dropped without a word | Both |
-| 3 | "Open VS Code" | Looks for an app called `vs` | Opens `code` |
-| 4 | "**Hey Jarvis,** open my timetable scheduler and run the backend" | Treated as chat. Rules that expect the verb first do not allow for the name. | Starts the project |
-| 5 | "Jarvis, en laptop la irukura AI Club project ah open panni errors check pannu" | Treated as chat. The project name must be given almost in full ("AI Club" does not match `AI_CLUB_WEBSITE`). | Checks the project |
+| 2 | "Analyze my Python project … run the tests and report errors" | **Fixed:** both, in order | Both |
+| 3 | "Open VS Code" | **Fixed:** opens `code` | Opens `code` |
+| 4 | "**Hey Jarvis,** open my timetable scheduler and run the backend" | **Fixed:** wake phrases are removed, partial names match | Starts the project |
+| 5 | "Jarvis, en laptop la irukura AI Club project ah open panni errors check pannu" | **Fixed:** opens the project and runs its tests | Checks the project |
 | 6 | The Tamil "open the project on my laptop" | Asks which project, in English | Asks in Tamil, or opens it |
 | 7 | "Continue yesterday's project, fix the **pending** errors" | Answers that there is no project called "pending" | Finds yesterday's project from history |
 | 8 | "Remember that my AI Club website is hosted on my Ubuntu system", then "check my AI Club server" | The fact is stored. The second request is treated as chat. | The fact selects the device |
@@ -157,7 +157,7 @@ section 11 describes it in full and then says it still needs implementation.
 ## Suggested next steps
 
 1. Steps B to E of the current task list.
-2. Requests with several parts ("analyze, test, fix and run"), the assistant's name at the start, common app names,
-   and partial project names (findings 1–5). Until then, the reply should say which part was not done.
+2. Done: requests with several parts, the assistant's name at the start, and partial project names (findings 1–5).
+   The Tanglish wording still needs a native speaker (`docs/tanglish-review.md`).
 3. Use stored facts to choose the device (finding 8), together with the memory task.
 4. Try two physical machines over Tailscale before building more on top.
