@@ -4,16 +4,16 @@ Enables WAL mode and foreign keys for high-concurrency async operations.
 """
 
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
 from backend.app.core.config import get_config
 
-SCHEMA_SQL = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
+BUSY_SECONDS = 5.0  # how long to wait for another process that is writing
 
+SCHEMA_SQL = """
 -- Devices Registry
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY,
@@ -182,15 +182,35 @@ class Database:
         self._init_db()
 
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=BUSY_SECONDS)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     def _init_db(self):
+        """Safe when several processes open the same new database at once: one of them sets it up, the others wait
+        for it and then find everything in place."""
         with closing(self.get_connection()) as conn, conn:
-            conn.executescript(SCHEMA_SQL)
+            _use_wal(conn)
+            # The write lock is taken before anything is looked at, and held until the commit. (executescript() would
+            # commit a transaction that is already open, so BEGIN has to be part of the script.)
+            conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
             _add_missing_columns(conn)
+
+
+def _use_wal(conn: sqlite3.Connection) -> None:
+    """Cannot be done inside a transaction, and SQLite reports "database is locked" here without waiting for the busy
+    timeout when another process is switching the same file."""
+    deadline = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() > deadline:
+                raise
+        time.sleep(0.02)
+
 
 # Columns added after the first release. CREATE TABLE IF NOT EXISTS does not
 # alter existing hub databases, so add them in place (idempotent).
@@ -201,6 +221,7 @@ MIGRATION_COLUMNS = {
 
 
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Call it with the write lock held, or another process can add a column between the check and the ALTER."""
     for table, columns in MIGRATION_COLUMNS.items():
         existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         for name, sql_type in columns.items():
