@@ -18,7 +18,13 @@ from starlette.responses import HTMLResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from agent.jarvis_agent.node import JarvisNode, build_control_app, default_data_dir
+from agent.jarvis_agent.node import (
+    JarvisNode,
+    build_control_app,
+    default_data_dir,
+    remove_port_file,
+    serve_until_stopped,
+)
 from agent.jarvis_agent.voice.local import add_voice_routes
 from mesh.protocol import DEFAULT_MESH_PORT
 
@@ -95,13 +101,12 @@ async def serve_desktop(node: JarvisNode, listener: socket.socket, folder: Path,
     opening = asyncio.create_task(ready())
     warm = asyncio.create_task(asyncio.to_thread(lambda: node.runtime))
     try:
-        await server.serve(sockets=[listener])
+        await serve_until_stopped(server, sockets=[listener])
     finally:
         opening.cancel()
         await asyncio.gather(opening, warm, return_exceptions=True)
+        remove_port_file(node, port)
         await node.stop()
-        if port_file.exists() and port_file.read_text().strip() == str(port):
-            port_file.unlink(missing_ok=True)
 
 
 def install_shortcut() -> Path:
