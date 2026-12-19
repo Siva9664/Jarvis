@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS trusted_peers (
     paired_at REAL NOT NULL,
     revoked_at REAL,
     last_seen REAL,
-    address TEXT
+    address TEXT,
+    certificate TEXT
 );
 """
 
@@ -41,6 +42,7 @@ class TrustedPeer:
     revoked_at: Optional[float] = None
     last_seen: Optional[float] = None
     address: Optional[str] = None
+    certificate: Optional[str] = None  # PEM; the only certificate accepted from this device
 
     @property
     def device_id(self) -> str:
@@ -60,18 +62,21 @@ class TrustStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._conn()) as conn, conn:
             conn.executescript(_SCHEMA)
+            if "certificate" not in {r["name"] for r in conn.execute("PRAGMA table_info(trusted_peers)")}:
+                conn.execute("ALTER TABLE trusted_peers ADD COLUMN certificate TEXT")  # paired before TLS: pair again
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def add(self, identity: PublicIdentity, scopes: Set[Scope], address: Optional[str] = None) -> TrustedPeer:
+    def add(self, identity: PublicIdentity, scopes: Set[Scope], address: Optional[str] = None,
+            certificate: Optional[str] = None) -> TrustedPeer:
         """Trust a peer. Re-pairing a revoked device is refused: revoke is final.
 
         Re-pairing a known device may change its name, scopes and address, but
         never its keys: a different exchange key would let a later pairing
-        silently redirect encrypted traffic. Unpair (revoke) first.
+        silently take over its identity. Unpair (revoke) first.
         """
         existing = self.get(identity.device_id, include_revoked=True)
         if existing and existing.revoked:
@@ -82,11 +87,13 @@ class TrustStore:
         with closing(self._conn()) as conn, conn:
             conn.execute(
                 """
-                INSERT INTO trusted_peers (device_id, name, signing_key, exchange_key, scopes, paired_at, address)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO trusted_peers (device_id, name, signing_key, exchange_key, scopes, paired_at, address,
+                                           certificate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     name = excluded.name,
-                    scopes = excluded.scopes, address = COALESCE(excluded.address, trusted_peers.address)
+                    scopes = excluded.scopes, address = COALESCE(excluded.address, trusted_peers.address),
+                    certificate = COALESCE(excluded.certificate, trusted_peers.certificate)
                 """,
                 (
                     identity.device_id,
@@ -96,6 +103,7 @@ class TrustStore:
                     json.dumps(sorted(s.value for s in scopes)),
                     now,
                     address,
+                    certificate,
                 ),
             )
         return self.get(identity.device_id)  # type: ignore[return-value]
@@ -149,4 +157,5 @@ class TrustStore:
             revoked_at=row["revoked_at"],
             last_seen=row["last_seen"],
             address=row["address"],
+            certificate=row["certificate"],
         )

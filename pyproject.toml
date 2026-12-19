@@ -19,8 +19,12 @@ dependencies = [
     "httpx>=0.27",
     "websockets>=12",
     "psutil>=5.9",
-    # Device identity, signed/encrypted peer messages (security/)
+    # Device identity and certificates (security/)
     "cryptography>=43",
+    # Pairing by short code: password-authenticated key exchange (security/pairing.py)
+    "spake2>=0.9",
+    # Finding devices on the local network (mesh/discovery.py)
+    "zeroconf>=0.130",
     # Dev CLI (main.py) and agent console output
     "rich>=13",
 ]

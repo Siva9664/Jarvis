@@ -3,9 +3,10 @@ JARVIS Shared Network Protocols and Schema Definitions.
 Used across Central Brain, Distributed Agents, Dashboard, and Android app.
 """
 
-from typing import Any, Dict, List, Optional
+import json
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from shared.constants import APPROVAL_TTL_SECONDS, ActionType, RiskLevel, TaskStatus
 
@@ -131,6 +132,76 @@ class ApprovalResponse(BaseModel):
     def signing_bytes(self) -> bytes:
         return "|".join(["jarvis-approval-v1", self.approval_id, self.task_id, self.action_hash,
                          "yes" if self.approved else "no", self.approver]).encode()
+
+
+# --- Tasks between devices (mesh) ---
+SCHEMA_VERSION = 1
+MAX_TASK_LIFETIME_SECONDS = 7 * 86400  # a device remembers finished task ids at least this long
+
+
+class WireMessage(BaseModel):
+    """Versioned message between devices. Unknown versions and unknown fields are refused."""
+    model_config = ConfigDict(extra="forbid")
+    schema_version: Literal[1] = SCHEMA_VERSION
+
+
+class TaskStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tool: str = Field(min_length=1, max_length=64)
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskRequest(WireMessage):
+    """One device asks another to do something. The only message that can start work there, and only after the
+    policy gate on that device allowed every step."""
+    task_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
+    source_device: str
+    target_device: str
+    task_type: str = Field(default="command", max_length=64)
+    project: Optional[str] = Field(default=None, max_length=200)  # a project name known to the target
+    steps: List[TaskStep] = Field(min_length=1, max_length=20)
+    permissions: List[str]  # policy operations this task may use; a step that needs another one is refused
+    timeout_seconds: int = Field(default=600, ge=1, le=3600)  # per step
+    created_at: float
+    expires_at: float  # not started after this
+    origin: Literal["owner", "untrusted"] = "owner"
+    signature: str = ""
+
+    def signing_bytes(self) -> bytes:
+        body = self.model_dump(mode="json", exclude={"signature"})
+        return b"jarvis-task|" + json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+class TaskUpdate(WireMessage):
+    task_id: str
+    stream: Literal["stdout", "stderr"] = "stdout"
+    content: str = ""
+
+
+class TaskResult(WireMessage):
+    task_id: str
+    success: bool
+    result: Dict[str, Any] = Field(default_factory=dict)
+    error: Optional[str] = None
+    device_id: str
+
+
+class CapabilityAdvert(BaseModel):
+    """What a device can do right now. Sent on connect and every minute to devices that may see its status."""
+    model_config = ConfigDict(extra="ignore")
+    schema_version: Literal[1] = SCHEMA_VERSION
+    device_id: str
+    name: str = ""
+    os: str = ""
+    cpu: Dict[str, Any] = Field(default_factory=dict)  # arch, cores, percent
+    ram: Dict[str, Any] = Field(default_factory=dict)  # total_mb, available_mb
+    gpu: Optional[Dict[str, Any]] = None  # memory_mb
+    battery: Optional[Dict[str, Any]] = None  # percent, on_ac_power
+    available_models: List[str] = Field(default_factory=list)
+    projects: List[str] = Field(default_factory=list)  # names only, never paths
+    tools: List[str] = Field(default_factory=list)
+    online_status: Literal["online", "offline", "stopped"] = "online"
+    sent_at: float = 0.0
 
 
 class ApprovalResolution(BaseModel):

@@ -2,7 +2,7 @@
 
 Each node owns two long-term key pairs:
 - Ed25519 for signing (who sent this message),
-- X25519 for key agreement (only the recipient can read this message).
+- X25519, no longer used since links are TLS; kept so that existing identities stay valid.
 
 The device id is derived from the Ed25519 public key, so it cannot be claimed
 by a device that does not hold the private key.
@@ -134,6 +134,14 @@ class DeviceIdentity:
     @property
     def public(self) -> PublicIdentity:
         return PublicIdentity(self.device_id, self.name, self.signing_key, self.exchange_key)
+
+    @property
+    def signing_private(self) -> Ed25519PrivateKey:
+        return self._signing
+
+    @property
+    def signing_public(self) -> Ed25519PublicKey:
+        return self._signing.public_key()
 
     def sign(self, data: bytes) -> str:
         return b64e(self._signing.sign(data))

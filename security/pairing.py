@@ -1,38 +1,34 @@
 """One-time pairing between two JARVIS nodes.
 
-Flow (no server involved):
-1. Node A creates an offer: a random secret + its public identity, valid 5 min.
-   A shows it as a QR code (full secret) or as an 8-character code.
-2. Node B sends A a PairRequest containing B's public identity and an HMAC
-   proof = HMAC-SHA256(secret, canonical(B identity) || A device_id).
-3. A checks the proof in constant time, enforces expiry, single use and an
-   attempt limit, verifies B's signature over the request (proof of key
-   possession), then trusts B with the scopes the owner chose.
-4. A answers with a confirmation MAC = HMAC(secret, "confirm" || A identity ||
-   B device_id). B trusts A only if the confirmation verifies, so an attacker
-   who substituted its own identity for A's (the short-code flow learns A's
-   identity over the LAN) is detected before any trust is granted.
+Flow, over a TLS connection (no server involved):
+1. Node A shows an 8-character code (or a QR code with the code and A's identity), valid 5 minutes.
+2. B connects to A and both run SPAKE2 with the code as password (`spake2` package, the protocol used by
+   magic-wormhole). Someone listening learns nothing about the code, and someone in the middle gets one guess per
+   attempt. A stops after a few attempts.
+3. Each side proves that it derived the same key, over everything exchanged: both identities, both certificates and
+   both SPAKE2 messages. An attacker who swapped a certificate is therefore detected by both.
+4. B also signs that text, proving it holds the key of its certificate. Then each stores the other's certificate.
 
-Both screens can also show `short_auth_string(A, B)`, six digits derived from
-both public keys, for the owner to compare.
-
-The secret never travels on the wire, so an observer on the LAN cannot replay
-or redirect it, and a guessed code burns one of a few attempts.
+Both screens can also show `short_auth_string(A, B)`, six digits derived from both public keys, for the owner to
+compare.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, Optional, Set
+from typing import Any, Dict, Optional, Set
 
-from security.envelope import canonical
-from security.identity import DeviceIdentity, PublicIdentity, fingerprint, verify_signature
+from spake2 import SPAKE2_A, SPAKE2_B, SPAKEError
+
+from security.identity import DeviceIdentity, PublicIdentity, b64d, b64e, fingerprint, verify_signature
 from security.scopes import DEFAULT_PEER_SCOPES, Scope
+from security.tls import TLSIdentityError, certificate_pem, signing_key_of
 from security.trust import TrustedPeer, TrustStore
 
 OFFER_TTL_SECONDS = 300
@@ -51,11 +47,10 @@ class PairingOffer:
     expires_at: float
     scopes: Set[Scope]
     attempts: int = 0
-    used: bool = False
 
     def qr_payload(self, address: Optional[str] = None) -> dict:
         return {
-            "jarvis_pair": 1,
+            "jarvis_pair": 2,
             "code": self.code,
             "issuer": self.issuer.to_dict(),
             "fingerprint": fingerprint(self.issuer.signing_key),
@@ -64,19 +59,20 @@ class PairingOffer:
         }
 
 
-def make_proof(code: str, joiner: PublicIdentity, issuer_device_id: str) -> str:
-    msg = canonical(joiner.to_dict()) + issuer_device_id.encode()
-    return hmac.new(code.upper().encode(), msg, hashlib.sha256).hexdigest()
+@dataclass
+class PairSession:
+    """One running attempt, on either side."""
+    other: PublicIdentity
+    other_certificate: str
+    key: bytes
+    transcript: bytes
+    offer: Optional[PairingOffer] = None
 
+    def mac(self, role: str) -> str:
+        return hmac.new(self.key, role.encode() + b"|" + self.transcript, hashlib.sha256).hexdigest()
 
-def make_confirmation(code: str, issuer: PublicIdentity, joiner_device_id: str) -> str:
-    msg = b"confirm|" + canonical(issuer.to_dict()) + joiner_device_id.encode()
-    return hmac.new(code.upper().encode(), msg, hashlib.sha256).hexdigest()
-
-
-def pair_request_message(joiner: PublicIdentity, issuer_device_id: str, proof: str) -> bytes:
-    """Bytes the joiner signs so the issuer knows the joiner holds its private key."""
-    return b"jarvis-pair|" + canonical(joiner.to_dict()) + b"|" + issuer_device_id.encode() + b"|" + proof.encode()
+    def check(self, role: str, mac: Any) -> bool:
+        return isinstance(mac, str) and hmac.compare_digest(self.mac(role), mac)
 
 
 def short_auth_string(a: PublicIdentity, b: PublicIdentity) -> str:
@@ -86,88 +82,108 @@ def short_auth_string(a: PublicIdentity, b: PublicIdentity) -> str:
     return f"{int.from_bytes(digest[:4], 'big') % 1_000_000:06d}"
 
 
+def _transcript(joiner: PublicIdentity, joiner_cert: str, issuer: PublicIdentity, issuer_cert: str,
+                joiner_msg: str, issuer_msg: str) -> bytes:
+    return json.dumps(["jarvis-pair-v2", joiner.to_dict(), joiner_cert, issuer.to_dict(), issuer_cert, joiner_msg,
+                       issuer_msg], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _identity(data: Any, certificate: Any) -> PublicIdentity:
+    """The identity a device claims, if it matches its certificate."""
+    try:
+        ident = PublicIdentity.from_dict(data)
+        if signing_key_of(certificate) != ident.signing_key:
+            raise PairingError("the certificate belongs to a different device")
+        return ident
+    except (TLSIdentityError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise PairingError(f"invalid identity: {exc}") from exc
+
+
 class PairingManager:
     def __init__(self, identity: DeviceIdentity, trust: TrustStore):
         self.identity = identity
         self.trust = trust
-        self._offers: Dict[str, PairingOffer] = {}
+        self.certificate = certificate_pem(identity)
+        self._offer: Optional[PairingOffer] = None
         self._lock = threading.Lock()
 
     def create_offer(self, scopes: Optional[Set[Scope]] = None, ttl: int = OFFER_TTL_SECONDS) -> PairingOffer:
+        """Show a new code. An earlier code stops working."""
         code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(8))
-        offer = PairingOffer(code, self.identity.public, time.time() + ttl, set(scopes or DEFAULT_PEER_SCOPES))
         with self._lock:
-            self._purge()
-            self._offers[code] = offer
-        return offer
+            self._offer = PairingOffer(code, self.identity.public, time.time() + ttl,
+                                       set(scopes or DEFAULT_PEER_SCOPES))
+            return self._offer
 
-    def _purge(self) -> None:
-        now = time.time()
-        for code in [c for c, o in self._offers.items() if o.used or o.expires_at < now]:
-            self._offers.pop(code, None)
-
-    def accept(self, joiner_dict: dict, proof: str, address: Optional[str] = None,
-               signature: Optional[str] = None) -> TrustedPeer:
-        """Validate a joiner's request against any live offer. Raises PairingError."""
-        return self.accept_request(joiner_dict, proof, signature, address, require_signature=False)[0]
-
-    def accept_request(self, joiner_dict: dict, proof: str, signature: Optional[str], address: Optional[str] = None,
-                       require_signature: bool = True) -> "tuple[TrustedPeer, str]":
-        """Network pairing: verify proof and signature, trust the joiner, return (peer, confirmation)."""
-        try:
-            joiner = PublicIdentity.from_dict(joiner_dict)
-        except Exception as exc:  # noqa: BLE001
-            raise PairingError(f"invalid identity: {exc}") from exc
+    # --- the device that shows the code --------------------------------------------------------
+    def respond(self, start: Dict[str, Any]) -> "tuple[PairSession, Dict[str, Any]]":
+        """First message from a joiner -> (session, reply). Each call uses up one attempt."""
+        joiner = _identity(start.get("identity"), start.get("certificate"))
         if joiner.device_id == self.identity.device_id:
             raise PairingError("cannot pair with self")
-        if signature is not None or require_signature:
-            msg = pair_request_message(joiner, self.identity.device_id, str(proof))
-            if not isinstance(signature, str) or not verify_signature(joiner.signing_key, signature, msg):
-                raise PairingError("pair request is not signed by the joiner's key")
         with self._lock:
-            self._purge()
-            for offer in self._offers.values():
-                expected = make_proof(offer.code, joiner, self.identity.device_id)
-                if hmac.compare_digest(expected, str(proof)):
-                    offer.used = True
-                    break
-            else:
-                # Every live offer pays for a failed attempt, so brute force burns them out.
-                for offer in self._offers.values():
-                    offer.attempts += 1
-                    if offer.attempts >= MAX_ATTEMPTS:
-                        offer.used = True
-                raise PairingError("invalid or expired pairing code")
+            offer = self._offer
+            if offer is None or offer.expires_at < time.time() or offer.attempts >= MAX_ATTEMPTS:
+                self._offer = None
+                raise PairingError("no valid pairing code")
+            offer.attempts += 1
+        me = self.identity.public
+        pake = SPAKE2_B(offer.code.encode(), idA=joiner.device_id.encode(), idB=me.device_id.encode())
+        mine = b64e(pake.start())
+        key = _finish(pake, start.get("pake"))
+        transcript = _transcript(joiner, start["certificate"], me, self.certificate, start["pake"], mine)
+        return PairSession(joiner, start["certificate"], key, transcript, offer), {"identity": me.to_dict(),
+                                                                                  "pake": mine}
+
+    def accept(self, session: PairSession, confirm: Dict[str, Any]) -> "tuple[TrustedPeer, Dict[str, Any]]":
+        """The joiner proved the code: trust it, once. Returns (peer, our own proof)."""
+        offer, joiner = session.offer, session.other
+        if not session.check("joiner", confirm.get("mac")):
+            raise PairingError("wrong pairing code")
+        if not verify_signature(joiner.signing_key, str(confirm.get("signature")), session.transcript):
+            raise PairingError("the pairing request is not signed by the joiner's key")
+        with self._lock:
+            if offer is None or self._offer is not offer or offer.expires_at < time.time():
+                raise PairingError("the pairing code was already used or has expired")
+            self._offer = None
+        peer = self._trust(joiner, offer.scopes, session.other_certificate)
+        return peer, {"mac": session.mac("issuer"), "granted_scopes": sorted(s.value for s in peer.scopes)}
+
+    # --- the device where the code is typed -------------------------------------------------------
+    def start(self, code: str, issuer_key: str) -> "tuple[SPAKE2_A, Dict[str, Any]]":
+        """`issuer_key` is the key of the certificate seen on the connection."""
+        from security.identity import device_id_for
+
+        pake = SPAKE2_A(code.strip().upper().encode(), idA=self.identity.device_id.encode(),
+                        idB=device_id_for(issuer_key).encode())
+        return pake, {"identity": self.identity.public.to_dict(), "certificate": self.certificate,
+                      "pake": b64e(pake.start())}
+
+    def confirm(self, pake: SPAKE2_A, sent: Dict[str, Any], reply: Dict[str, Any],
+                issuer_certificate: str) -> "tuple[PairSession, Dict[str, Any]]":
+        issuer = _identity(reply.get("identity"), issuer_certificate)
+        key = _finish(pake, reply.get("pake"))
+        transcript = _transcript(self.identity.public, self.certificate, issuer, issuer_certificate, sent["pake"],
+                                 reply["pake"])
+        session = PairSession(issuer, issuer_certificate, key, transcript)
+        return session, {"mac": session.mac("joiner"), "signature": self.identity.sign(transcript)}
+
+    def complete(self, session: PairSession, accepted: Dict[str, Any], address: Optional[str] = None) -> TrustedPeer:
+        """Trust the issuer, once it has proved that it knows the code too."""
+        if not session.check("issuer", accepted.get("mac")):
+            raise PairingError("the other device could not prove it knows the pairing code")
+        return self._trust(session.other, DEFAULT_PEER_SCOPES, session.other_certificate, address)
+
+    def _trust(self, ident: PublicIdentity, scopes: Set[Scope], certificate: str,
+               address: Optional[str] = None) -> TrustedPeer:
         try:
-            peer = self.trust.add(joiner, offer.scopes, address=address)
+            return self.trust.add(ident, set(scopes), address=address, certificate=certificate)
         except PermissionError as exc:
             raise PairingError(str(exc)) from exc
-        return peer, make_confirmation(offer.code, self.identity.public, joiner.device_id)
 
-    def build_request(self, code: str, issuer: PublicIdentity) -> dict:
-        """Joiner side: the signed pair request to send to the issuer."""
-        proof = make_proof(code, self.identity.public, issuer.device_id)
-        return {
-            "joiner": self.identity.public.to_dict(),
-            "proof": proof,
-            "signature": self.identity.sign(pair_request_message(self.identity.public, issuer.device_id, proof)),
-        }
 
-    def complete_as_joiner(self, offer_payload: dict, granted_scopes: Optional[Set[Scope]] = None,
-                           code: Optional[str] = None, confirmation: Optional[str] = None) -> TrustedPeer:
-        """Joiner side: trust the issuer once it has accepted us.
-
-        With `code`, the issuer's `confirmation` must verify (required for the
-        short-code flow, where the issuer identity arrived over the network).
-        Without `code`, the identity must have come from a scanned QR code.
-        """
-        issuer = PublicIdentity.from_dict(offer_payload["issuer"])
-        if code is not None:
-            expected = make_confirmation(code, issuer, self.identity.device_id)
-            if not isinstance(confirmation, str) or not hmac.compare_digest(expected, confirmation):
-                raise PairingError("issuer could not prove it knows the pairing code")
-        try:
-            return self.trust.add(issuer, set(granted_scopes or DEFAULT_PEER_SCOPES),
-                                  address=offer_payload.get("address"))
-        except PermissionError as exc:
-            raise PairingError(str(exc)) from exc
+def _finish(pake: Any, message: Any) -> bytes:
+    try:
+        return pake.finish(b64d(message))
+    except (SPAKEError, ValueError, TypeError, AssertionError) as exc:
+        raise PairingError("invalid pairing message") from exc

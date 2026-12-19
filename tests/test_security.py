@@ -1,12 +1,12 @@
-import time
+import sqlite3
 
 import pytest
 
-from security.envelope import EnvelopeError, ReplayGuard, open_envelope, seal
 from security.identity import DeviceIdentity, PublicIdentity, device_id_for
-from security.pairing import MAX_ATTEMPTS, PairingError, PairingManager, make_proof
+from security.pairing import MAX_ATTEMPTS, PairingError, PairingManager
 from security.pin import HashedPinVerifier, check_pin_hash, hash_pin
 from security.scopes import Scope, scope_for_operation
+from security.tls import TLSIdentityError, certificate_pem, signing_key_of
 from security.trust import TrustStore
 
 
@@ -33,34 +33,6 @@ def test_public_identity_rejects_mismatched_device_id(a, b):
         PublicIdentity.from_dict(forged)
 
 
-def test_encrypted_envelope_roundtrip(a, b):
-    env = seal(a, "chat.request", {"text": "வணக்கம்"}, recipient=b.public)
-    assert "body" not in env and "வணக்கம்" not in str(env)
-    assert open_envelope(env, a.public, b, ReplayGuard()) == {"text": "வணக்கம்"}
-
-
-def test_envelope_tamper_replay_and_misaddress_are_rejected(a, b):
-    guard = ReplayGuard()
-    env = seal(a, "t", {"x": 1}, recipient=b.public, encrypt=False)
-    tampered = dict(env, body={"x": 2})
-    with pytest.raises(EnvelopeError, match="signature"):
-        open_envelope(tampered, a.public, b, guard)
-    open_envelope(env, a.public, b, guard)
-    with pytest.raises(EnvelopeError, match="replayed"):
-        open_envelope(env, a.public, b, guard)
-    c = DeviceIdentity.generate("other")
-    with pytest.raises(EnvelopeError, match="another device"):
-        open_envelope(seal(a, "t", {}, recipient=b.public), a.public, c, ReplayGuard())
-
-
-def test_envelope_rejects_wrong_sender_key_and_stale_messages(a, b):
-    env = seal(a, "t", {"x": 1}, recipient=b.public)
-    with pytest.raises(EnvelopeError):
-        open_envelope(env, b.public, b, ReplayGuard())
-    with pytest.raises(EnvelopeError, match="stale"):
-        open_envelope(env, a.public, b, ReplayGuard(), now=time.time() + 3600)
-
-
 def test_trust_store_scopes_and_final_revocation(tmp_path, b):
     store = TrustStore(tmp_path / "trust.db")
     peer = store.add(b.public, {Scope.CHAT})
@@ -71,28 +43,92 @@ def test_trust_store_scopes_and_final_revocation(tmp_path, b):
         store.add(b.public, {Scope.CHAT})
 
 
-def test_pairing_happy_path_and_single_use(tmp_path, a, b):
-    mgr = PairingManager(a, TrustStore(tmp_path / "a.db"))
-    offer = mgr.create_offer({Scope.CHAT, Scope.STATUS})
-    proof = make_proof(offer.code, b.public, a.device_id)
-    peer = mgr.accept(b.public.to_dict(), proof)
-    assert peer.device_id == b.device_id and peer.scopes == {Scope.CHAT, Scope.STATUS}
+def managers(tmp_path, a, b):
+    return PairingManager(a, TrustStore(tmp_path / "a.db")), PairingManager(b, TrustStore(tmp_path / "b.db"))
+
+
+def pair(issuer, joiner, code, issuer_certificate=None):
+    """What the two devices do over the network; `issuer_certificate` is the one seen on the connection."""
+    seen = issuer_certificate or issuer.certificate
+    pake, start = joiner.start(code, signing_key_of(seen))
+    session, reply = issuer.respond(start)
+    joined, confirm = joiner.confirm(pake, start, reply, seen)
+    _, proof = issuer.accept(session, confirm)
+    return joiner.complete(joined, proof)
+
+
+def test_pairing_trusts_both_ways_once(tmp_path, a, b):
+    issuer, joiner = managers(tmp_path, a, b)
+    offer = issuer.create_offer({Scope.CHAT, Scope.STATUS})
+    assert pair(issuer, joiner, offer.code.lower()).device_id == a.device_id
+    peer = issuer.trust.get(b.device_id)
+    assert peer.scopes == {Scope.CHAT, Scope.STATUS} and peer.certificate == joiner.certificate
+    assert joiner.trust.get(a.device_id).certificate == issuer.certificate
     with pytest.raises(PairingError):
-        mgr.accept(b.public.to_dict(), proof)
+        pair(issuer, joiner, offer.code)
 
 
-def test_pairing_rejects_expired_and_brute_force(tmp_path, a, b):
-    mgr = PairingManager(a, TrustStore(tmp_path / "a.db"))
-    expired = mgr.create_offer(ttl=-1)
-    with pytest.raises(PairingError):
-        mgr.accept(b.public.to_dict(), make_proof(expired.code, b.public, a.device_id))
-
-    offer = mgr.create_offer()
+def test_pairing_rejects_expired_codes_and_guessing(tmp_path, a, b):
+    issuer, joiner = managers(tmp_path, a, b)
+    expired = issuer.create_offer(ttl=-1)
+    with pytest.raises(PairingError, match="no valid"):
+        pair(issuer, joiner, expired.code)
+    offer = issuer.create_offer()
     for _ in range(MAX_ATTEMPTS):
-        with pytest.raises(PairingError):
-            mgr.accept(b.public.to_dict(), "0" * 64)
+        with pytest.raises(PairingError, match="wrong"):
+            pair(issuer, joiner, "WRONGCDE")
     with pytest.raises(PairingError):  # offer burned even with the right code
-        mgr.accept(b.public.to_dict(), make_proof(offer.code, b.public, a.device_id))
+        pair(issuer, joiner, offer.code)
+    assert issuer.trust.list() == joiner.trust.list() == []
+
+
+def test_pairing_detects_someone_in_the_middle(tmp_path, a, b):
+    """The attacker relays everything but shows the joiner its own certificate."""
+    issuer, joiner = managers(tmp_path, a, b)
+    mitm = PairingManager(DeviceIdentity.generate("mitm"), TrustStore(tmp_path / "m.db"))
+    offer = issuer.create_offer()
+    with pytest.raises(PairingError):
+        pair(issuer, joiner, offer.code, issuer_certificate=mitm.certificate)
+    assert issuer.trust.list() == joiner.trust.list() == []
+
+
+def test_pairing_attacker_cannot_answer_for_the_issuer_without_the_code(tmp_path, a, b):
+    _, joiner = managers(tmp_path, a, b)
+    mitm = PairingManager(DeviceIdentity.generate("mitm"), TrustStore(tmp_path / "m.db"))
+    mitm.create_offer()  # its own code, not the one the owner typed
+    pake, start = joiner.start("THEREALC", signing_key_of(mitm.certificate))
+    session, reply = mitm.respond(start)
+    joined, _ = joiner.confirm(pake, start, reply, mitm.certificate)
+    with pytest.raises(PairingError, match="could not prove"):
+        joiner.complete(joined, {"mac": session.mac("issuer")})
+    assert joiner.trust.list() == []
+
+
+def test_pair_request_must_come_from_the_owner_of_the_certificate(tmp_path, a, b):
+    issuer, joiner = managers(tmp_path, a, b)
+    offer = issuer.create_offer()
+    pake, start = joiner.start(offer.code, signing_key_of(issuer.certificate))
+    with pytest.raises(PairingError, match="different device"):
+        issuer.respond({**start, "identity": DeviceIdentity.generate("x").public.to_dict()})
+    session, reply = issuer.respond(start)
+    _, confirm = joiner.confirm(pake, start, reply, issuer.certificate)
+    with pytest.raises(PairingError, match="not signed"):
+        issuer.accept(session, {**confirm, "signature": a.sign(b"x")})
+
+
+def test_certificate_is_stable_and_names_the_device(a, b):
+    assert certificate_pem(a) == certificate_pem(a) != certificate_pem(b)
+    assert signing_key_of(certificate_pem(a)) == a.signing_key
+    with pytest.raises(TLSIdentityError):
+        signing_key_of("not a certificate")
+
+
+def test_old_trust_store_is_upgraded_in_place(tmp_path, b):
+    store = TrustStore(tmp_path / "t.db")
+    store.add(b.public, {Scope.CHAT})
+    with sqlite3.connect(tmp_path / "t.db") as conn:
+        conn.execute("ALTER TABLE trusted_peers DROP COLUMN certificate")
+    assert TrustStore(tmp_path / "t.db").get(b.device_id).certificate is None
 
 
 def test_pin_hash_and_lockout():
