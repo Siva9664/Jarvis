@@ -23,13 +23,16 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from agent.jarvis_agent.assistant import Assistant
 from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
 from mesh import Discovery, MeshError, PeerNode, sign_approval
@@ -47,6 +50,7 @@ from shared.protocols import ApprovalRequest, TaskStep
 
 logger = logging.getLogger("jarvis.node")
 
+_PROJECT_NAME = re.compile(r"[\w][\w .-]{0,99}")
 DEFAULT_APP_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,tauri://localhost,http://tauri.localhost"
 
 
@@ -75,13 +79,16 @@ class JarvisNode:
                                      ledger=TaskLedger(self.data_dir / "tasks.db"))
         self.executor.on_challenge = self._on_local_challenge
         self.executor.projects = self.projects
+        self._runtime_lock = threading.Lock()
+        self._peer_projects: Dict[str, List[str]] = {}  # as last written to memory
         self._local_prompts: set = set()
         self._runtime = runtime
         self.discovery_enabled = discovery
         self.discovery: Optional[Discovery] = None
         self.challenges: Dict[str, Dict[str, Any]] = {}  # approval_id -> challenge (+ future)
         self.mesh = PeerNode(self.identity, self.trust, host=host, port=port, executor=self.executor,
-                             chat_handler=self._peer_chat, capabilities=self.capabilities,
+                             chat_handler=self._peer_chat, generate_handler=self._peer_generate,
+                             on_advert=self._on_advert, capabilities=self.capabilities,
                              queue_path=self.data_dir / "queue.db",
                              memory_export=self._memory_export, memory_apply=self._memory_apply,
                              live_status=self.live_status, estop_path=self.data_dir / "estop.json")
@@ -92,15 +99,17 @@ class JarvisNode:
                                                            and os.getenv("JARVIS_CLUSTER_SECRET"))
         self.hub = None
         self._hub_task: Optional[asyncio.Task] = None
+        self.assistant = Assistant(self)
 
     # --- components -------------------------------------------------------------
     @property
     def runtime(self):
-        if self._runtime is None:
-            from intelligence.runtime import IntelligenceRuntime
+        with self._runtime_lock:
+            if self._runtime is None:
+                from intelligence.runtime import IntelligenceRuntime
 
-            self._runtime = IntelligenceRuntime(self.data_dir / "intelligence", device_id=self.identity.device_id)
-        return self._runtime
+                self._runtime = IntelligenceRuntime(self.data_dir / "intelligence", device_id=self.identity.device_id)
+            return self._runtime
 
     def _load_token(self) -> str:
         path = self.data_dir / "control.token"
@@ -172,10 +181,10 @@ class JarvisNode:
         from intelligence.hardware import detect
 
         hw = detect()
-        models = self._runtime.status()["routes"].get("chat", []) if self._runtime is not None else []
+        models = self._runtime.usable_models() if self._runtime is not None else {}
         return {
             "name": self.name, "os": hw.os, "tools": sorted(DISPATCHABLE_TOOLS), "projects": list(self.projects()),
-            "available_models": models,
+            "available_models": list(models), "model_stats": models,
             "cpu": {"arch": hw.arch, "cores": hw.cpu_cores, "percent": psutil.cpu_percent()},
             "ram": {"total_mb": hw.ram_total_mb, "available_mb": hw.ram_available_mb},
             "gpu": {"memory_mb": hw.best_gpu_memory_mb} if hw.best_gpu_memory_mb else None,
@@ -237,6 +246,44 @@ class JarvisNode:
         if not result.ok:
             raise RuntimeError(result.error or "model unavailable")
         return result.content
+
+    def _peer_generate(self, peer_id: str, messages: List[Dict[str, str]], model: Optional[str]) -> str:
+        """Write text for a step of a peer's plan: no tools, no memory, nothing kept."""
+        return self.runtime.generate(messages, model)
+
+    # --- which project is on which device ------------------------------------------------------------
+    def _on_advert(self, peer_id: str, advert: Dict[str, Any]) -> None:
+        if self._peer_projects.get(peer_id) != advert["projects"]:
+            self._peer_projects[peer_id] = advert["projects"]
+            asyncio.get_running_loop().run_in_executor(None, self._remember_projects, peer_id, advert["projects"])
+
+    def _remember_projects(self, peer_id: str, projects: List[str]) -> None:
+        """Keep in memory where projects are, so a task can be queued for a device that is offline later."""
+        from intelligence.learning import looks_like_injection
+
+        try:
+            memory, peer = self.runtime.memory, self.trust.get(peer_id)
+            known = {r.provenance.get("project"): r.id for r in self._project_memories(peer_id)}
+            for project in set(projects) - set(known):
+                if peer is not None and _PROJECT_NAME.fullmatch(project) and not looks_like_injection(project):
+                    memory.add(f"Project {project} is on {peer.identity.name}.", kind="project", source="device_advert",
+                               key=f"project_location.{peer_id}.{project}",
+                               provenance={"device_id": peer_id, "project": project})
+            for project in set(known) - set(projects):
+                memory.delete(known[project])
+        except Exception:  # noqa: BLE001 - only means offline devices are known less well
+            self._peer_projects.pop(peer_id, None)  # try again with the next advert
+            logger.exception("Could not remember the projects of %s", peer_id)
+
+    def _project_memories(self, peer_id: str) -> list:
+        return [r for r in self.runtime.memory.list(kind="project", limit=1000)
+                if r.source == "device_advert" and r.provenance.get("device_id") == peer_id]
+
+    def remembered_capabilities(self, peer_id: str) -> Dict[str, Any]:
+        """What is still known about a device that has not connected since this node started."""
+        peer = self.trust.get(peer_id)
+        return {"projects": sorted(r.provenance["project"] for r in self._project_memories(peer_id)),
+                "sent_at": (peer.last_seen if peer else None) or 0}
 
     def _on_local_challenge(self, request: ApprovalRequest) -> None:
         """A task on this device needs approval: the owner may also answer on this device's own screen."""
@@ -306,6 +353,7 @@ class JarvisNode:
             self.mesh.dial(found.device_id, found.address)
 
     async def stop(self) -> None:
+        await self.assistant.stop()
         for task in list(self._local_prompts):
             task.cancel()
         if self.hub is not None:
@@ -409,6 +457,10 @@ class KnownProject(BaseModel):
 class AllowProject(BaseModel):
     path: str
     pin: str = Field(repr=False)
+
+class Assist(BaseModel):
+    text: str = Field(min_length=1, max_length=20_000)
+    wait_seconds: float = Field(default=0, ge=0, le=300)  # return earlier than the end; poll /runs/{id} after that
 
 class Ask(BaseModel):
     message: str
@@ -571,6 +623,27 @@ def build_control_app(node: JarvisNode):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.post("/assist")
+    async def assist(req: Assist):
+        """Plan and carry out what the owner asked. Approvals appear under /approvals as usual."""
+        run = node.assistant.start(req.text)
+        await node.assistant.wait(run.id, req.wait_seconds)
+        return run.to_dict()
+
+    @app.get("/runs")
+    def runs():
+        return [r.to_dict() for r in reversed(list(node.assistant.runs.values()))]
+
+    @app.get("/runs/{run_id}")
+    def get_run(run_id: str):
+        if run_id not in node.assistant.runs:
+            raise HTTPException(404, "unknown run")
+        return node.assistant.runs[run_id].to_dict()
+
+    @app.post("/runs/{run_id}/cancel")
+    async def cancel_run(run_id: str):
+        return {"cancelled": node.assistant.cancel(run_id)}
+
     @app.post("/chat")
     async def chat(req: Ask):
         if req.device:
@@ -673,6 +746,8 @@ async def serve(node: JarvisNode, control_port: int) -> None:
 
     await node.start()
     (node.data_dir / "control.port").write_text(str(control_port))
+    warm_up = asyncio.create_task(asyncio.to_thread(lambda: node.runtime))  # so other devices learn its models
+    warm_up.add_done_callback(lambda t: t.cancelled() or t.exception())
     server = uvicorn.Server(uvicorn.Config(build_control_app(node), host="127.0.0.1", port=control_port,
                                           log_level="warning", lifespan="off"))
     try:

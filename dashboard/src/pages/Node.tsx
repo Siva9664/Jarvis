@@ -1,6 +1,6 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
-import { Approval, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
+import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -31,6 +31,8 @@ export default function Node() {
   const [offer, setOffer] = useState<{ code: string; expires_at: number } | null>(null)
   const [join, setJoin] = useState({ address: '', code: '' })
   const [chat, setChat] = useState({ message: '', device: '', reply: '' })
+  const [request, setRequest] = useState('')
+  const [work, setWork] = useState<AssistantRun | null>(null)
   const [memory, setMemory] = useState({ fact: '', share: false, query: '', hits: [] as { id: string; content: string }[] })
   const [busy, setBusy] = useState(false)
   const [tasks, setTasks] = useState<QueuedTask[]>([])
@@ -69,6 +71,15 @@ export default function Node() {
     const slow = setInterval(refreshSlow, 10000)
     return () => { clearInterval(fast); clearInterval(slow) }
   }, [refresh, refreshSlow, token])
+
+  // Follow the assistant until it is finished; approvals appear in their own section meanwhile.
+  useEffect(() => {
+    if (!work || work.finished_at) return
+    const timer = setTimeout(async () => {
+      try { setWork(await nodeApi.assistantRun(work.id)) } catch (e) { setError((e as Error).message); setWork({ ...work }) }
+    }, 1000)
+    return () => clearTimeout(timer)
+  }, [work])
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
@@ -160,7 +171,41 @@ export default function Node() {
           </div>
         </Section>
 
-        <Section title="Chat">
+        <Section title="Ask JARVIS">
+          <textarea className={input} rows={2} value={request} onChange={e => setRequest(e.target.value)}
+            placeholder="run the tests of app-a · fix shop · open firefox · which devices are online?" />
+          <div className="flex gap-2">
+            <button className={`${btn} bg-blue-600`} disabled={busy || !request.trim() || (!!work && !work.finished_at)}
+              onClick={() => run(async () => { setWork(await nodeApi.assist(request)) })}>Go</button>
+            {work && !work.finished_at && <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.cancelRun(work.id))}>Cancel</button>}
+            {work?.app_task && <button className={`${btn} bg-gray-700`} onClick={() => run(async () => {
+              await nodeApi.cancelTask(work.app_task!)
+              setWork({ ...work, app_task: null })
+            })}>Stop the app</button>}
+          </div>
+          {work && (
+            <div className="text-sm space-y-2">
+              <div className="text-xs text-gray-500">{work.state} · {work.plan.join(' → ')}</div>
+              {work.steps.map((s, i) => (
+                <details key={i} className="text-xs">
+                  <summary>{s.status === 'done' ? '✓' : s.status === 'skipped' ? '–' : '✗'} {s.name}{s.attempt ? ` (attempt ${s.attempt})` : ''}</summary>
+                  <pre className="whitespace-pre-wrap text-gray-400">{s.detail}</pre>
+                </details>
+              ))}
+              {work.reply && <pre className="terminal-output whitespace-pre-wrap">{work.reply}</pre>}
+              {(work.schedule || work.models.length > 0) && (
+                <details className="text-xs text-gray-400">
+                  <summary>Why this device and model</summary>
+                  {work.schedule && <div>{work.schedule.reason}</div>}
+                  {Object.entries(work.schedule?.considered ?? {}).map(([name, why]) => <div key={name}>{name}: {why}</div>)}
+                  {work.models.map((m, i) => <div key={i}>{m.step}: {m.reason}</div>)}
+                </details>
+              )}
+            </div>
+          )}
+        </Section>
+
+        <Section title="Chat with a model">
           <select className={input} value={chat.device} onChange={e => setChat({ ...chat, device: e.target.value })}>
             <option value="">This device's model</option>
             {peers.filter(p => p.connected).map(p => <option key={p.device_id} value={p.device_id}>{p.name}</option>)}

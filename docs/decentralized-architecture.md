@@ -44,6 +44,8 @@ Schemas are in `shared/protocols.py` and carry a version. Unknown versions and f
 **Only a signed `TaskRequest` can start work,** and every step still passes the policy gate on the target. Chat from
 another device is answered by a model without tools, whatever the text says.
 
+How a request becomes steps, a device and a model is described in [planning.md](planning.md).
+
 ## When a device is offline
 
 A submitted task is stored on the sending device and the user is told: "gpu is offline. The task is waiting here…".

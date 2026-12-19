@@ -77,6 +77,14 @@ export interface QueuedTask {
   result: { success: boolean; error?: string | null } | null
 }
 
+export interface AssistantRun {
+  id: string; state: 'planning' | 'running' | 'done' | 'failed' | 'queued' | 'needs_input' | 'cancelled'
+  reply: string; plan: string[]; finished_at: number | null; app_task: string | null
+  schedule: { reason: string; considered: Record<string, string> } | null
+  models: { step: string; model: string | null; reason: string }[]
+  steps: { name: string; status: string; detail: string; attempt?: number }[]
+}
+
 export interface Candidate {
   id: string
   category: string
@@ -111,6 +119,9 @@ export const nodeApi = {
   setPin: (pin: string, current: string) => post('/pin', { pin, current }),
   policy: () => call<{ version: string; pin_set: boolean; projects: string[] }>('/policy'),
   audit: (limit = 30) => call<{ entries: AuditEntry[]; first_bad_entry: number | null }>(`/audit?limit=${limit}`),
+  assist: (text: string) => post<AssistantRun>('/assist', { text, wait_seconds: 1 }),
+  assistantRun: (id: string) => call<AssistantRun>(`/runs/${id}`),
+  cancelRun: (id: string) => post<{ cancelled: boolean }>(`/runs/${id}/cancel`),
   chat: (message: string, device?: string) => post<{ reply: string; ok?: boolean; error?: string; model?: string }>('/chat', { message, device }),
   delegate: (device: string, tool: string, args: Record<string, unknown>) => post('/delegate', { device, tool, arguments: args }),
   tasks: () => call<QueuedTask[]>('/tasks?limit=20'),
