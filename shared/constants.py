@@ -23,6 +23,7 @@ class DeviceStatus(str, Enum):
 
 class ActionType(str, Enum):
     SHELL_COMMAND = "SHELL_COMMAND"
+    READ_INFO = "READ_INFO"
     FILE_READ = "FILE_READ"
     FILE_WRITE = "FILE_WRITE"
     FILE_DELETE = "FILE_DELETE"

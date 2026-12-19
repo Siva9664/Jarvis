@@ -43,7 +43,7 @@ Found by giving the target document's own examples to the current code.
 | 6 | The Tamil "open the project on my laptop" | Asks which project, in English | Asks in Tamil, or opens it |
 | 7 | "Continue yesterday's project, fix the **pending** errors" | Answers that there is no project called "pending" | Finds yesterday's project from history |
 | 8 | "Remember that my AI Club website is hosted on my Ubuntu system", then "check my AI Club server" | The fact is stored. The second request is treated as chat. | The fact selects the device |
-| 9 | "Is my timetable scheduler backend running at home?" | Treated as chat. No check for a running app exists. | Authorised status check |
+| 9 | "Is my timetable scheduler backend running at home?" | **Fixed:** `app_status` looks on the device that has the project | Authorised status check |
 
 ### Design differences: a decision is needed
 

@@ -97,24 +97,48 @@ def free_port():
 
 def test_the_real_hub_refuses_0000_and_starts_only_with_the_flag(tmp_path):
     env = {"JARVIS_HOST": "0.0.0.0", "JARVIS_DATA_DIR": str(tmp_path)}
-    refused = hub_process(JARVIS_PORT=str(free_port()), JARVIS_UNSAFE_BIND="1", **env)  # no variable replaces the flag
-    port = free_port()
-    started = hub_process("--unsafe-bind", JARVIS_PORT=str(port), **env)
+    # Both commands import the hub and initialize SQLite. Don't race two cold starts
+    # against the same fresh data directory while testing an unrelated bind rule.
+    refused = hub_process(JARVIS_PORT=str(free_port()), JARVIS_UNSAFE_BIND="1", **env)
     try:
         output, _ = refused.communicate(timeout=40)
-        assert refused.returncode == 1 and "Refusing to listen on '0.0.0.0'" in output and "Traceback" not in output
-        deadline = time.monotonic() + 40
-        while True:
-            try:
-                assert httpx.get(f"http://127.0.0.1:{port}/health").status_code == 200
-                break
-            except httpx.TransportError:
-                assert time.monotonic() < deadline and started.poll() is None
-                time.sleep(0.1)
     finally:
-        started.terminate()
-        refused.kill()
-        output, _ = started.communicate(timeout=20)
+        if refused.poll() is None:
+            refused.kill()
+            refused.communicate(timeout=10)
+    assert refused.returncode == 1 and "Refusing to listen on '0.0.0.0'" in output and "Traceback" not in output
+
+    port = free_port()
+    started = hub_process("--unsafe-bind", JARVIS_PORT=str(port), **env)
+    ready = False
+    try:
+        deadline = time.monotonic() + 40
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            while started.poll() is None and time.monotonic() < deadline:
+                try:
+                    response = client.get(f"http://127.0.0.1:{port}/health")
+                except httpx.TransportError:
+                    time.sleep(0.1)
+                    continue
+                assert response.status_code == 200
+                assert response.json()["service"] == "JARVIS Central Brain"
+                ready = True
+                break
+    finally:
+        exit_code = started.poll()
+        if exit_code is None:
+            started.terminate()
+        try:
+            output, _ = started.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            started.kill()
+            output, _ = started.communicate(timeout=10)
+    if not ready:
+        for key, value in os.environ.items():
+            if key.startswith("JARVIS_") and value:
+                output = output.replace(value, "[redacted]")
+        reason = f"exited with {exit_code}" if exit_code is not None else "timed out"
+        pytest.fail(f"Hub {reason} before /health on port {port}. Last output:\n{output[-2000:]}")
     assert "UNSAFE BIND" in output
 
 

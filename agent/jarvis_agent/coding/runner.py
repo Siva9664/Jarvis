@@ -66,23 +66,45 @@ class ProjectRunner:
             scripts = json.loads((root / "package.json").read_text()).get("scripts") or {}
         except (OSError, ValueError, AttributeError):
             scripts = {}
+        if not isinstance(scripts, dict):
+            scripts = {}
+
+        def has_script(name: str) -> bool:
+            body = scripts.get(name)
+            return isinstance(body, str) and bool(body.strip())
+
+        # Choose only a fixed command. An npm script must not cause the Python
+        # fallback (e.g. main.py) to be executed as if it were a test.
+        commands = []
         if purpose == "test":
-            if any(root.glob("tests/test_*.py")) and not any(root.glob("test_*.py")):
-                return "python3 -m pytest"
-            meta = self.detect_project_type()
-            if meta.get("runner") in ("pytest", "unittest", "cargo", "go") or "test" in scripts:
-                return meta.get("default_command")
-            return None
-        if purpose != "run":
-            return None
-        if "start" in scripts:
-            return "npm start"
-        if (root / "manage.py").exists():
-            return "python3 manage.py runserver"
-        for name in ("main.py", "app.py", "run.py"):
-            if (root / name).exists():
-                return f"python3 {name}"
-        return "cargo run" if (root / "Cargo.toml").exists() else "go run ." if (root / "go.mod").exists() else None
+            if has_script("test"):
+                commands.append("npm test")
+            if (root / "pytest.ini").is_file() or any(root.glob("test_*.py")) or any(root.glob("tests/test_*.py")):
+                commands.append("python3 -m pytest")
+            elif (root / "pyproject.toml").is_file() or (root / "requirements.txt").is_file():
+                commands.append("python3 -m unittest discover -s .")
+            if (root / "Cargo.toml").is_file():
+                commands.append("cargo test")
+            if (root / "go.mod").is_file():
+                commands.append("go test ./...")
+        elif purpose == "run":
+            if has_script("start"):
+                commands.append("npm start")
+            elif has_script("dev"):
+                commands.append("npm run dev")
+            if (root / "manage.py").is_file():
+                commands.append("python3 manage.py runserver")
+            else:
+                for name in ("main.py", "app.py", "run.py"):
+                    if (root / name).is_file():
+                        commands.append(f"python3 {name}")
+                        break
+            if (root / "Cargo.toml").is_file():
+                commands.append("cargo run")
+            if (root / "go.mod").is_file():
+                commands.append("go run .")
+        # Status checks also use this method and must never choose an ambiguous app.
+        return commands[0] if len(commands) == 1 else None
 
     def run(self, command: Optional[str] = None, timeout: int = 120,
             stop: Optional[threading.Event] = None) -> ExecutionResult:
