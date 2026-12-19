@@ -56,7 +56,8 @@ _VERBS = {
     "inspect", "other": "deploy install uninstall delete remove email push merge commit restart reboot shutdown download "
     "upload rename copy move share publish release"}
 _EXPLAINS = {
-    TaskType.FIX_ERRORS: {"fix"}, TaskType.RUN_TESTS: {"run"}, TaskType.RUN_APP: {"run"}, TaskType.OPEN_APP: {"run"},
+    TaskType.FIX_ERRORS: {"fix"}, TaskType.RUN_TESTS: {"run"}, TaskType.RUN_APP: {"run"}, TaskType.APP_STATUS: {"run"},
+    TaskType.OPEN_APP: {"run"},
     TaskType.PROJECT_ANALYSIS: {"look"}, TaskType.STATUS_CHECK: set()}
 
 
@@ -146,6 +147,11 @@ def understand(router: IntentRouter, text: str, vocabulary: Vocabulary) -> Reque
     actions = [router.is_action(p) for p in pieces]
     if not any(actions):
         return whole()  # ordinary conversation, or one request the rules only see as a whole
+    conditional = next((p for p in pieces if re.match(r"(?:if|when|unless|otherwise|else)\b", p, re.I)), None)
+    if conditional:  # carrying out "if not, start it" without looking at the condition could do damage
+        request.question = (f"I can't follow conditions yet (“{conditional}”). Please ask the question first, and then "
+                            "tell me what to do.")
+        return request
     refused = next((p for p in pieces if negated(p)), None)
     if refused:  # does "don't" also cover what follows? A wrong guess would do something unwanted
         request.question = (f"You also told me not to do something (“{refused}”), and I am not sure what that covers. "

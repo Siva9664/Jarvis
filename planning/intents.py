@@ -24,6 +24,7 @@ MAX_COMMAND_CHARS = 300
 
 class TaskType(str, Enum):
     STATUS_CHECK = "status_check"
+    APP_STATUS = "app_status"
     OPEN_APP = "open_app"
     PROJECT_ANALYSIS = "project_analysis"
     RUN_TESTS = "run_tests"
@@ -34,7 +35,8 @@ class TaskType(str, Enum):
     CHAT = "chat"
 
 
-NEEDS_PROJECT = {TaskType.PROJECT_ANALYSIS, TaskType.RUN_TESTS, TaskType.FIX_ERRORS, TaskType.RUN_APP}
+NEEDS_PROJECT = {TaskType.PROJECT_ANALYSIS, TaskType.RUN_TESTS, TaskType.FIX_ERRORS, TaskType.RUN_APP,
+                 TaskType.APP_STATUS}
 ACTIONS = set(TaskType) - {TaskType.CHAT}
 
 
@@ -62,7 +64,7 @@ class Intent:
 
 
 HOW_TO = re.compile(r"^\s*(?:how|why|what(?:'s| is| are| does)? (?!.*\b(?:battery|status|remember)\b)|explain|teach|"
-                     r"write|should|is it|epdi|eppadi|yen|எப்படி|ஏன்)\b", re.I)
+                     r"write|should|is it(?!\s+(?:still\s+|already\s+)?(?:running|up|alive|down)\b)|epdi|eppadi|yen|எப்படி|ஏன்)\b", re.I)
 _NEGATED = re.compile(r"\b(?:don'?t|do not|never|stop|cancel)\b|வேண்டாம்|பண்ணாதே|செய்யாதே|" + tanglish.NEGATION, re.I)
 _WAKE = re.compile(r"^\s*(?:(?P<sure>(?:hey|hi|hello|ok|okay|yo|dei|vanakkam)[\s,]+(?:jarvis|ஜார்விஸ்)\b|"
                    r"(?:jarvis|ஜார்விஸ்)\s*[,:;!.-]+(?=\s|$))|(?:jarvis|ஜார்விஸ்)\s+)[\s,:;!.-]*", re.I)
@@ -76,6 +78,10 @@ _RULES: List[Tuple[TaskType, "re.Pattern[str]"]] = [(t, re.compile(p, re.I)) for
     (TaskType.MEMORY_STORE, r"^\s*(?:please\s+)?(?:remember|note|keep in mind)\b|"
                             r"\b(?:nyabagam|gnabagam) (?:vechuko|vachuko|vaichuko|vechukko)\b|"
                             r"ஞாபகம் (?:வெச்சுக்கோ|வைத்துக்கொள்)|நினைவில் (?:வை|வைத்துக்கொள்)"),
+    (TaskType.APP_STATUS, r"\b(?:is|are|it'?s|they'?re|if|whether)\b(?!.*\b(?:tests?|running (?:hot|out|low))\b).*"
+                          r"\b(?:running|up|alive|started|stopped|down|listening)\b(?:\s+(?:on|at|in|from|now|yet|again|or|"
+                          r"right|still|currently|and)\b.*)?\s*[?.!]*\s*$|^\s*(?!run\b|start\b|.*\btests?\b)[\w .-]+\s+running\s*(?:ah)?\s*\?*\s*$|"
+                          r"ஓடுதா|ஓடுகிறதா|ஓடிட்டு இருக்கா|ஓடிக்கொண்டிருக்கிறதா"),
     (TaskType.FIX_ERRORS, r"\b(?:fix|repair|debug|resolve)\b.*\b(?:errors?|tests?|bugs?|fail\w*|build|crash\w*|project|it)\b|"
                           r"\b(?:errors?|bugs?|tests?)\b.*\b(?:fix|sari)\b|^\s*(?:please\s+)?(?:fix|debug|repair)(?:\s+\S+|\s*$)|"
                           r"(?:எர்ரர்|பிழை|error).*சரி"),
@@ -109,7 +115,8 @@ _REQUEST_WORDS = GENERIC_WORDS | tanglish.FILLER | set(
     "inspect describe look overview status battery make get see help can could would you your me i we to of at with from "
     "by a an any some its their is are was be there have has had what which where when issue issues problem problems fail "
     "fails failure failures warning warnings report result results show tell give backend frontend website site web "
-    "service folder called named using use up out first then also vidu thappu python3 pytest".split())
+    "service folder called named using use up out first then also vidu thappu python3 pytest if whether still currently right up down alive started stopped listening port home yet "
+    "already api please".split())
 _PLAIN = re.compile("|".join((tanglish.DO, tanglish.SEE, tanglish.RUN, tanglish.OPEN)), re.I)
 # Said in several words, or also likely to be part of a project's name.
 _APP_NAMES = {"visual studio code": "code", "vs code": "code", "vscode": "code", "google chrome": "google-chrome"}
@@ -181,7 +188,7 @@ def _find_device(text: str, vocabulary: Vocabulary) -> Optional[str]:
     if found is None and re.search(r"\b(?:this (?:device|computer|laptop|pc|phone)|here|inga)\b", text, re.I):
         return vocabulary.this_device or None
     if found is None:  # "on the laptop" for a device called priya-laptop, if only one fits
-        for word in re.findall(r"\b(?:on|in|of|from)\s+(?:the\s+|my\s+)?([\w-]+)|([\w-]+)\s*(?:la|oda)\b", text, re.I):
+        for word in re.findall(r"\b(?:on|in|of|from|at)\s+(?:the\s+|my\s+)?([\w-]+)|([\w-]+)\s*(?:la|oda)\b", text, re.I):
             fits = [d for d, n in names.items() if set(_words("".join(word)).split()) & set(_words(n).split())]
             if len(fits) == 1:
                 return fits[0]
@@ -256,6 +263,9 @@ class IntentRouter:
             return intent
         if project is None and about is not None and about.project and not self._other_names(intent, vocabulary):
             project, intent.device = about.project, intent.device or about.device
+        if task_type == TaskType.APP_STATUS and project is None and intent.device \
+                and not self._other_names(intent, vocabulary):
+            return Intent(TaskType.STATUS_CHECK, text, device=intent.device, decided_by=by)  # "is my laptop running?"
         if task_type in (TaskType.RUN_APP, TaskType.OPEN_APP):
             # "start app-a" runs a project, "start firefox" opens an app
             intent.task_type = TaskType.RUN_APP if project else TaskType.OPEN_APP
@@ -318,9 +328,9 @@ class IntentRouter:
         found = [m.group("n").rstrip(".") for m in _NAMED.finditer(intent.text)]
         found += [next(g for g in m.groups() if g) for m in _APP.finditer(intent.text)
                   if intent.task_type in (TaskType.RUN_APP, TaskType.OPEN_APP)]
-        if _PLAIN.search(intent.text):  # Tamil word order: the name comes before the request
-            found += re.findall(r"[A-Za-z][\w.-]*", intent.text)
-        return [n for n in found if n.lower() not in _REQUEST_WORDS and not _PLAIN.fullmatch(n)
+        if _PLAIN.search(intent.text) or intent.task_type == TaskType.APP_STATUS:  # Tamil word order: the name comes before the request
+            found += [w.rstrip(".") for w in re.findall(r"[A-Za-z][\w.-]*", re.sub(r"'\w+", "", intent.text))]
+        return [n for n in found if tanglish.ENDING.sub("", n.lower()) not in _REQUEST_WORDS and n.lower() not in _REQUEST_WORDS and not _PLAIN.fullmatch(n)
                 and _words(n) not in device]
 
     @classmethod
@@ -328,7 +338,8 @@ class IntentRouter:
         known = ", ".join(vocabulary.projects) or "none yet"
         named = cls._other_names(intent, vocabulary)
         if named:
-            intent.question = f"I don't know a project called '{named[-1]}'. Known projects: {known}."
+            said = " ".join(dict.fromkeys(named)) if intent.task_type == TaskType.APP_STATUS else named[-1]
+            intent.question = f"I don't know a project called '{said}'. Known projects: {known}."
             intent.choices = list(vocabulary.projects)
         elif len(vocabulary.projects) == 1:
             intent.project = vocabulary.projects[0]
@@ -339,7 +350,7 @@ class IntentRouter:
 
 CLASSIFY_PROMPT = (
     "Classify the message into exactly one label. Reply with the label only.\n"
-    "status_check: asks how a device is doing\nopen_app: wants an application opened\n"
+    "status_check: asks how a device is doing\napp_status: asks whether a project's app is running\nopen_app: wants an application opened\n"
     "project_analysis: wants a code project described\nrun_tests: wants a project's tests run\n"
     "fix_errors: wants errors in a project fixed\nrun_app: wants a project started\n"
     "memory_store: tells you something to remember\nmemory_query: asks about something remembered\n"

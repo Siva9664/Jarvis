@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed
 
+from agent.jarvis_agent.coding.app_status import app_status
 from agent.jarvis_agent.coding.process import child_env, kill_tree
 from agent.jarvis_agent.coding.project_tools import PROJECT_TOOLS, START_SECONDS, complete_arguments, explain_failure
 from agent.jarvis_agent.coding.project_tools import run as run_project_tool
@@ -78,6 +79,7 @@ DISPATCHABLE_TOOLS: Dict[str, ToolSpec] = {
     "run_project_command": ToolSpec(ActionType.PROJECT_RUN, ("command", "cwd")),
     "start_fix": ToolSpec(ActionType.PROJECT_RUN, ("project_path",)),
     "finish_fix": ToolSpec(ActionType.PROJECT_RUN, ("workspace",)),
+    "app_status": ToolSpec(ActionType.READ_INFO, ("project_path",)),
     "inspect_project": ToolSpec(ActionType.FILE_READ, ("directory_path",)),
     "read_project_file": ToolSpec(ActionType.FILE_READ, ("file_path",)),
     "write_project_file": ToolSpec(ActionType.FILE_WRITE, ("file_path", "diff")),
@@ -368,6 +370,8 @@ class TaskExecutor:
                 await self._stream_output(channel, task_id, "stdout",
                                           f"Running autonomous debugger on {args['project_path']}\n")
                 res = await self._run_fixer(channel, task_id, grant)
+            elif tool_name == "app_status":
+                res = await asyncio.to_thread(self._app_status, Path(args["project_path"]))
             elif tool_name in FILE_TOOLS:
                 try:
                     res = await asyncio.to_thread(run_project_tool, tool_name, args, self.workspaces)
@@ -387,6 +391,11 @@ class TaskExecutor:
                     res["failure"] = await asyncio.to_thread(explain_failure, args["cwd"], res)
             running.result(bool(res.get("success")), {k: res[k] for k in ("exit_code", "error") if res.get(k)})
         return res
+
+    def _app_status(self, root: Path) -> Dict[str, Any]:
+        copies = [w for w, project in list(self.gate.engine.workspaces.items()) if Path(project) == root]
+        inner = [p for p in (self.projects() if self.projects else {}).values() if root in p.resolve().parents]
+        return app_status([root, *copies], inner, [app.pid for app in list(self.apps.values())])
 
     @staticmethod
     def _wire_id(channel: Channel, task_id: str) -> str:
