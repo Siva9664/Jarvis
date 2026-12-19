@@ -1,0 +1,152 @@
+"""Unified intelligence runtime: hardware-aware selection, switching, rollback, offline engine."""
+
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from intelligence.hardware import Accelerator, HardwareProfile
+from intelligence.inference.base import ChatResult, InferenceError
+from intelligence.inference.llamacpp_inprocess import LlamaCppInProcessBackend
+from intelligence.registry import ModelRegistry, RegistryError
+from intelligence.runtime import IntelligenceRuntime
+from tests.test_intelligence import FakeBackend
+
+
+def hw(ram_free=8000, ram_total=16000, gpu_mb=0, android=False):
+    acc = [Accelerator("cuda", "gpu", gpu_mb, True)] if gpu_mb else []
+    return HardwareProfile(os="linux", arch="x86_64", is_android=android, cpu_cores=8, cpu_model="cpu",
+                           ram_total_mb=ram_total, ram_available_mb=ram_free, disk_free_gb=100, accelerators=acc)
+
+
+@pytest.fixture
+def tmp():
+    with tempfile.TemporaryDirectory() as d:
+        yield Path(d)
+
+
+@pytest.fixture(autouse=True)
+def no_pin(monkeypatch):
+    monkeypatch.delenv("JARVIS_MODEL", raising=False)
+
+
+def runtime(tmp, hardware, installed, **kw):
+    ollama = FakeBackend(name="ollama", models=installed, **kw)
+    rt = IntelligenceRuntime(tmp, hardware=hardware, backends={"ollama": ollama})
+    return rt, ollama
+
+
+def chat_route(rt):
+    return [t.model for t in rt.router.routes["chat"]]
+
+
+def test_laptop_gets_best_installed_model_and_only_smaller_fallbacks(tmp):
+    rt, _ = runtime(tmp, hw(), ["qwen3:14b", "qwen3:4b", "qwen3:0.6b", "qwen3.5:2b"])
+    route = chat_route(rt)
+    assert route[0] == "qwen3:4b"  # 14b does not fit an EDGE budget
+    assert "qwen3:14b" not in route
+    assert route[1:] == ["qwen3.5:2b", "qwen3:0.6b"]
+
+
+def test_gpu_machine_and_phone_choose_differently(tmp):
+    installed = ["qwen3:14b", "qwen3:8b", "qwen3:4b", "qwen3.5:0.8b"]
+    gpu, _ = runtime(tmp / "gpu", hw(gpu_mb=16000), installed)
+    phone, _ = runtime(tmp / "phone", hw(ram_free=2500, ram_total=6000, android=True), installed)
+    assert chat_route(gpu)[0] == "qwen3:14b"
+    assert chat_route(phone)[0] == "qwen3.5:0.8b"
+
+
+def test_low_memory_now_steps_down(tmp):
+    rt, _ = runtime(tmp, hw(ram_free=3000), ["qwen3:4b", "qwen3.5:2b"])
+    assert chat_route(rt)[0] == "qwen3.5:2b"  # 0.7 x 3000 MB cannot hold the 4B model right now
+
+
+def test_switch_and_rollback_change_the_live_route(tmp):
+    rt, ollama = runtime(tmp, hw(), ["qwen3:4b", "jarvis-tuned"])
+    rt.switch_model("qwen3:4b")
+    rt.switch_model("jarvis-tuned")
+    assert chat_route(rt)[0] == "jarvis-tuned"
+    rt.engine().respond("s1", "hello")
+    assert ollama.calls[-1]["model"] == "jarvis-tuned"
+    rt.rollback()
+    assert chat_route(rt)[0] == "qwen3:4b"
+    assert rt.registry.get("jarvis-tuned").status == "rejected"
+
+
+def test_failed_upgrade_falls_back_then_rolls_back(tmp):
+    rt, ollama = runtime(tmp, hw(), ["qwen3:4b", "broken-upgrade"],
+                         script=[InferenceError("model crashed"), ChatResult("fallback answer")])
+    rt.switch_model("qwen3:4b")
+    rt.switch_model("broken-upgrade")
+    result = rt.engine().respond("s1", "hi")
+    assert result.ok and result.content == "fallback answer"  # router fell back within the request
+    assert [c["model"] for c in ollama.calls] == ["broken-upgrade", "qwen3:4b"]
+    rt.rollback()
+    assert chat_route(rt)[0] == "qwen3:4b"
+
+
+def test_rollback_without_history_is_refused(tmp):
+    rt, _ = runtime(tmp, hw(), ["qwen3:4b"])
+    with pytest.raises(RegistryError):
+        rt.rollback()
+
+
+def test_engine_answers_with_memory_and_no_network(tmp, monkeypatch):
+    for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    rt, ollama = runtime(tmp, hw(), ["qwen3:4b"], script=[ChatResult("Kavya's birthday is March 3.")])
+    rt.memory.add("Kavya's birthday is March 3", kind="semantic", source="user")
+    result = rt.engine().respond("s1", "When is Kavya's birthday?")
+    assert result.ok
+    system = ollama.calls[0]["messages"][0]["content"]
+    assert "March 3" in system  # retrieved from local memory into the prompt
+
+
+def test_registry_model_on_another_backend_leads(tmp):
+    reg = ModelRegistry(tmp / "models.db")
+    reg.register("jarvis-gguf", "gguf", "/models/jarvis.gguf", metrics={"pass_rate": 0.9})
+    reg.promote("jarvis-gguf")
+    ollama = FakeBackend(name="ollama", models=["qwen3:4b"])
+    rt = IntelligenceRuntime(tmp, hardware=hw(), registry=reg,
+                             backends={"ollama": ollama, "gguf": LlamaCppInProcessBackend(tmp / "none")})
+    assert [str(t) for t in rt.router.routes["chat"]][0] == "gguf:/models/jarvis.gguf"
+
+
+def test_gguf_backend_reports_unavailable_without_package(tmp):
+    b = LlamaCppInProcessBackend(tmp)
+    if b.available():
+        pytest.skip("llama-cpp-python installed")
+    with pytest.raises(InferenceError):
+        b.chat([{"role": "user", "content": "hi"}], "missing.gguf")
+
+
+@pytest.mark.skipif(os.getenv("JARVIS_LIVE_OLLAMA") != "1", reason="set JARVIS_LIVE_OLLAMA=1 to run against Ollama")
+def test_live_local_model_through_runtime(tmp):
+    rt = IntelligenceRuntime(tmp)
+    result = rt.engine().respond("live", "What is 12 + 30? Reply with just the number.")
+    assert result.ok and "42" in result.content
+
+
+def test_thinking_only_models_get_think_true_so_answers_stay_clean(monkeypatch):
+    from intelligence.inference import ollama as mod
+
+    templates = {
+        "thinker": {"capabilities": ["completion", "tools", "thinking"], "template": "{{ if $.IsThinkSet }}<think>"},
+        "hybrid": {"capabilities": ["completion", "thinking"],
+                   "template": "{{ if and $.IsThinkSet (not $.Think) -}} /no_think {{ end }}"},
+        "plain": {"capabilities": ["completion"], "template": ""},
+    }
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def json(self):
+            return self.data
+
+    monkeypatch.setattr(mod.requests, "post", lambda url, json, timeout: Resp(templates[json["model"]]))
+    b = mod.OllamaBackend("http://x")
+    assert b._payload([], "thinker", None, None, True)["think"] is True
+    assert b._payload([], "hybrid", None, None, True)["think"] is False
+    assert b._payload([], "plain", None, None, True)["think"] is False

@@ -1,22 +1,14 @@
-"""PIN check for CONFIRM_PIN actions.
+"""PIN check for CONFIRM_PIN approvals.
 
 A CONFIRM_PIN approval must pass `verify_pin()` in addition to the owner's tap.
-The real verifier (hashed PIN in the hub DB, rate limiting, lockout, or a phone
-biometric attestation) is not built yet. Until then `StubPinVerifier` is used:
-
-- If `JARVIS_DEV_PIN` is set in the environment it is compared in constant time.
-  This exists for tests and local development only; deployments must not set it.
-- Otherwise every PIN is rejected (fail closed), so CONFIRM_PIN actions cannot pass.
-
-There is no default PIN anywhere in code. Install a real verifier with
-`set_pin_verifier()`.
+The default verifier checks `JARVIS_OWNER_PIN_HASH` (Argon2id, see
+`security.pin`) with rate limiting and lockout. With no hash configured, every
+PIN is rejected (fail closed).
 """
 
-import hmac
-import os
-from typing import Protocol
+from typing import Optional, Protocol
 
-DEV_PIN_ENV = "JARVIS_DEV_PIN"
+from security.pin import HashedPinVerifier
 
 
 class PinVerifier(Protocol):
@@ -26,28 +18,41 @@ class PinVerifier(Protocol):
 
 
 class StubPinVerifier:
-    """Dev/test stub: accepts only `JARVIS_DEV_PIN` when set, else rejects every PIN."""
+    """Rejects every PIN (fail closed)."""
 
     def verify(self, user_id: str, pin: str) -> bool:
-        expected = os.getenv(DEV_PIN_ENV)
-        if not expected:
-            return False
-        return hmac.compare_digest(pin.encode(), expected.encode())
+        return False
 
 
-_verifier: PinVerifier = StubPinVerifier()
+_verifier: Optional[PinVerifier] = None
+
+
+def _locked_out(user_id: str, seconds: float) -> None:
+    from backend.app.db.models import DBManager
+
+    DBManager().record_audit(actor=user_id, action="pin_lockout", risk_level="CONFIRM_PIN", result="locked",
+                             details=f"too many wrong PINs, locked for {seconds:.0f} s")
 
 
 def get_pin_verifier() -> PinVerifier:
+    global _verifier
+    if _verifier is None:
+        from backend.app.core.config import get_config
+
+        _verifier = HashedPinVerifier(get_config().owner_pin_hash, on_lockout=_locked_out)
     return _verifier
 
 
-def set_pin_verifier(verifier: PinVerifier) -> None:
+def set_pin_verifier(verifier: Optional[PinVerifier]) -> None:
+    """Install a verifier; None re-reads the configured hash on next use."""
     global _verifier
+    if isinstance(verifier, HashedPinVerifier) and verifier.limiter.on_lockout is None:
+        verifier.limiter.on_lockout = _locked_out
     _verifier = verifier
 
 
-def verify_pin(user_id: str, pin: str) -> bool:
+def verify_pin(pin: str) -> bool:
+    """Counted for the hub as a whole. A client chooses its own name, so counting per client would not limit it."""
     if not pin:
         return False
-    return _verifier.verify(user_id, pin)
+    return get_pin_verifier().verify("owner", pin)

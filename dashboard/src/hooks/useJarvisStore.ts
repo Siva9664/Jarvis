@@ -23,7 +23,7 @@ export interface JarvisStore {
   refreshOllama: () => void
   createTask: (payload: Parameters<typeof api.createTask>[0]) => Promise<Task>
   cancelTask: (id: string) => Promise<void>
-  resolveApproval: (id: string, approved: boolean) => Promise<void>
+  resolveApproval: (id: string, approved: boolean, pin?: string) => Promise<void>
   saveFact: (key: string, value: string, category?: string) => Promise<void>
   chat: (message: string) => Promise<string>
 }
@@ -127,8 +127,8 @@ export function useJarvisStore(): JarvisStore {
     setTasks(prev => prev.map(t => t.task_id === id ? { ...t, status: 'CANCELLED' } : t))
   }, [])
 
-  const resolveApproval = useCallback(async (id: string, approved: boolean) => {
-    await api.resolveApproval(id, approved)
+  const resolveApproval = useCallback(async (id: string, approved: boolean, pin?: string) => {
+    await api.resolveApproval(id, approved, pin) // throws when the device refused; the request then stays listed
     setPendingApprovals(prev => prev.filter(a => a.approval_id !== id))
   }, [])
 

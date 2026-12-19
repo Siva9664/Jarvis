@@ -1,6 +1,8 @@
 import unittest
 
 from agent.jarvis_agent.tools.registry import ToolRegistry
+from security.gate import PolicyDenied, PolicyGate
+from security.policy import Action
 
 
 class TestToolRegistry(unittest.TestCase):
@@ -26,7 +28,12 @@ class TestToolRegistry(unittest.TestCase):
         def multiply(x: int, y: int) -> int:
             return x * y
 
-        result = self.registry.execute("multiply", {"x": 3, "y": 7})
+        args = {"x": 3, "y": 7}
+        with self.assertRaises(PolicyDenied):  # nothing runs without a grant from the policy gate
+            self.registry.execute("multiply", args)
+        gate = PolicyGate()
+        gate.engine.tools["multiply"] = "read_info"
+        result = self.registry.execute("multiply", args, gate.authorize(Action("multiply", args)))
         self.assertEqual(result, 21)
 
     def test_missing_tool(self):

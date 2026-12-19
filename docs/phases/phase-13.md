@@ -30,7 +30,7 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
 - **Secrets have no defaults.** The hub raises `ConfigError` before touching storage. Tests generate random
   secrets per run in `tests/conftest.py`, and CI generates them per run too.
 - **CORS** comes only from `JARVIS_ALLOWED_ORIGINS`. `*` is rejected, and there are no origins by default.
-- **The hub binds to `127.0.0.1` by default**, not `0.0.0.0`. Deployments set `JARVIS_HOST` to the Tailscale IP.
+- **The hub binds to `127.0.0.1` by default**, not `0.0.0.0`. Deployments set `JARVIS_HOST=tailscale`; other addresses are refused.
 - **Tool registration uses side-effect imports** in `local_agent.py`. They are marked `noqa` and guarded by
   `tests/test_tools.py::test_dev_cli_registry_is_populated`.
 - **Dashboard:** routes to four pages that were never written were removed, so the build passes.
@@ -47,8 +47,7 @@ Prompt: `docs/prompts/phase-13-cleanup.md`.
 
 - `/ws/client` accepts any connection, and REST endpoints other than device registration are unauthenticated.
   Addressed by pairing and scopes in phase 14.
-- `CONFIRM_PIN` has a PIN-check interface only (`backend/app/policy/pin.py`). Approval resolution calls it for
-  CONFIRM_PIN approvals. The stub accepts only `JARVIS_DEV_PIN` (tests/dev, never set on machines) and otherwise
-  rejects every PIN, so CONFIRM_PIN approvals cannot pass in production until a real verifier exists.
+- `CONFIRM_PIN` approvals need a PIN checked against `JARVIS_OWNER_PIN_HASH` (Argon2id, rate limited; see
+  `security/pin.py`, phase 16). Without a configured hash every PIN is rejected. There is no dev-PIN variable.
 - Importing `agent.jarvis_agent.tools.system_tools` creates the dev-CLI SQLite DB at import time
   (`~/.jarvis` unless `JARVIS_DATA_DIR` is set). This was already the case before this phase.

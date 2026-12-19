@@ -3,12 +3,16 @@ Project runner and error diagnostics detector for Jarvis.
 Identifies project type, runs commands/tests, and isolates errors & tracebacks.
 """
 
+import json
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from pydantic import BaseModel
+
+from agent.jarvis_agent.coding.process import run_command
 
 
 class ExecutionResult(BaseModel):
@@ -55,7 +59,33 @@ class ProjectRunner:
 
         return {"type": "generic", "runner": "sh", "default_command": None}
 
-    def run(self, command: Optional[str] = None, timeout: int = 120) -> ExecutionResult:
+    def command_for(self, purpose: str) -> Optional[str]:
+        """The command that tests or starts this project, or None. Never a guess that would do something else."""
+        root = self.project_path
+        try:
+            scripts = json.loads((root / "package.json").read_text()).get("scripts") or {}
+        except (OSError, ValueError, AttributeError):
+            scripts = {}
+        if purpose == "test":
+            if any(root.glob("tests/test_*.py")) and not any(root.glob("test_*.py")):
+                return "python3 -m pytest"
+            meta = self.detect_project_type()
+            if meta.get("runner") in ("pytest", "unittest", "cargo", "go") or "test" in scripts:
+                return meta.get("default_command")
+            return None
+        if purpose != "run":
+            return None
+        if "start" in scripts:
+            return "npm start"
+        if (root / "manage.py").exists():
+            return "python3 manage.py runserver"
+        for name in ("main.py", "app.py", "run.py"):
+            if (root / name).exists():
+                return f"python3 {name}"
+        return "cargo run" if (root / "Cargo.toml").exists() else "go run ." if (root / "go.mod").exists() else None
+
+    def run(self, command: Optional[str] = None, timeout: int = 120,
+            stop: Optional[threading.Event] = None) -> ExecutionResult:
         """Executes the test or run command and parses output."""
         if not command:
             meta = self.detect_project_type()
@@ -71,18 +101,8 @@ class ProjectRunner:
                 )
 
         try:
-            process = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=str(self.project_path),
-            )
-
-            stdout = process.stdout
-            stderr = process.stderr
-            success = process.returncode == 0
+            exit_code, stdout, stderr = run_command(command, str(self.project_path), timeout, stop)
+            success = exit_code == 0
 
             error_summary = None
             if not success:
@@ -90,7 +110,7 @@ class ProjectRunner:
 
             return ExecutionResult(
                 command=command,
-                exit_code=process.returncode,
+                exit_code=exit_code,
                 stdout=stdout,
                 stderr=stderr,
                 success=success,
@@ -105,6 +125,8 @@ class ProjectRunner:
                 success=False,
                 error_summary="Command timed out",
             )
+        except InterruptedError:
+            raise
         except Exception as e:
             return ExecutionResult(
                 command=command,

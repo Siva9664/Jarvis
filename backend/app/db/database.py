@@ -4,6 +4,7 @@ Enables WAL mode and foreign keys for high-concurrency async operations.
 """
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
@@ -87,8 +88,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     expires_at TIMESTAMP NOT NULL,
     resolved_at TIMESTAMP,
     operation_hash TEXT,
-    policy_version TEXT,
-    risk_level TEXT
+    policy_version TEXT
 );
 
 -- Facts & User Memory
@@ -165,12 +165,16 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
         policy_version TEXT NOT NULL,
         risk_level TEXT NOT NULL
     );
+    -- The audit tables are append-only: no code path can change or delete an entry.
+    CREATE TRIGGER IF NOT EXISTS security_audit_no_update BEFORE UPDATE ON security_audit_logs
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS security_audit_no_delete BEFORE DELETE ON security_audit_logs
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS policy_audit_no_update BEFORE UPDATE ON policy_audit
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS policy_audit_no_delete BEFORE DELETE ON policy_audit
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 """
-
-# (table, column, declaration) added to existing databases by Database._migrate.
-MIGRATION_COLUMNS = [
-    ("approvals", "risk_level", "TEXT"),
-]
 
 class Database:
     def __init__(self, db_path: Optional[Path] = None):
@@ -184,18 +188,24 @@ class Database:
         return conn
 
     def _init_db(self):
-        with self.get_connection() as conn:
+        with closing(self.get_connection()) as conn, conn:
             conn.executescript(SCHEMA_SQL)
-            self._migrate(conn)
-            conn.commit()
+            _add_missing_columns(conn)
 
-    @staticmethod
-    def _migrate(conn: sqlite3.Connection) -> None:
-        """Add columns introduced after a table was first created (idempotent)."""
-        for table, column, decl in MIGRATION_COLUMNS:
-            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-            if column not in existing:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+# Columns added after the first release. CREATE TABLE IF NOT EXISTS does not
+# alter existing hub databases, so add them in place (idempotent).
+MIGRATION_COLUMNS = {
+    "approvals": {"risk_level": "TEXT", "tool_name": "TEXT"},
+    "devices": {"public_key": "TEXT"},
+}
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in MIGRATION_COLUMNS.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 _db_instance = None
 

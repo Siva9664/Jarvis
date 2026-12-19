@@ -7,6 +7,8 @@ type parsing, and safety metadata.
 import inspect
 from typing import Any, Callable, Dict, List, Optional, get_args, get_origin, get_type_hints
 
+from security.gate import Grant, require_grant
+
 PYTHON_TO_JSON_TYPE = {
     str: "string",
     int: "integer",
@@ -30,6 +32,7 @@ class ToolDefinition:
         self.description = description
         self.dangerous = dangerous
         self.confirm_prompt = confirm_prompt
+        self.has_steps = "_perform" in inspect.signature(func).parameters
         self.schema = self._build_schema()
 
     def _python_type_to_schema(self, py_type: Any) -> Dict[str, Any]:
@@ -64,7 +67,7 @@ class ToolDefinition:
         required: List[str] = []
 
         for param_name, param in sig.parameters.items():
-            if param_name in ("self", "cls"):
+            if param_name in ("self", "cls") or param_name.startswith("_"):
                 continue
 
             param_type = hints.get(param_name, str)
@@ -135,11 +138,20 @@ class ToolRegistry:
     def list_tools(self) -> List[str]:
         return list(self._tools.keys())
 
-    def execute(self, name: str, arguments: Dict[str, Any]) -> Any:
+    def execute(self, name: str, arguments: Dict[str, Any], grant: Optional[Grant] = None,
+                perform: Optional[Callable[..., Any]] = None) -> Any:
+        """Run a tool. Needs the single-use Grant the policy gate issued for exactly this call; without one it
+        raises PolicyDenied. `perform` is handed to tools that run further steps of their own."""
         tool = self.get_tool(name)
         if not tool:
             return f"Error: Tool '{name}' not found. Available tools: {', '.join(self._tools.keys())}"
-        return tool.execute(**arguments)
+        extra = {"_perform": perform} if perform is not None and tool.has_steps else {}
+        with require_grant(grant).use(name, arguments) as running:
+            result = tool.execute(**arguments, **extra)
+            failed = (isinstance(result, str) and result.startswith(("Error", "Failed"))) or \
+                (isinstance(result, dict) and result.get("success") is False)
+            running.result(not failed, str(result)[:500] if failed else "")
+            return result
 
 
 # Global default registry

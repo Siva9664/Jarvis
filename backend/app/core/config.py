@@ -12,6 +12,9 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
+from security.auto_approval import AutoApprovalRefused, refuse_if_configured
+from security.pin import PinHashError, require_pin_hash
+
 MIN_SECRET_LENGTH = 32
 SECRET_ENV_VARS = ("JARVIS_CLUSTER_SECRET", "JARVIS_JWT_SECRET")
 
@@ -26,7 +29,7 @@ def _parse_origins(raw: str) -> List[str]:
 
 class BrainConfig(BaseModel):
     # Server network. Bind to loopback unless told otherwise; on machines
-    # JARVIS_HOST is the Tailscale IPv4 so the hub is never exposed on LAN/WAN.
+    # JARVIS_HOST is 'tailscale'. Other addresses need --unsafe-bind (backend/app/core/binding.py).
     host: str = Field(default_factory=lambda: os.getenv("JARVIS_HOST", "127.0.0.1"))
     port: int = Field(default_factory=lambda: int(os.getenv("JARVIS_PORT", "8000")))
 
@@ -40,6 +43,11 @@ class BrainConfig(BaseModel):
     cluster_secret: str
     jwt_secret: str
     token_expiry_hours: int = 72
+    # Client (dashboard / phone) tokens are shorter-lived than agent tokens.
+    client_token_expiry_hours: int = Field(default_factory=lambda: int(os.getenv("JARVIS_CLIENT_TOKEN_HOURS", "12")))
+    # Argon2id hash of the owner's PIN for CONFIRM_PIN approvals (python -m security.pin).
+    # Unset means CONFIRM_PIN actions can never be approved (fail closed).
+    owner_pin_hash: Optional[str] = Field(default_factory=lambda: os.getenv("JARVIS_OWNER_PIN_HASH") or None)
 
     # Storage
     data_dir: Path = Field(default_factory=lambda: Path(os.getenv("JARVIS_DATA_DIR", Path.home() / ".jarvis_central")))
@@ -88,6 +96,11 @@ class BrainConfig(BaseModel):
             secrets[var] = value or ""
         if "*" in _parse_origins(os.getenv("JARVIS_ALLOWED_ORIGINS", "")):
             problems.append("JARVIS_ALLOWED_ORIGINS must not contain '*'")
+        try:
+            require_pin_hash(os.getenv("JARVIS_OWNER_PIN_HASH"), "JARVIS_OWNER_PIN_HASH")
+            refuse_if_configured()
+        except (PinHashError, AutoApprovalRefused) as exc:
+            raise ConfigError(f"Refusing to start JARVIS hub: {exc}") from exc
         if problems:
             raise ConfigError(
                 "Refusing to start JARVIS hub: "

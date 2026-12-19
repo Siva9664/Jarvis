@@ -13,6 +13,7 @@ from backend.app.policy.mapping import (
     operation_for,
 )
 from shared.constants import RiskLevel
+from shared.protocols import DeviceRegistrationRequest
 
 
 def _make_task(task_id: str, device_id: str) -> None:
@@ -20,7 +21,17 @@ def _make_task(task_id: str, device_id: str) -> None:
         ws_module.db.create_task(task_id, "sess-ws-policy", task_id)
 
 
+def _register(device_id: str) -> None:
+    """The hub only accepts agent sockets for registered, non-revoked devices."""
+    if ws_module.db.get_device(device_id) is None:
+        ws_module.db.register_or_update_device(DeviceRegistrationRequest(
+            device_id=device_id, name=device_id, os_name="Linux", os_version="test", arch="x86_64",
+            ip_address="127.0.0.1", cpu_cores=4, ram_total_mb=8192, disk_free_gb=10.0, cluster_secret="x",
+        ))
+
+
 def _agent_url(device_id: str) -> str:
+    _register(device_id)
     return f"/ws/agent?token={create_device_token(device_id, role='agent')}"
 
 
@@ -112,7 +123,7 @@ def test_mappable_challenge_creates_pending_approval():
     assert appr["status"] == "PENDING"
     assert appr["risk_level"] == "CONFIRM"
     assert appr["operation_hash"]
-    assert appr["policy_version"] == "v1.0"
+    assert appr["policy_version"] == "v2.0"
 
 
 def test_blocked_challenge_is_rejected_and_socket_stays_open():

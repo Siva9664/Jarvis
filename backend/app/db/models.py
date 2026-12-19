@@ -3,11 +3,11 @@ Database access layer and CRUD operations for Central Brain.
 """
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from backend.app.db.database import get_db
-from shared.constants import ApprovalStatus, TaskStatus
+from shared.constants import APPROVAL_TTL_SECONDS, ApprovalStatus, TaskStatus
 from shared.protocols import DeviceHeartbeat, DeviceRegistrationRequest
 
 
@@ -23,8 +23,8 @@ class DBManager:
                 INSERT INTO devices (
                     device_id, name, os_name, os_version, arch, ip_address,
                     status, cpu_cores, ram_total_mb, has_gpu, gpu_name, disk_free_gb,
-                    capabilities, last_heartbeat
-                ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    capabilities, last_heartbeat, public_key
+                ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     name = excluded.name,
                     os_name = excluded.os_name,
@@ -38,12 +38,13 @@ class DBManager:
                     gpu_name = excluded.gpu_name,
                     disk_free_gb = excluded.disk_free_gb,
                     capabilities = excluded.capabilities,
-                    last_heartbeat = CURRENT_TIMESTAMP
+                    last_heartbeat = CURRENT_TIMESTAMP,
+                    public_key = COALESCE(devices.public_key, excluded.public_key)
                 """,
                 (
                     req.device_id, req.name, req.os_name, req.os_version, req.arch,
                     req.ip_address, req.cpu_cores, req.ram_total_mb, 1 if req.has_gpu else 0,
-                    req.gpu_name, req.disk_free_gb, json.dumps(req.capabilities)
+                    req.gpu_name, req.disk_free_gb, json.dumps(req.capabilities), req.public_key
                 )
             )
             conn.commit()
@@ -55,7 +56,7 @@ class DBManager:
             conn.execute(
                 """
                 UPDATE devices SET
-                    status = 'online',
+                    status = CASE WHEN status = 'revoked' THEN 'revoked' ELSE 'online' END,
                     disk_free_gb = ?,
                     last_heartbeat = CURRENT_TIMESTAMP
                 WHERE device_id = ?
@@ -100,6 +101,11 @@ class DBManager:
             data = dict(row)
             data["capabilities"] = json.loads(data["capabilities"]) if data.get("capabilities") else []
             return data
+
+    def set_device_status(self, device_id: str, status: str) -> None:
+        with self.db.get_connection() as conn:
+            conn.execute("UPDATE devices SET status = ? WHERE device_id = ?", (status, device_id))
+            conn.commit()
 
     def list_devices(self, online_only: bool = False) -> List[Dict[str, Any]]:
         query = "SELECT * FROM devices"
@@ -149,7 +155,8 @@ class DBManager:
         device_id: Optional[str] = None,
     ):
         result_str = json.dumps(result) if result else None
-        completed_at = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") if status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED) else None
+        status = TaskStatus(status)
+        completed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED) else None
         with self.db.get_connection() as conn:
             conn.execute(
                 """
@@ -215,19 +222,21 @@ class DBManager:
         description: str,
         payload: Dict[str, Any],
         diff: Optional[str] = None,
-        expires_seconds: int = 300,
+        expires_seconds: int = APPROVAL_TTL_SECONDS,
         operation_hash: Optional[str] = None,
         policy_version: Optional[str] = None,
         risk_level: Optional[str] = None,
+        tool_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        expires_at = datetime.utcnow() + timedelta(seconds=expires_seconds)
+        expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=expires_seconds)
         with self.db.get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO approvals (
                     approval_id, task_id, device_id, action_type, description,
-                    payload, diff, status, expires_at, operation_hash, policy_version, risk_level
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
+                    payload, diff, status, expires_at, operation_hash, policy_version,
+                    risk_level, tool_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -241,6 +250,7 @@ class DBManager:
                     operation_hash,
                     policy_version,
                     risk_level,
+                    tool_name,
                 ),
             )
             conn.commit()
@@ -255,9 +265,29 @@ class DBManager:
                     status = ?,
                     resolved_at = CURRENT_TIMESTAMP
                 WHERE approval_id = ? AND status = 'PENDING'
+                  AND expires_at > datetime('now')
                 """,
                 (new_status, approval_id)
             )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def reopen_approval(self, approval_id: str) -> bool:
+        """The device did not take the answer (e.g. a wrong PIN) and still waits for one."""
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE approvals SET status = 'PENDING', resolved_at = NULL WHERE approval_id = ? AND status = ?",
+                (approval_id, ApprovalStatus.APPROVED.value))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def close_approval(self, approval_id: str, approved: bool) -> bool:
+        """The device no longer waits: answered there, cancelled or expired. Keeps an answer given here."""
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE approvals SET status = CASE WHEN ? THEN 'APPROVED' WHEN expires_at <= datetime('now', '+1 second') "
+                "THEN 'EXPIRED' ELSE 'REJECTED' END, resolved_at = CURRENT_TIMESTAMP "
+                "WHERE approval_id = ? AND status = 'PENDING'", (approved, approval_id))
             conn.commit()
             return cursor.rowcount > 0
 
@@ -276,7 +306,8 @@ class DBManager:
 
     def list_pending_approvals(self) -> List[Dict[str, Any]]:
         with self.db.get_connection() as conn:
-            rows = conn.execute("SELECT * FROM approvals WHERE status = 'PENDING' ORDER BY created_at ASC").fetchall()
+            rows = conn.execute("SELECT *, CAST(strftime('%s', expires_at) - strftime('%s', 'now') AS INTEGER) "
+                                "AS expires_in_seconds FROM approvals WHERE status = 'PENDING' AND expires_at > datetime('now') ORDER BY created_at ASC").fetchall()
             res = []
             for r in rows:
                 d = dict(r)

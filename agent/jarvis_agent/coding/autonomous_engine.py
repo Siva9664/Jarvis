@@ -6,15 +6,18 @@ Safely inspects code, creates backups, applies local model corrections, and veri
 import re
 import shutil
 import time
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.jarvis_agent.coding.multi_runner import ExecutionOutcome, UniversalProjectRunner
+from security.gate import no_gate
 from shared.llm.ollama_client import OllamaClient
 
 
 class AutonomousDebuggerEngine:
-    def __init__(self, project_path: str, model: Optional[str] = None):
+    def __init__(self, project_path: str, model: Optional[str] = None, perform: Callable[..., Any] = no_gate):
+        self.perform = perform  # PolicyGate.performer: runs each command and each patch through the policy gate
         self.project_path = Path(project_path).expanduser().resolve()
         self.runner = UniversalProjectRunner(str(self.project_path))
         self.client = OllamaClient(model=model)
@@ -51,6 +54,10 @@ class AutonomousDebuggerEngine:
             shutil.rmtree(self.backup_dir, ignore_errors=True)
             self.backup_dir = None
 
+    def _run(self, command: Optional[str]) -> ExecutionOutcome:
+        return self.perform("run_project_command", {"command": command, "cwd": str(self.project_path)},
+                            lambda: self.runner.run_command(command))
+
     def debug_and_verify(
         self,
         command: Optional[str] = None,
@@ -61,7 +68,7 @@ class AutonomousDebuggerEngine:
         cmd = command or inspection.detected_command
 
         # Initial Run
-        outcome: ExecutionOutcome = self.runner.run_command(cmd)
+        outcome: ExecutionOutcome = self._run(cmd)
         if outcome.success:
             return {
                 "success": True,
@@ -131,8 +138,8 @@ Do not include any conversational explanation.
                 new_code = match.group(1).rstrip() + "\n" if match else reply.strip() + "\n"
 
                 if new_code.strip() and new_code.strip() != original_code.strip():
-                    with open(target_file, "w", encoding="utf-8") as f:
-                        f.write(new_code)
+                    self.perform("write_file", {"file_path": str(target_file), "content": new_code},
+                                 partial(target_file.write_text, new_code, encoding="utf-8"), untrusted=True)
                     applied_fixes.append({
                         "iteration": iteration,
                         "file": str(target_file),
@@ -140,7 +147,7 @@ Do not include any conversational explanation.
                     })
 
                 # Re-run project to test fix
-                outcome = self.runner.run_command(cmd)
+                outcome = self._run(cmd)
 
             # Check final state
             if outcome.success:

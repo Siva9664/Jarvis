@@ -3,13 +3,16 @@ JARVIS Central Brain — Main FastAPI Application.
 Runs on PC-2 (Ubuntu 24.04 / RTX 5070) coordinating distributed agents and interfaces.
 """
 
+import argparse
 import asyncio
+import logging
 import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.app.core.binding import BindError, BindGuard, check_bind
 from backend.app.core.config import ConfigError, get_config
 
 # Validate secrets/CORS before anything touches the DB or opens a socket.
@@ -23,6 +26,7 @@ except ConfigError as exc:
     raise
 
 from backend.app.api.approvals import router as approvals_router  # noqa: E402
+from backend.app.api.auth import router as auth_router  # noqa: E402
 from backend.app.api.chat import router as chat_router  # noqa: E402
 from backend.app.api.devices import router as devices_router  # noqa: E402
 from backend.app.api.memory import router as memory_router  # noqa: E402
@@ -73,6 +77,7 @@ app.add_middleware(
 )
 
 # Include Routers
+app.include_router(auth_router)
 app.include_router(devices_router)
 app.include_router(tasks_router)
 app.include_router(approvals_router)
@@ -90,11 +95,27 @@ def health_check():
     }
 
 
-def run() -> None:
+# Outermost, and also there when somebody starts `uvicorn backend.app.main:app` directly.
+api, app = app, BindGuard(app)
+
+
+def run(argv=None) -> None:
     """Entry point for `python -m backend.app.main` / `jarvis-brain`."""
     import uvicorn
 
-    uvicorn.run(app, host=config.host, port=config.port)
+    parser = argparse.ArgumentParser(prog="jarvis-brain", description="The JARVIS hub. Set JARVIS_HOST to 'tailscale' "
+                                     "to reach it from your other devices.")
+    parser.add_argument("--unsafe-bind", action="store_true", help="allow JARVIS_HOST to be an address outside this "
+                        "computer and Tailscale, such as 0.0.0.0. Anyone on that network can then reach the hub")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    try:
+        host = check_bind(config.host, args.unsafe_bind)
+    except BindError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+    app.unsafe = args.unsafe_bind
+    uvicorn.run(app, host=host, port=config.port)
 
 
 if __name__ == "__main__":

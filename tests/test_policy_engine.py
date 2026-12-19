@@ -20,7 +20,7 @@ def test_read_info_allow():
     assert decision.requires_approval is False
     assert decision.requires_pin is False
     assert decision.risk_level is RiskLevel.SAFE
-    assert decision.policy_version == "v1.0"
+    assert decision.policy_version == "v2.0"
     assert decision.operation_hash == evaluate(_op("read_info")).operation_hash
 
 
@@ -52,16 +52,9 @@ def test_unknown_operation_raises():
         evaluate(_op("nonexistent_op"))
 
 
-def test_pin_stub_fails_closed(monkeypatch):
-    monkeypatch.delenv(pin.DEV_PIN_ENV, raising=False)
-    assert pin.verify_pin("user1", "1234") is False
-    assert pin.verify_pin("user1", "") is False
-
-
-def test_pin_stub_accepts_dev_pin_from_env(monkeypatch):
-    monkeypatch.setenv(pin.DEV_PIN_ENV, "2468")
-    assert pin.verify_pin("user1", "2468") is True
-    assert pin.verify_pin("user1", "1357") is False
+def test_pin_fails_closed_without_configured_hash():
+    assert pin.verify_pin("1234") is False
+    assert pin.verify_pin("") is False
 
 
 def test_home_lock_and_camera_require_pin():
@@ -78,7 +71,7 @@ def test_pin_verifier_is_pluggable():
     original = pin.get_pin_verifier()
     pin.set_pin_verifier(Fixed())
     try:
-        assert pin.verify_pin("user1", "4321") is True
-        assert pin.verify_pin("user1", "0000") is False
+        assert pin.verify_pin("4321") is True
+        assert pin.verify_pin("0000") is False
     finally:
         pin.set_pin_verifier(original)

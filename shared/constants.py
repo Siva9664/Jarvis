@@ -43,6 +43,9 @@ class ApprovalStatus(str, Enum):
     REJECTED = "REJECTED"
     EXPIRED = "EXPIRED"
 
+# An approval nobody gave within this time is refused (seconds).
+APPROVAL_TTL_SECONDS = 120
+
 class EventType(str, Enum):
     STATUS_CHANGE = "STATUS_CHANGE"
     TOOL_CALL = "TOOL_CALL"

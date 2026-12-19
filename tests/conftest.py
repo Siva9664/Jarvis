@@ -26,6 +26,9 @@ def pytest_configure(config):
     os.environ["JARVIS_ALLOWED_ORIGINS"] = TEST_ORIGIN
     # Keep hub DB and dev-CLI memory out of the real home directory.
     os.environ["JARVIS_DATA_DIR"] = _data_dir
+    os.environ["XDG_CACHE_HOME"] = os.path.join(_data_dir, "cache")  # fix worktrees
+    # Deterministic, offline tests: no embedding model (hashing embeddings are used).
+    os.environ["JARVIS_EMBED_MODEL"] = ""
 
 
 def pytest_unconfigure(config):

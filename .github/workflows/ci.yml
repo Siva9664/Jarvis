@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, phase-16-decentralized-foundation]
     paths-ignore:
       - "android/**"  # legacy Compose skeleton, excluded until phase 18
   pull_request:
@@ -46,7 +46,7 @@ jobs:
         run: ruff check .
 
       - name: Pytest
-        run: pytest -q
+        run: pytest -q -rs --durations=10  # -rs: say which tests were skipped, and why
 
       - name: Brain starts with secrets set
         run: |

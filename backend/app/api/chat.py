@@ -1,41 +1,57 @@
 """
-Chat & Conversational Intelligence REST API router.
+Chat REST API on the optional hub, served by the shared IntelligenceEngine.
+
+The hub has no device tools here: actions on devices go through /api/tasks,
+where policy, scopes and approvals apply. Conversation history is kept per
+conversation_id; relevant memories come from the hub's hybrid memory store.
 """
 
+import uuid
 from typing import Any, Dict
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from backend.app.core.auth import require_client
 from backend.app.db.models import DBManager
+from backend.app.memory.semantic_store import get_semantic_store
 from backend.app.models.model_manager import get_model_manager
+from intelligence.core import IntelligenceEngine
 from shared.protocols import ChatRequest
 
-router = APIRouter(prefix="/api/chat", tags=["chat"])
-model_mgr = get_model_manager()
+router = APIRouter(prefix="/api/chat", tags=["chat"], dependencies=[Depends(require_client)])
 db = DBManager()
+
+_engine = None
+
+
+def _device_context() -> str:
+    devices = db.list_devices()
+    if not devices:
+        return "No other devices are registered with this hub."
+    parts = [f"{d['name']} ({d['os_name']}, {d['status']}{', GPU ' + d['gpu_name'] if d.get('gpu_name') else ''})"
+             for d in devices if d.get("status") != "revoked"]
+    return "The user's devices: " + "; ".join(parts) + ". Device actions are run as tasks with the user's approval."
+
+
+def get_engine() -> IntelligenceEngine:
+    global _engine
+    if _engine is None:
+        # Same runtime as every device: one model-selection, history and engine path.
+        _engine = get_model_manager().runtime.engine(memory=get_semantic_store().store)
+    return _engine
+
 
 @router.post("")
 def handle_chat(req: ChatRequest) -> Dict[str, Any]:
-    # Retrieve user facts
-    facts = db.list_facts()
-    facts_str = "\n".join([f"- {f['key']}: {f['value']}" for f in facts]) if facts else "None"
-
-    system_prompt = f"""You are JARVIS, a distributed personal AI operating system coordinator.
-You control PC-1 (EndeavourOS / Wayland), PC-2 (Ubuntu / RTX 5070), and Android mobile.
-USER PREFERENCES & KNOWLEDGE:
-{facts_str}
-
-Respond helpfully, concisely, and intelligently.
-"""
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": req.message},
-    ]
-
-    resp = model_mgr.chat_complete(messages=messages)
-    content = resp.get("message", {}).get("content", "Error communicating with local model.")
+    engine = get_engine()
+    engine.device_context = _device_context()
+    conversation_id = req.conversation_id or f"conv-{uuid.uuid4().hex[:12]}"
+    result = engine.respond(conversation_id, req.message)
     return {
-        "reply": content,
-        "model": model_mgr.config.default_model,
-        "conversation_id": req.conversation_id,
+        "reply": result.content,
+        "ok": result.ok,
+        "error": result.error,
+        "model": result.model,
+        "backend": result.backend,
+        "conversation_id": conversation_id,
     }

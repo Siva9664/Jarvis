@@ -24,6 +24,10 @@ class TestCentralBrain(unittest.TestCase):
         cls.manager = DBManager()
         cls.manager.db = cls.db
         cls.client = TestClient(app)
+        token = cls.client.post(
+            "/api/auth/client-token", json={"cluster_secret": get_config().cluster_secret, "client_name": "test"}
+        ).json()["token"]
+        cls.client.headers["Authorization"] = f"Bearer {token}"
 
     @classmethod
     def tearDownClass(cls):
