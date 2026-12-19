@@ -16,6 +16,7 @@ from agent.jarvis_agent.node import JarvisNode
 from intelligence.inference.base import ChatResult
 from intelligence.runtime import IntelligenceRuntime
 from mesh import MeshError
+from security.identity import DeviceIdentity
 from security.scopes import Scope
 from shared.protocols import TaskStep
 from tests.test_intelligence import FakeBackend
@@ -119,6 +120,32 @@ def test_phone_fixes_a_project_on_the_gpu_pc_with_its_model(tmp_path):
             assert gpu.runtime.usable_models()["ollama:qwen3:4b"]["tokens_per_second"] == 50.0  # now measured
         finally:
             for n in (phone, gpu, laptop):
+                await n.stop()
+    run(scenario(), timeout=60)
+
+
+def test_a_model_that_already_fills_the_memory_of_the_gpu_pc_is_still_used(tmp_path, monkeypatch):
+    """The GPU PC was restarted, or another program loaded the model: nothing is known about its last use."""
+    monkeypatch.setattr("intelligence.hardware.detect", lambda: hw(ram_free=2686))
+
+    async def scenario():
+        folder = project(tmp_path)
+        phone = node(tmp_path, "phone", ["qwen3:0.6b"])
+        gpu = node(tmp_path, "gpu-pc", ["qwen3:4b"], [code(FIXED)])
+        gpu.live_status = gpu.mesh.live_status = lambda: JarvisNode.live_status(gpu)
+        for n in (phone, gpu):
+            await n.start()
+        gpu.add_project(str(folder))
+        await pair(phone, gpu)
+        try:
+            gpu.backend.loaded_models = lambda: []
+            refused, _ = await ask(phone, "fix the failing tests in app-a")
+            assert refused.state == "failed" and "2686 MB free" in refused.reply and gpu.backend.calls == []
+            gpu.backend.loaded_models = lambda: ["qwen3:4b"]  # seen at once, without waiting for the next advert
+            done, _ = await ask(phone, "fix the failing tests in app-a")
+            assert done.state == "done", done.reply
+        finally:
+            for n in (phone, gpu):
                 await n.stop()
     run(scenario(), timeout=60)
 
@@ -326,6 +353,23 @@ def test_memory_is_searched_honestly_and_projects_that_moved_are_forgotten(tmp_p
             await phone.stop()
             await gpu.stop()
     run(scenario())
+
+
+def test_adverts_in_quick_succession_leave_the_newest_projects(tmp_path, monkeypatch):
+    phone, peer = node(tmp_path, "phone", ["qwen3:0.6b"]), DeviceIdentity.generate("gpu-pc")
+    phone.trust.add(peer.public, {Scope.STATUS})
+    waiting = []
+
+    class Loop:
+        def run_in_executor(self, _pool, work, *args):
+            waiting.append((work, args))
+
+    monkeypatch.setattr(asyncio, "get_running_loop", Loop)
+    phone._on_advert(peer.device_id, {"projects": []})
+    phone._on_advert(peer.device_id, {"projects": ["app-a"]})
+    for work, args in reversed(waiting):  # the threads may finish in any order
+        work(*args)
+    assert phone.remembered_capabilities(peer.device_id)["projects"] == ["app-a"]
 
 
 def test_control_api_returns_runs_and_needs_the_token(tmp_path):

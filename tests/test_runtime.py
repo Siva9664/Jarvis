@@ -62,6 +62,40 @@ def test_low_memory_now_steps_down(tmp):
     assert chat_route(rt)[0] == "qwen3.5:2b"  # 0.7 x 3000 MB cannot hold the 4B model right now
 
 
+def test_a_restart_keeps_the_model_that_is_still_loaded(tmp):
+    """Low free memory is then the sign that the model is there, not that it does not fit."""
+    ollama = FakeBackend(name="ollama", models=["qwen3:4b", "qwen3.5:2b"])
+    ollama.loaded_models = lambda: ["qwen3:4b"]
+    rt = IntelligenceRuntime(tmp, hardware=hw(ram_free=3000), backends={"ollama": ollama, "gguf": FakeBackend()})
+    assert chat_route(rt)[0] == "qwen3:4b"
+    assert rt.loaded_models() == {"ollama": ["qwen3:4b"]}  # a backend that cannot tell is left out
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ({"models": [{"name": "qwen3:4b", "size": 5113412320}]}, ["qwen3:4b"]), ({"models": []}, []),
+    ({"models": None}, []), ([], None), (None, None)])
+def test_ollama_says_which_models_are_loaded(monkeypatch, answer, expected):
+    import requests
+
+    from intelligence.inference.ollama import OllamaBackend
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return answer
+
+    def get(url, timeout):
+        assert url.endswith("/api/ps")
+        if answer is None:
+            raise requests.ConnectionError("not running")
+        return Reply()
+
+    monkeypatch.setattr(requests, "get", get)
+    assert OllamaBackend("http://ollama.invalid").loaded_models() == expected
+
+
 def test_switch_and_rollback_change_the_live_route(tmp):
     rt, ollama = runtime(tmp, hw(), ["qwen3:4b", "jarvis-tuned"])
     rt.switch_model("qwen3:4b")

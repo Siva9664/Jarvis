@@ -226,11 +226,15 @@ class Assistant:
         def number(value: Any) -> Optional[float]:
             return float(value) if isinstance(value, (int, float)) and value >= 0 else None
 
+        backend, _, name = model.partition(":")
+        in_memory = live.get("loaded_models")  # {backend: [model, ...]}
+        in_memory = in_memory.get(backend) if isinstance(in_memory, dict) else None
         return ModelOption(device_id, model, free_ram_mb=int(number(live.get("ram_available_mb")) or 0),
                            gpu_mb=int(number((caps.get("gpu") or {}).get("memory_mb")) or 0),
                            ram_mb=int(number(stats.get("ram_mb")) or 0) or None,
                            tokens_per_second=number(stats.get("tokens_per_second")),
-                           idle_seconds=number(stats.get("idle_seconds")), **fields)
+                           idle_seconds=number(stats.get("idle_seconds")),
+                           loaded=name in in_memory if isinstance(in_memory, list) else None, **fields)
 
     async def model_options(self, offers: List[Offer]) -> List[ModelOption]:
         options: List[ModelOption] = []

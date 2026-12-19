@@ -46,6 +46,14 @@ class OllamaBackend(InferenceBackend):
         except (requests.RequestException, ValueError):
             return []
 
+    def loaded_models(self) -> Optional[List[str]]:
+        try:
+            resp = requests.get(f"{self.base_url}/api/ps", timeout=3)
+            resp.raise_for_status()
+            return [m["name"] for m in resp.json().get("models") or [] if m.get("name")]
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
+            return None
+
     def model_info(self, model: str) -> Dict[str, Any]:
         """Size on disk and details, from /api/tags (no model load)."""
         try:
