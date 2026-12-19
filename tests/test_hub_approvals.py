@@ -21,6 +21,7 @@ from security.audit import AuditLog
 from security.gate import PolicyGate
 from security.identity import DeviceIdentity
 from security.pin import HashedPinVerifier, hash_pin
+from tests.pins import shows_pin
 
 PIN = "2468"
 
@@ -133,7 +134,7 @@ def test_the_device_checks_the_pin_itself_and_a_wrong_one_leaves_the_request_ope
             agent.gate.pin_verifier = HashedPinVerifier(hash_pin(PIN))
             assert (await resolve(owner, asked, approved=True, pin=PIN)).status_code == 200
             assert await finished(owner, task) == "COMPLETED" and not (tmp_path / "old").exists()
-            assert PIN not in json.dumps(agent.gate.audit.entries(task_id=task))
+            assert not shows_pin(agent.gate.audit.entries(task_id=task), PIN)
     run(scenario())
 
 
