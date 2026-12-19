@@ -4,9 +4,9 @@ Memory kinds: episodic (what happened), semantic (facts), procedural (how-to),
 preference, project, knowledge (ingested document chunks).
 
 Every record keeps provenance (source, origin device, confidence), a version
-counter and a correction history. Deletion writes a tombstone so it can be
-propagated to other devices. Only records with sync_scope="shared" are ever
-exported for sync; everything is private by default.
+counter and a correction history. Deletion erases the text and leaves a
+tombstone for the other devices. Only memories with share_scope
+"trusted_devices" ever leave this device; the default is "local_only".
 """
 
 from __future__ import annotations
@@ -20,9 +20,10 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from intelligence.memory.embedder import Embedder, HashingEmbedder, normalise
+from intelligence.memory.events import LOCAL_ONLY, SHARE_SCOPES, TRUSTED_DEVICES, EventLog
 from intelligence.memory.scrub import scrub_secrets
 
 try:  # optional acceleration
@@ -43,7 +44,7 @@ CREATE TABLE IF NOT EXISTS memories (
     source TEXT NOT NULL,
     provenance TEXT NOT NULL DEFAULT '{}',
     confidence REAL NOT NULL DEFAULT 1.0,
-    sync_scope TEXT NOT NULL DEFAULT 'private',
+    share_scope TEXT NOT NULL DEFAULT 'local_only',
     origin_device TEXT,
     version INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
@@ -75,7 +76,7 @@ class MemoryRecord:
     key: Optional[str] = None
     provenance: Dict[str, Any] = field(default_factory=dict)
     confidence: float = 1.0
-    sync_scope: str = "private"
+    share_scope: str = LOCAL_ONLY
     origin_device: Optional[str] = None
     version: int = 1
     created_at: float = 0.0
@@ -83,13 +84,10 @@ class MemoryRecord:
     deleted_at: Optional[float] = None
     score: float = 0.0
 
-    def to_sync_dict(self) -> Dict[str, Any]:
-        return {
-            "id": self.id, "kind": self.kind, "key": self.key, "content": self.content, "source": self.source,
-            "provenance": self.provenance, "confidence": self.confidence, "origin_device": self.origin_device,
-            "version": self.version, "created_at": self.created_at, "updated_at": self.updated_at,
-            "deleted_at": self.deleted_at,
-        }
+
+def shared_id(key: str) -> str:
+    """Two devices that learn the same named fact separately mean the same memory."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"jarvis:memory:{key}").hex
 
 
 def _pack(vec: List[float]) -> bytes:
@@ -116,9 +114,15 @@ class HybridMemoryStore:
         with closing(self._conn()) as conn, conn:
             conn.executescript(_SCHEMA)
             have = {r["name"] for r in conn.execute("PRAGMA table_info(memories)")}
+            if "share_scope" not in have:
+                conn.execute("ALTER TABLE memories RENAME COLUMN sync_scope TO share_scope")
+                conn.execute("UPDATE memories SET share_scope = CASE share_scope WHEN 'shared' THEN ? ELSE ? END",
+                             (TRUSTED_DEVICES, LOCAL_ONLY))
             for column, sql_type in (("applied_at", "REAL"), ("applied_from", "TEXT")):  # older databases
                 if column not in have:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {column} {sql_type}")
+            self.events = EventLog(conn, device_id)
+            self._log_existing(conn)
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -141,15 +145,15 @@ class HybridMemoryStore:
         key: Optional[str] = None,
         provenance: Optional[Dict[str, Any]] = None,
         confidence: float = 1.0,
-        sync_scope: str = "private",
+        share_scope: str = LOCAL_ONLY,
         mem_id: Optional[str] = None,
     ) -> str:
         """Store a memory (secrets scrubbed). Exact duplicates return the existing id;
         a known `key` or an existing `mem_id` is treated as a correction of that memory."""
         if kind not in KINDS:
             raise ValueError(f"unknown memory kind '{kind}'")
-        if sync_scope not in ("private", "shared"):
-            raise ValueError("sync_scope must be 'private' or 'shared'")
+        if share_scope not in SHARE_SCOPES:
+            raise ValueError(f"share_scope must be one of {', '.join(SHARE_SCOPES)}")
         clean = scrub_secrets(content).strip()
         if not clean:
             raise ValueError("empty memory")
@@ -164,26 +168,26 @@ class HybridMemoryStore:
                 existing = self.get_by_key(key)
                 if existing:
                     self.correct(existing.id, clean, reason=f"update via key from {source}")
-                    return existing.id
+                    return self._shared_too(existing, share_scope)
             with closing(self._conn()) as conn:
                 dup = conn.execute(
-                    "SELECT id FROM memories WHERE norm = ? AND kind = ? AND deleted_at IS NULL", (norm, kind)
+                    "SELECT * FROM memories WHERE norm = ? AND kind = ? AND deleted_at IS NULL", (norm, kind)
                 ).fetchone()
             if dup and not mem_id:
-                return dup["id"]
-            mem_id = mem_id or uuid.uuid4().hex
+                return self._shared_too(self._record(dup), share_scope)
+            if not mem_id:
+                mem_id = shared_id(key) if key and share_scope == TRUSTED_DEVICES else uuid.uuid4().hex
             now = time.time()
-            blob, model = self._embed(clean)
             with closing(self._conn()) as conn, conn:
-                conn.execute(
-                    """INSERT INTO memories (id, kind, key, content, norm, source, provenance, confidence, sync_scope,
-                       origin_device, created_at, updated_at, embedding, embed_model)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (mem_id, kind, key, clean, norm, source, json.dumps(provenance or {}), confidence, sync_scope,
-                     self.device_id, now, now, blob, model),
-                )
-                conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (mem_id, clean))
+                self._write(conn, dict(id=mem_id, kind=kind, key=key, content=clean, source=source,
+                                       provenance=provenance or {}, confidence=confidence, share_scope=share_scope,
+                                       origin_device=self.device_id, created_at=now, updated_at=now))
+                self._log(conn, mem_id)
             return mem_id
+
+    def _shared_too(self, rec: MemoryRecord, scope: str) -> str:
+        """Known already. If the owner now wants to share it, do that; asking for less does not stop sharing."""
+        return self.set_share_scope(rec.id, scope) if scope == TRUSTED_DEVICES else rec.id
 
     def correct(self, mem_id: str, new_content: str, reason: str = "user correction") -> bool:
         clean = scrub_secrets(new_content).strip()
@@ -207,19 +211,25 @@ class HybridMemoryStore:
                 )
                 conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
                 conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (mem_id, clean))
+                self._log(conn, mem_id)
             return True
 
     def delete(self, mem_id: str) -> bool:
-        """Tombstone: content and vectors are erased; the id + time remain for sync."""
+        """Forget: the text is erased here and, if it was shared, on the other devices once they connect."""
         with self._lock, closing(self._conn()) as conn, conn:
-            cur = conn.execute(
-                """UPDATE memories SET content = '', norm = '', embedding = NULL, deleted_at = ?, updated_at = ?,
-                   version = version + 1, applied_from = NULL WHERE id = ? AND deleted_at IS NULL""",
-                (time.time(), time.time(), mem_id),
-            )
-            conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
-            conn.execute("DELETE FROM memory_history WHERE memory_id = ?", (mem_id,))
-            return cur.rowcount > 0
+            return self._forget(conn, mem_id)
+
+    def _forget(self, conn: sqlite3.Connection, mem_id: str) -> bool:
+        cur = conn.execute(
+            """UPDATE memories SET content = '', norm = '', embedding = NULL, provenance = '{}', deleted_at = ?,
+               updated_at = ?, version = version + 1, applied_from = NULL WHERE id = ? AND deleted_at IS NULL""",
+            (time.time(), time.time(), mem_id),
+        )
+        conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
+        conn.execute("DELETE FROM memory_history WHERE memory_id = ?", (mem_id,))
+        if cur.rowcount:
+            self._log(conn, mem_id, "forget")
+        return cur.rowcount > 0
 
     def purge(self, retention_days: Dict[str, float]) -> int:
         """Retention policy, e.g. {"episodic": 90}: delete (tombstone) older records of those kinds."""
@@ -239,7 +249,7 @@ class HybridMemoryStore:
         return MemoryRecord(
             id=row["id"], kind=row["kind"], content=row["content"], source=row["source"], key=row["key"],
             provenance=json.loads(row["provenance"] or "{}"), confidence=row["confidence"],
-            sync_scope=row["sync_scope"], origin_device=row["origin_device"], version=row["version"],
+            share_scope=row["share_scope"], origin_device=row["origin_device"], version=row["version"],
             created_at=row["created_at"], updated_at=row["updated_at"], deleted_at=row["deleted_at"], score=score,
         )
 
@@ -342,87 +352,156 @@ class HybridMemoryStore:
             n += 1
         return n
 
-    # --- sync ---------------------------------------------------------------
-    def export_changes(self, since: float = 0.0, to_device: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Shared records (and their tombstones) changed or received after `since`. Private records never leave.
+    # --- sharing and sync (rules: intelligence/memory/events.py) -----------------
+    def _payload(self, row: Any) -> Dict[str, Any]:
+        """What other devices get to see. Provenance can quote other memories, so only harmless fields of it leave."""
+        prov = json.loads(row["provenance"] or "{}")
+        return {"content": row["content"], "kind": row["kind"], "key": row["key"], "source": row["source"],
+                "confidence": row["confidence"], "created_at": row["created_at"],
+                "provenance": {k: prov[k] for k in ("source", "external", "validated_at") if k in prov}}
 
-        Received counts too: a record that reached us late from device B must still go on to device C.
-        What `to_device` itself sent us, unchanged since, is not echoed back to it."""
+    def _log(self, conn: sqlite3.Connection, mem_id: str, op: str = "set") -> None:
+        row = conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+        self.events.record(conn, mem_id, op, row["share_scope"], self._payload(row) if op == "set" else None)
+
+    def _log_existing(self, conn: sqlite3.Connection) -> None:
+        """Shared memories from before there was a log."""
+        for row in conn.execute("SELECT * FROM memories WHERE share_scope = ? AND id NOT IN "
+                                "(SELECT memory_id FROM memory_events)", (TRUSTED_DEVICES,)).fetchall():
+            self._log(conn, row["id"], "forget" if row["deleted_at"] else "set")
+
+    def set_share_scope(self, mem_id: str, scope: str) -> Optional[str]:
+        """Share a memory with the owner's other devices, or stop doing so. Returns its id, which can change.
+
+        No longer sharing it removes it from the other devices; this device keeps its own copy."""
+        if scope not in SHARE_SCOPES:
+            raise ValueError(f"share_scope must be one of {', '.join(SHARE_SCOPES)}")
+        with self._lock:
+            rec = self.get(mem_id)
+            if rec is None or rec.share_scope == scope:
+                return rec.id if rec else None
+            if scope == LOCAL_ONLY:
+                new_id = uuid.uuid4().hex  # the old one is now forgotten everywhere
+            else:
+                new_id = shared_id(rec.key) if rec.key else mem_id
+            history = self.history(mem_id)
+            with closing(self._conn()) as conn, conn:
+                if new_id != mem_id:
+                    self._forget(conn, mem_id)
+                self._write(conn, dict(id=new_id, kind=rec.kind, key=rec.key, content=rec.content, source=rec.source,
+                                       provenance=rec.provenance, confidence=rec.confidence, share_scope=scope,
+                                       origin_device=rec.origin_device, version=rec.version + 1,
+                                       created_at=rec.created_at, updated_at=time.time()))
+                self._log(conn, new_id)
+                if new_id != mem_id:
+                    conn.executemany("INSERT INTO memory_history VALUES (?, ?, ?, ?)",
+                                     [(new_id, h["old_content"], h["reason"], h["changed_at"]) for h in history])
+            return new_id
+
+    def _write(self, conn: sqlite3.Connection, row: Dict[str, Any]) -> None:
+        """Put a complete record in place of whatever this device has under that id."""
+        blob, model = self._embed(row["content"])
+        row = {"deleted_at": None, "applied_from": None, "applied_at": None, **row, "norm": normalise(row["content"]),
+               "provenance": json.dumps(row["provenance"]), "embedding": blob, "embed_model": model}
+        conn.execute(f"INSERT OR REPLACE INTO memories ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                     list(row.values()))
+        conn.execute("DELETE FROM memories_fts WHERE id = ?", (row["id"],))
+        conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (row["id"], row["content"]))
+
+    def have(self) -> Dict[str, List[int]]:
         with closing(self._conn()) as conn:
-            rows = conn.execute(
-                "SELECT * FROM memories WHERE sync_scope = 'shared' AND MAX(updated_at, COALESCE(applied_at, 0)) > ? "
-                "AND (applied_from IS NULL OR applied_from != ?) ORDER BY updated_at", (since, to_device or "")
-            ).fetchall()
-        return [self._record(r).to_sync_dict() for r in rows]
+            return self.events.have(conn)
 
-    def apply_changes(self, records: List[Dict[str, Any]], from_device: str) -> Dict[str, int]:
-        """Merge a peer's changes. Last writer wins on (updated_at, version); tombstones propagate.
+    def missing_events(self, have: Any) -> "tuple[List[Dict[str, Any]], bool]":
+        """(changes another device lacks, whether there are more). `local_only` memories are never among them."""
+        with closing(self._conn()) as conn:
+            return self.events.missing(conn, have)
 
-        Incoming content is scrubbed again: a peer is trusted, its data is still checked.
-        """
-        stats = {"applied": 0, "skipped": 0, "deleted": 0}
-        for rec in records:
-            try:
-                mem_id = str(rec["id"])
-                incoming_ts = float(rec["updated_at"])
-                incoming_version = int(rec.get("version", 1))
-            except (KeyError, TypeError, ValueError):
-                stats["skipped"] += 1
-                continue
-            local = self.get(mem_id, include_deleted=True)
-            # Content is the last tie-breaker, so two devices always settle on the same winner.
-            if local and (local.updated_at, local.version, local.content) >= (
-                    incoming_ts, incoming_version, str(rec.get("content") or "")):
-                stats["skipped"] += 1
-                continue
-            with self._lock:
-                if rec.get("deleted_at"):
-                    if local:
-                        self.delete(mem_id)
-                    with closing(self._conn()) as conn, conn:
-                        conn.execute(
-                            """INSERT INTO memories (id, kind, content, norm, source, sync_scope, origin_device,
-                               version, created_at, updated_at, deleted_at, applied_at, applied_from)
-                               VALUES (?, ?, '', '', ?, 'shared', ?, ?, ?, ?, ?, ?, ?)
-                               ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at,
-                               updated_at = excluded.updated_at, version = excluded.version,
-                               applied_at = excluded.applied_at, applied_from = excluded.applied_from""",
-                            (mem_id, rec.get("kind", "semantic"), rec.get("source", "sync"), from_device,
-                             incoming_version, float(rec.get("created_at", incoming_ts)), incoming_ts,
-                             float(rec["deleted_at"]), time.time(), from_device),
-                        )
-                    stats["deleted"] += 1
-                    continue
-                kind = rec.get("kind", "semantic")
-                if kind not in KINDS:
-                    stats["skipped"] += 1
-                    continue
-                clean = scrub_secrets(str(rec.get("content", ""))).strip()
-                if not clean:
-                    stats["skipped"] += 1
-                    continue
-                blob, model = self._embed(clean)
-                prov = dict(rec.get("provenance") or {}, synced_from=from_device)
-                with closing(self._conn()) as conn, conn:
-                    if local and not local.deleted_at and local.content != clean:
-                        conn.execute("INSERT INTO memory_history VALUES (?, ?, ?, ?)",
-                                     (mem_id, local.content, f"replaced by a newer edit on {from_device}", time.time()))
-                    conn.execute(
-                        """INSERT INTO memories (id, kind, key, content, norm, source, provenance, confidence,
-                           sync_scope, origin_device, version, created_at, updated_at, embedding, embed_model, applied_at,
-                           applied_from)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?, ?, ?)
-                           ON CONFLICT(id) DO UPDATE SET content = excluded.content, norm = excluded.norm,
-                           key = excluded.key, provenance = excluded.provenance, confidence = excluded.confidence,
-                           version = excluded.version, updated_at = excluded.updated_at,
-                           embedding = excluded.embedding, embed_model = excluded.embed_model, deleted_at = NULL,
-                           applied_at = excluded.applied_at, applied_from = excluded.applied_from""",
-                        (mem_id, kind, rec.get("key"), clean, normalise(clean), rec.get("source", "sync"),
-                         json.dumps(prov), float(rec.get("confidence", 1.0)), rec.get("origin_device") or from_device,
-                         incoming_version, float(rec.get("created_at", incoming_ts)), incoming_ts, blob, model,
-                         time.time(), from_device),
-                    )
-                    conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
-                    conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (mem_id, clean))
-                stats["applied"] += 1
+    def apply_events(self, events: List[Any], from_device: str,
+                     refuse: Callable[[Dict[str, Any]], bool] = lambda data: False) -> Dict[str, int]:
+        """Merge another device's changes. `refuse` looks at each text before it is stored."""
+        stats = {"new": 0, "known": 0, "refused": 0, "invalid": 0}
+
+        def unwanted(data: Dict[str, Any]) -> bool:
+            return data.get("kind") not in KINDS or scrub_secrets(data["content"]) != data["content"] or refuse(data)
+
+        with self._lock, closing(self._conn()) as conn, conn:
+            touched = []
+            for event in events:
+                mem_id, outcome = self.events.receive(conn, event, unwanted)
+                stats[outcome] += 1
+                if mem_id and mem_id not in touched:
+                    touched.append(mem_id)
+            for mem_id in touched:
+                self._show(conn, mem_id, from_device)
         return stats
+
+    def _show(self, conn: sqlite3.Connection, mem_id: str, from_device: str) -> None:
+        """Make the stored memory what its events say."""
+        state = self.events.state(conn, mem_id)
+        old = conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+        if old is not None and old["share_scope"] == LOCAL_ONLY and not old["deleted_at"]:
+            return  # another device cannot change or remove what was never shared
+        if state.shown is None:
+            if state.live or not state.heads:
+                return  # its text is still on the way
+            now = time.time()
+            conn.execute("INSERT INTO memories (id, kind, content, norm, source, share_scope, created_at, updated_at, "
+                         "deleted_at, applied_from) VALUES (?, 'semantic', '', '', 'sync', ?, ?, ?, ?, ?) "
+                         "ON CONFLICT(id) DO UPDATE SET content = '', norm = '', embedding = NULL, provenance = '{}', "
+                         "deleted_at = COALESCE(deleted_at, excluded.deleted_at), updated_at = excluded.updated_at",
+                         (mem_id, TRUSTED_DEVICES, now, now, now, from_device))
+            conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
+            conn.execute("DELETE FROM memory_history WHERE memory_id = ?", (mem_id,))
+            return
+        data = json.loads(state.shown["data"])
+        content = data["content"].strip()
+        if old is not None and not old["deleted_at"]:
+            if old["content"] == content:
+                return
+            conn.execute("INSERT INTO memory_history VALUES (?, ?, ?, ?)",
+                         (mem_id, old["content"], f"changed on {state.shown['device']}", time.time()))
+        prov, now = data.get("provenance"), time.time()
+        created, confidence = data.get("created_at"), data.get("confidence")
+        self._write(conn, dict(
+            id=mem_id, kind=data["kind"], key=str(data["key"]) if data.get("key") else None, content=content,
+            source=str(data.get("source") or "sync"),
+            provenance={**(prov if isinstance(prov, dict) else {}), "synced_from": from_device},
+            confidence=float(confidence) if isinstance(confidence, (int, float)) else 1.0,
+            share_scope=TRUSTED_DEVICES, origin_device=state.shown["device"],
+            version=(old["version"] if old is not None else 0) + 1,
+            created_at=float(created) if isinstance(created, (int, float)) else now,
+            updated_at=int(state.shown["hlc"].split("-")[0]) / 1000, applied_at=now, applied_from=from_device))
+
+    def conflicts(self) -> List[Dict[str, Any]]:
+        """Memories that were changed on two devices without either knowing of the other change."""
+        out = []
+        with closing(self._conn()) as conn:
+            ids = [r[0] for r in conn.execute("SELECT memory_id FROM memory_events WHERE data IS NOT NULL "
+                                              "GROUP BY memory_id HAVING COUNT(*) > 1")]
+            for mem_id in ids:
+                state = self.events.state(conn, mem_id)
+                if not state.conflict:
+                    continue
+                versions: Dict[str, Dict[str, Any]] = {}
+                for r in state.live:
+                    if r["data"]:
+                        data = json.loads(r["data"])
+                        versions.setdefault(data["content"].strip(), {
+                            "content": data["content"].strip(), "device": r["device"], "shown": r is state.shown,
+                            "changed_at": int(r["hlc"].split("-")[0]) / 1000})
+                out.append({"memory_id": mem_id, "versions": list(versions.values())})
+        return out
+
+    def resolve(self, mem_id: str, content: str) -> bool:
+        """The owner decided what is right. Counts as an edit made with knowledge of every version."""
+        clean = scrub_secrets(content).strip()
+        with self._lock:
+            rec = self.get(mem_id)
+            if rec is None or not clean:
+                return False
+            if clean != rec.content:
+                return self.correct(mem_id, clean, reason="conflict resolved")
+            with closing(self._conn()) as conn, conn:
+                self._log(conn, mem_id)
+            return True

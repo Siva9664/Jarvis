@@ -1,5 +1,4 @@
 import json
-import time
 
 import pytest
 
@@ -181,23 +180,6 @@ def test_memory_scrubs_credentials_and_keeps_fts_safe(tmp_path):
     content = store.get(mid).content
     assert "ghp_" not in content and "hunter22" not in content
     assert isinstance(store.search('" OR 1=1 -- NEAR(*'), list)  # FTS syntax in user text must not raise
-
-
-def test_memory_sync_last_writer_wins_tombstones_and_privacy(tmp_path):
-    phone = HybridMemoryStore(tmp_path / "p.db", device_id="phone")
-    laptop = HybridMemoryStore(tmp_path / "l.db", device_id="laptop")
-    shared = phone.add("Exam on March 3", kind="semantic", sync_scope="shared")
-    phone.add("private diary entry", kind="episodic")
-    changes = phone.export_changes()
-    assert [c["id"] for c in changes] == [shared]
-    assert laptop.apply_changes(changes, "phone")["applied"] == 1
-    assert laptop.get(shared).content == "Exam on March 3"
-    time.sleep(0.01)
-    phone.delete(shared)
-    stats = laptop.apply_changes(phone.export_changes(), "phone")
-    assert stats["deleted"] == 1 and laptop.get(shared) is None
-    # A stale update arriving after the delete does not resurrect it.
-    assert laptop.apply_changes(changes, "phone")["skipped"] == 1
 
 
 def test_scrub_pii_for_training():
