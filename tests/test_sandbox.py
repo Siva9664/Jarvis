@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import psutil
 import pytest
@@ -136,15 +137,41 @@ def test_network_is_off_for_tests_unless_the_owner_allows_it(project):
 
 # --- limits -------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("systemd", [True, False])
-def test_memory_is_limited(project, monkeypatch, systemd):
-    if systemd and not sandbox._scopes():
-        pytest.skip("systemd can't limit commands for this user here")
-    monkeypatch.setattr(sandbox, "_scopes", lambda: systemd)
-    grab = f"{sys.executable} -c \"x = bytearray(600 * 2**20); print('got it')\""
-    code, out, _ = run(grab, project, rules=Rules(memory_mb=200))
+GRAB = f"{sys.executable} -c \"x = bytearray(600 * 2**20); print('got it')\""
+needs_systemd = pytest.mark.skipif(not sandbox._scopes(), reason="systemd can't limit commands for this user here")
+
+
+def test_memory_of_each_process_is_limited_without_systemd(project, monkeypatch):
+    monkeypatch.setattr(sandbox, "_scopes", lambda: False)
+    code, out, _ = run(GRAB, project, rules=Rules(memory_mb=200))
     assert code != 0 and "got it" not in out
-    assert "got it" in run(grab, project, rules=Rules(memory_mb=1500))[1]
+    assert "got it" in run(GRAB, project, rules=Rules(memory_mb=1500))[1]
+
+
+@needs_systemd
+def test_systemd_limits_memory_and_processes_of_the_whole_command(project):
+    box = prepare("sleep 30", project, rules=Rules(memory_mb=200))
+    proc = subprocess.Popen(box.argv, cwd=box.cwd, env=box.env, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while ".scope" not in (group := Path(f"/proc/{proc.pid}/cgroup").read_text().strip().split("::")[-1]) \
+                or "run-" not in group:
+            assert time.monotonic() < deadline, group
+            time.sleep(0.02)
+        limits = Path("/sys/fs/cgroup" + group)
+        assert int((limits / "memory.max").read_text()) == 200 * 2**20
+        assert int((limits / "memory.swap.max").read_text()) == 0
+        assert int((limits / "pids.max").read_text()) == sandbox.MAX_PROCESSES
+    finally:
+        kill_tree(proc.pid)
+        proc.wait()
+
+
+@needs_systemd
+@pytest.mark.skipif(not os.environ.get("CI"), reason="makes the kernel kill a program, which alarms the user of a desktop")
+def test_going_over_the_memory_limit_ends_the_command(project):
+    code, out, _ = run(GRAB, project, rules=Rules(memory_mb=200))
+    assert code != 0 and "got it" not in out
 
 
 def test_cpu_time_is_limited(project, monkeypatch):
