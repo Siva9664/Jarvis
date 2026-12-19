@@ -197,7 +197,7 @@ class PeerNode:
         on_advert: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         capabilities: Any = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
-        memory_export: Optional[Callable[[str, float], List[Dict[str, Any]]]] = None,
+        memory_export: Optional[Callable[[str, Any], Dict[str, Any]]] = None,
         memory_apply: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, int]]] = None,
         live_status: Optional[Callable[[], Dict[str, Any]]] = None,
         estop_path: Optional[Path] = None,
@@ -216,8 +216,9 @@ class PeerNode:
         self.advert_interval = advert_interval
         self.queue = TaskQueue(queue_path)
         self.on_estop = on_estop
-        self.memory_export = memory_export  # (peer_id, since) -> shared records only
-        self.memory_apply = memory_apply  # (peer_id, records) -> merge stats (records are screened there)
+        self.on_connected: Optional[Callable[[str], None]] = None  # (peer_id), after every new connection
+        self.memory_export = memory_export  # (peer_id, have) -> {events, more, have}; shared only
+        self.memory_apply = memory_apply  # (peer_id, events) -> merge stats (events are screened there)
         self.pairing = PairingManager(identity, trust)
         self.links: Dict[str, List[Link]] = {}
         self.outbox: Dict[str, Deque[tuple]] = {}
@@ -519,6 +520,8 @@ class PeerNode:
         estop = body.get("estop")
         if isinstance(estop, dict) and peer.has_scope(Scope.APPROVE):
             await self._apply_estop(estop, from_peer=peer.device_id)
+        if self.on_connected is not None:
+            self.on_connected(peer.device_id)
 
     async def _run_link(self, link: Link) -> None:
         links = self.links.setdefault(link.peer_id, [])
@@ -772,22 +775,16 @@ class PeerNode:
         if self.memory_export is None:
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no memory here"})
             return
-        try:
-            since = float(body.get("since") or 0.0)
-        except (TypeError, ValueError):
-            since = 0.0
-        cursor = time.time()  # our clock: the peer hands it back next time, so clocks are never compared
-        records = await asyncio.to_thread(self.memory_export, peer.device_id, since)
-        await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "records": records[:P.MAX_SYNC_RECORDS],
-                                                           "cursor": cursor, "more": len(records) > P.MAX_SYNC_RECORDS})
+        reply = await asyncio.to_thread(self.memory_export, peer.device_id, body.get("have"))
+        await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, **reply})
 
     async def _handle_memory_push(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         rid = body.get("rid")
-        records = body.get("records")
-        if self.memory_apply is None or not isinstance(records, list):
+        events = body.get("events")
+        if self.memory_apply is None or not isinstance(events, list):
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no memory here"})
             return
-        stats = await asyncio.to_thread(self.memory_apply, peer.device_id, records[:P.MAX_SYNC_RECORDS])
+        stats = await asyncio.to_thread(self.memory_apply, peer.device_id, events[:P.MAX_SYNC_EVENTS])
         await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "stats": stats})
 
     async def _request(self, peer_id: str, msg_type: str, body: Dict[str, Any], timeout: float) -> Dict[str, Any]:
@@ -800,21 +797,17 @@ class PeerNode:
         finally:
             self.pending.pop(rid, None)
 
-    async def pull_memory(self, peer_id: str, since: float = 0.0, timeout: float = 60.0) -> List[Dict[str, Any]]:
-        """A peer's shared memory changes (needs MEMORY_READ on that peer)."""
-        return (await self.pull_memory_page(peer_id, since, timeout))[0]
+    async def pull_memory(self, peer_id: str, have: Dict[str, List[int]], timeout: float = 60.0) -> Dict[str, Any]:
+        """{"events": what we lack, "more": whether there is more, "have": what the peer has}.
+        Needs MEMORY_READ on that peer."""
+        body = await self._request(peer_id, P.MEMORY_PULL, {"have": have}, timeout)
+        if not isinstance(body.get("events"), list):
+            raise MeshError("that device has an older version of JARVIS and cannot sync memory with this one")
+        return body
 
-    async def pull_memory_page(self, peer_id: str, since: float = 0.0,
-                               timeout: float = 60.0) -> tuple[List[Dict[str, Any]], Optional[float]]:
-        """(changes, cursor for the next pull). No cursor when the peer had more than fits in one reply."""
-        body = await self._request(peer_id, P.MEMORY_PULL, {"since": since}, timeout)
-        records, cursor = body.get("records"), body.get("cursor")
-        usable = isinstance(cursor, (int, float)) and not body.get("more")
-        return (records if isinstance(records, list) else []), (float(cursor) if usable else None)
-
-    async def push_memory(self, peer_id: str, records: List[Dict[str, Any]], timeout: float = 60.0) -> Dict[str, int]:
-        """Offer our shared changes to a peer (needs MEMORY_WRITE on that peer)."""
-        body = await self._request(peer_id, P.MEMORY_PUSH, {"records": records}, timeout)
+    async def push_memory(self, peer_id: str, events: List[Dict[str, Any]], timeout: float = 60.0) -> Dict[str, int]:
+        """Offer shared changes to a peer (needs MEMORY_WRITE on that peer)."""
+        body = await self._request(peer_id, P.MEMORY_PUSH, {"events": events}, timeout)
         return body.get("stats") or {}
 
     async def _handle_challenge(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
