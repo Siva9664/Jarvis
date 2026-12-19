@@ -179,7 +179,7 @@ def test_tanglish_refusals_and_questions_start_nothing(said):
 
 
 def test_every_main_task_type_has_tanglish_examples():
-    assert {t for _, t, _ in tanglish.EXAMPLES} == {"run_app", "open_app", "status_check", "run_tests", "fix_errors"}
+    assert {t for _, t, _ in tanglish.EXAMPLES} == {"run_app", "app_status", "open_app", "status_check", "run_tests", "fix_errors"}
 
 
 def test_the_tanglish_list_is_marked_for_review_and_complete():

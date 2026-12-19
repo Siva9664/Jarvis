@@ -20,6 +20,10 @@ When done, put your name and the date into `REVIEWED` in `planning/tanglish.py`.
 | laptop check pannu | say how the device laptop is doing | |
 | laptop battery evlo iruku | say how the device laptop is doing | |
 | laptop epdi iruku | say how the device laptop is doing | |
+| app-a oduthaa | say whether app-a is running | |
+| timetable scheduler running ah | say whether timetable-scheduler is running | |
+| laptop la app-a run aagutha | say whether app-a is running, on the laptop | |
+| ai club website odikittu iruka | say whether AI_CLUB_WEBSITE is running | |
 | app-a check pannu | run the tests of app-a | |
 | app-a la error iruka paaru | run the tests of app-a | |
 | ai club la errors check pannunga | run the tests of AI_CLUB_WEBSITE | |

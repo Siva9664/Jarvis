@@ -27,6 +27,7 @@
   },
   "tools": {
     "system_status": "read_info",
+    "app_status": "read_info",
     "read_file": "file_read",
     "list_directory": "file_read",
     "inspect_project": "file_read",

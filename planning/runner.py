@@ -14,6 +14,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
+from agent.jarvis_agent.coding.app_status import PARTS
 from agent.jarvis_agent.coding.patching import (
     MAX_FILE_CHARS,
     PATCH_SYSTEM,
@@ -31,7 +32,7 @@ from planning.requests import Part, Request, understand
 from planning.scheduler import QUEUE, REFUSE, Schedule, choose_device
 
 logger = logging.getLogger("jarvis.planning")
-READ_ONLY = {"inspect_project", "read_project_file"}  # safe to ask for again when the connection drops
+READ_ONLY = {"inspect_project", "read_project_file", "app_status"}  # safe to ask for again when the connection drops
 READ_TRIES = 3
 PENDING = "not started"
 OUTCOME = {"done": "done.", "failed": "failed.", "queued": "waiting, not done yet.", "skipped": "not done.",
@@ -100,6 +101,14 @@ class _Stop(Exception):
     def __init__(self, message: str, state: str = "failed"):
         super().__init__(message)
         self.state = state
+
+
+def _duration(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    for size, unit in ((1440, "day"), (60, "hour"), (1, "minute")):
+        if minutes >= size:
+            return f"for {minutes // size} {unit}{'s' if minutes // size > 1 else ''}"
+    return "for less than a minute"
 
 
 _CLAIM = re.compile(r"\bI(?:'ve| have| just| already)*\s+(?:now\s+|successfully\s+|also\s+)?(?:ran|run|executed|opened|launched|"
@@ -332,6 +341,52 @@ class PlanRunner:
             lines.append(f"{name}: {', '.join(parts)}.")
         self._note(run, "collect_status", "done", f"{len(lines)} device(s)")
         return "\n".join(lines)
+
+    async def _app_status(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
+        """Looks on every device that has the project, unless the owner named one. Never queued: an answer about
+        now is of no use later."""
+        project, step = intent.project, plan.steps[1]
+        holders = [o for o in offers if intent.device in (None, o.device_id)
+                   and project in (o.capabilities.get("projects") or [])]
+        if not holders:
+            self._schedule(run, intent, plan, offers)  # says why there is no device for it
+        self._note(run, "locate_project", "done", ", ".join(o.name or o.device_id for o in holders))
+        asked = next((part for part, words in PARTS.items() if re.search(rf"\b(?:{'|'.join(words)})\b", intent.text, re.I)
+                      and not any(w in words for w in re.split(r"[\W_]+", project.lower()))), None)
+        lines, checked = [], 0
+        for offer in holders:
+            name = offer.name or offer.device_id
+            if not offer.online:
+                lines.append(f"{name} is offline, so I can't tell whether {project} is running there.")
+                continue
+            if step.tool not in (offer.capabilities.get("tools") or []):
+                lines.append(f"{name} can't check that yet; JARVIS needs an update there.")
+                continue
+            res = await self._tool(run, step, offer.device_id, intent, {})
+            checked += 1
+            self._note(run, step.name, "done", f"{len(res.get('apps') or [])} running", device=offer.device_id)
+            lines.append(self._describe_app(project, name, asked, res))
+        if not checked:
+            raise _Stop("\n".join(lines))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _describe_app(project: str, device: str, asked: Optional[str], res: Dict[str, Any]) -> str:
+        def one(app: Dict[str, Any]) -> str:
+            ports = app.get("ports") or []
+            where = f" in {app['folder']}/" if app.get("folder") not in (None, "", ".") else ""
+            return (f"`{app.get('command')}`{where}, {_duration(app.get('uptime_seconds') or 0)}, "
+                    + (f"port {', '.join(map(str, ports))}" if ports else "no open port")
+                    + (", from a fix branch" if app.get("fix_branch") else ""))
+        apps = res.get("apps") or []
+        fits = [a for a in apps if asked is None or a.get("part") in (None, asked)]
+        other = [a for a in apps if a not in fits]
+        what = f"The {asked} of {project}" if asked else project
+        if fits:
+            return f"Yes, {project} is running on {device}: " + "; ".join(one(a) for a in fits) + "."
+        more = f" Something else of it is: {'; '.join(one(a) for a in other)}." if other else \
+            " Other programs are open in its folder, but none of them looks like the app." if res.get("other_programs") else ""
+        return f"No, {what[0].lower() + what[1:] if asked else what} is not running on {device}.{more}"
 
     async def _open_app(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
         choice = self._schedule(run, intent, plan, offers, prefer=self.world.device_id)

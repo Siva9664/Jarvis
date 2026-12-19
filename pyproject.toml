@@ -32,6 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+speech = ["faster-whisper>=1.0", "numpy>=1.24"]
 voice = [
     "faster-whisper>=1.0",
     "sounddevice>=0.4.6",
@@ -55,6 +56,7 @@ dev = [
 jarvis-brain = "backend.app.main:run"
 jarvis-agent = "agent.run_agent:main"
 jarvis-cli = "main:main"
+jarvis-desktop = "agent.jarvis_agent.desktop:main"
 jarvis-node = "agent.jarvis_agent.node:main"
 
 [tool.setuptools]
@@ -67,6 +69,8 @@ namespaces = true
 
 [tool.setuptools.package-data]
 security = ["policy.json"]
+"agent.jarvis_agent" = ["web/index.html", "web/assets/*"]
+model_lab = ["configs/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

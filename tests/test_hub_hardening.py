@@ -29,6 +29,7 @@ from security import auto_approval
 from security.auto_approval import AutoApprovalRefused, AutoApprover
 from security.pin import HashedPinVerifier, PinHashError, check_pin_hash, hash_pin
 from security.ratelimit import MAX_NAMES, AttemptLimiter
+from tests.pins import shows_pin
 
 ROOT = Path(__file__).resolve().parent.parent
 PIN = "2468"
@@ -97,24 +98,48 @@ def free_port():
 
 def test_the_real_hub_refuses_0000_and_starts_only_with_the_flag(tmp_path):
     env = {"JARVIS_HOST": "0.0.0.0", "JARVIS_DATA_DIR": str(tmp_path)}
-    refused = hub_process(JARVIS_PORT=str(free_port()), JARVIS_UNSAFE_BIND="1", **env)  # no variable replaces the flag
-    port = free_port()
-    started = hub_process("--unsafe-bind", JARVIS_PORT=str(port), **env)
+    # Both commands import the hub and initialize SQLite. Don't race two cold starts
+    # against the same fresh data directory while testing an unrelated bind rule.
+    refused = hub_process(JARVIS_PORT=str(free_port()), JARVIS_UNSAFE_BIND="1", **env)
     try:
         output, _ = refused.communicate(timeout=40)
-        assert refused.returncode == 1 and "Refusing to listen on '0.0.0.0'" in output and "Traceback" not in output
-        deadline = time.monotonic() + 40
-        while True:
-            try:
-                assert httpx.get(f"http://127.0.0.1:{port}/health").status_code == 200
-                break
-            except httpx.TransportError:
-                assert time.monotonic() < deadline and started.poll() is None
-                time.sleep(0.1)
     finally:
-        started.terminate()
-        refused.kill()
-        output, _ = started.communicate(timeout=20)
+        if refused.poll() is None:
+            refused.kill()
+            refused.communicate(timeout=10)
+    assert refused.returncode == 1 and "Refusing to listen on '0.0.0.0'" in output and "Traceback" not in output
+
+    port = free_port()
+    started = hub_process("--unsafe-bind", JARVIS_PORT=str(port), **env)
+    ready = False
+    try:
+        deadline = time.monotonic() + 40
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            while started.poll() is None and time.monotonic() < deadline:
+                try:
+                    response = client.get(f"http://127.0.0.1:{port}/health")
+                except httpx.TransportError:
+                    time.sleep(0.1)
+                    continue
+                assert response.status_code == 200
+                assert response.json()["service"] == "JARVIS Central Brain"
+                ready = True
+                break
+    finally:
+        exit_code = started.poll()
+        if exit_code is None:
+            started.terminate()
+        try:
+            output, _ = started.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            started.kill()
+            output, _ = started.communicate(timeout=10)
+    if not ready:
+        for key, value in os.environ.items():
+            if key.startswith("JARVIS_") and value:
+                output = output.replace(value, "[redacted]")
+        reason = f"exited with {exit_code}" if exit_code is not None else "timed out"
+        pytest.fail(f"Hub {reason} before /health on port {port}. Last output:\n{output[-2000:]}")
     assert "UNSAFE BIND" in output
 
 
@@ -234,7 +259,7 @@ def test_wrong_pins_lock_the_hub_for_every_client_name_and_are_audited():
     assert answer("another-name", PIN) == 403
     assert db.get_approval("appr-lock")["status"] == "PENDING"
     entries = audit("pin_lockout")
-    assert len(entries) == before + 1 and "60 s" in entries[0]["details"] and PIN not in json.dumps(entries)
+    assert len(entries) == before + 1 and "60 s" in entries[0]["details"] and not shows_pin(entries, PIN)
 
 
 def test_wrong_pins_on_a_device_lock_it_and_are_audited(tmp_path):
@@ -245,7 +270,7 @@ def test_wrong_pins_on_a_device_lock_it_and_are_audited(tmp_path):
     entries = node.gate.audit.entries(50)
     assert [e["outcome"] for e in entries if e["event"] == "lockout"] == ["too many wrong PINs, locked for 60 s"]
     assert len([e for e in entries if "refused" in (e["outcome"] or "")]) == 7
-    assert PIN not in json.dumps(entries) and "wrong1" not in json.dumps(entries)
+    assert not shows_pin(entries, PIN) and "wrong1" not in json.dumps(entries)
 
 
 def test_wrong_cluster_secrets_lock_login_and_registration_together():
@@ -326,3 +351,8 @@ def test_the_e2e_script_itself_still_works(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     runs = json.loads((tmp_path / "trace.json").read_text())["runs"]
     assert runs and all(r["approvals"] and all(a["approved"] for a in r["approvals"]) for r in runs)
+
+
+def test_a_logged_pin_is_found_but_a_time_or_hash_is_not_mistaken_for_one():
+    assert shows_pin([{"detail": {"pin": "2468"}}], "2468") and shows_pin({"error": "wrong PIN 2468."}, "2468")
+    assert not shows_pin([{"ts": 1797682468.33, "action_hash": "099f2468ab", "seq": 24680}], "2468")

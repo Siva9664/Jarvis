@@ -41,6 +41,7 @@ TEST, RUN = {"purpose": "test"}, {"purpose": "run"}
 
 _TEMPLATES: Dict[TaskType, Plan] = {p.task_type: p for p in (
     Plan(TaskType.STATUS_CHECK, (Step("collect_status"), REPORT)),
+    Plan(TaskType.APP_STATUS, (LOCATE, Step("check_app", "app_status"), REPORT)),
     Plan(TaskType.OPEN_APP, (Step("open_app", "open_application"), REPORT)),
     Plan(TaskType.PROJECT_ANALYSIS, (LOCATE, Step("inspect_project", "inspect_project"),
                                      Step("summarize", model="summarize", optional=True), REPORT),

@@ -10,6 +10,7 @@ Spelling is not fixed in Tanglish, so common variants are listed. Tamil script i
 
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional, Tuple
 
 REVIEWED: Optional[str] = None
@@ -23,6 +24,8 @@ OPEN = r"(?:th?ora(?:nga)?|thira(?:nga)?|thirandhu|thoranthu)"
 
 # In the order in which they are tried.
 PATTERNS: List[Tuple[str, str]] = [
+    ("app_status", r"\b(?:ooduth?aa?|oduth?aa?|odudh?aa?|oodudh?aa?|odu[dt]h?u ?(?:ah?|la)|odi(?:kit+u|t+u|kondu)\s+iru(?:k)?ka|"
+                   r"run(?:ning)?\s+(?:aa?gu[dt]h?aa?|aa?yi(?:t+u|du?chu?)\s*(?:ah?|iru(?:k)?ka)|iru(?:k)?ka|la\s+iru(?:k)?ka|ah))\b"),
     ("fix_errors", rf"\b(?:fix|debug|repair|sari|seri|sariya)\s+{DO}\b|\b(?:sari|seri)\s*(?:aakku|akku|aaku)\b|"
                    rf"\b(?:errors?|bugs?|thappu|prachana[iy]?|problems?)\b.*\b(?:sari|seri)\b"),
     ("run_tests", rf"\btests?\b.*\b(?:{DO}|{RUN}|{SEE})\b|"
@@ -45,6 +48,8 @@ FILLER = set("la le ah oda va ku kku um en ennoda enoda yen indha intha andha an
 # Endings written onto a name: "shopla", "laptopoda"
 SUFFIX = r"(?:la|oda|kku|ku|ah)?"
 
+ENDING = re.compile(r"(?:la|oda|kku|ku)$")
+
 # What each example means: (said, task type, project or app or device). Used by the tests and the review list.
 # Known projects: app-a, AI_CLUB_WEBSITE, timetable-scheduler. Known devices: phone, laptop, GPU-PC.
 EXAMPLES: List[Tuple[str, str, str]] = [
@@ -58,6 +63,10 @@ EXAMPLES: List[Tuple[str, str, str]] = [
     ("laptop check pannu", "status_check", "laptop"),
     ("laptop battery evlo iruku", "status_check", "laptop"),
     ("laptop epdi iruku", "status_check", "laptop"),
+    ("app-a oduthaa", "app_status", "app-a"),
+    ("timetable scheduler running ah", "app_status", "timetable-scheduler"),
+    ("laptop la app-a run aagutha", "app_status", "app-a"),
+    ("ai club website odikittu iruka", "app_status", "AI_CLUB_WEBSITE"),
     ("app-a check pannu", "run_tests", "app-a"),
     ("app-a la error iruka paaru", "run_tests", "app-a"),
     ("ai club la errors check pannunga", "run_tests", "AI_CLUB_WEBSITE"),

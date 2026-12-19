@@ -7,6 +7,9 @@ from fastapi.testclient import TestClient
 
 from agent.jarvis_agent.node import JarvisNode, build_control_app
 from model_lab.runlock import RunLock
+from planning.runner import Run
+from security.identity import DeviceIdentity
+from security.scopes import Scope
 
 
 def make():
@@ -87,3 +90,56 @@ def test_app_sees_training_progress_and_learning_conflicts(monkeypatch):
     node.runtime.learning.learn("My car service is due on 2027-03-14")
     node.runtime.learning.learn("My car service is due on 2027-05-01")
     assert len(client.get("/learning/conflicts", headers=h).json()) == 1
+
+
+def test_project_registration_is_separate_from_test_permissions(tmp_path, monkeypatch):
+    monkeypatch.delenv("JARVIS_OWNER_PIN_HASH", raising=False)
+    node = JarvisNode(tmp_path / "node", discovery=False, hub=False)
+    api = TestClient(build_control_app(node), headers={"Authorization": f"Bearer {node.control_token}"})
+    root = tmp_path / "demo"
+    body = {"path": str(root)}
+    assert api.post("/projects", json=body).status_code == 400
+    root.mkdir()
+    assert api.post("/projects", json=body).json() == {"name": "demo"}
+    assert api.get("/projects").json()["demo"] == str(root)
+    duplicate = tmp_path / "other" / "demo"
+    duplicate.mkdir(parents=True)
+    assert api.post("/projects", json={"path": str(duplicate)}).status_code == 400
+    assert api.get("/projects").json()["demo"] == str(root)
+    assert api.post("/pin", json={"pin": "8532"}).is_success
+    assert api.post("/policy/projects", json={**body, "pin": "0000"}).status_code == 403
+    assert str(root) not in api.get("/policy").json()["projects"]
+    assert str(root) in api.post("/policy/projects", json={**body, "pin": "8532"}).json()["projects"]
+    root.rmdir()
+    assert "demo" not in api.get("/projects").json()
+
+
+def test_scope_edit_replaces_grants_and_cannot_restore_revoked_device(tmp_path):
+    node = JarvisNode(tmp_path, discovery=False, hub=False)
+    peer = DeviceIdentity.generate("second")
+    node.trust.add(peer.public, {Scope.STATUS, Scope.CHAT})
+    path = f"/peers/{peer.device_id}/scopes"
+    api = TestClient(build_control_app(node))
+    assert api.post(path, json={"scopes": ["status"]}).status_code == 401
+    api.headers["Authorization"] = f"Bearer {node.control_token}"
+    assert api.post(path, json={"scopes": ["status"]}).json()["updated"]
+    assert api.get("/peers").json()[0]["scopes"] == ["status"]
+    assert api.post(path, json={"scopes": ["bad"]}).status_code == 400
+    assert api.get("/peers").json()[0]["scopes"] == ["status"]
+    node.trust.revoke(peer.device_id)
+    assert not api.post(path, json={"scopes": ["chat"]}).json()["updated"]
+
+
+def test_run_approval_history_is_scoped_to_one_plan(tmp_path):
+    node = JarvisNode(tmp_path, discovery=False, hub=False)
+    first, second = Run("test one"), Run("test two")
+    for run in (first, second):
+        node.assistant.store.save(run)
+        node.assistant.store.asked({"task_id": run.id + "-step", "approval_id": run.id + "-decision",
+                                    "tool_name": "run_project_command", "risk_level": "CONFIRM"})
+    node.assistant.store.answered(first.id + "-decision", "declined")
+    api = TestClient(build_control_app(node), headers={"Authorization": f"Bearer {node.control_token}"})
+    history = api.get(f"/runs/{first.id}/approvals").json()
+    assert len(history) == 1 and history[0]["run_id"] == first.id
+    assert history[0]["decision"] == "declined" and history[0]["tool"] == "run_project_command"
+    assert api.get(f"/runs/{second.id}/approvals").json()[0]["decision"] is None

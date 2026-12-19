@@ -17,7 +17,7 @@ the tools, the device or the permissions.
 ## Intent
 
 Rules come first. If no rule matches and the message contains a command word, a small model may give a label. The
-label is used only if it is one of the nine known types and the project it needs is named in the message. Otherwise
+label is used only if it is one of the ten known types and the project it needs is named in the message. Otherwise
 the message is treated as chat.
 
 - "Hey Jarvis", "Jarvis," and similar are removed first. If a project is called `jarvis`, "jarvis tests run pannu" keeps
@@ -55,6 +55,7 @@ parts are carried out in order: "fix them and run the application" is `fix_error
 | Request | Steps |
 |---|---|
 | `status_check` | collect_status → report |
+| `app_status` | locate_project → check_app → report |
 | `open_app` | open_app → report |
 | `project_analysis` | locate_project → inspect_project → summarize → report |
 | `run_tests` | locate_project → run_tests → report |
@@ -92,6 +93,8 @@ against it. Opening an app prefers the device in front of the owner.
 - If the owner names a device, no other one is used. Naming it also overrides the battery rule.
 - If only an offline device has the project, the task is queued and the reply says that nothing has run yet. Where
   projects are is kept in memory, so this also works after a restart.
+- `app_status` is never queued, because the answer would be about another time. It asks every device that has the
+  project and names those that are offline.
 - A queued `fix_errors` runs as one task (`run_and_fix_project`) with the model of that device.
 
 ## Model
@@ -151,7 +154,15 @@ They take the name of a registered project, never a folder or a command: `run_pr
 that is what the policy gate checks and the owner sees. A file that changed after it was read is not overwritten.
 `open_application` can now also be requested from another device.
 
+`app_status` is SAFE and only looks: is the project's application running, since when, on which port
+(`agent/jarvis_agent/coding/app_status.py`). A program in the project's folder counts if JARVIS started it, if it is the
+project's start command, or if it listens on a port. Shells, editors and test runs do not count. If the owner asks for
+the backend and only the frontend runs, the answer is no, with that remark.
+
 ## Limits
+
+- `app_status` cannot see programs in containers, of other users, or started from a folder outside the project.
+- Conditions such as "if not, start it" are not followed. JARVIS says so and starts nothing.
 
 - The patch step was tested with scripted model answers, not yet with a real model.
 - The Tamil and Tanglish rules were written by a developer and need review by a native speaker
