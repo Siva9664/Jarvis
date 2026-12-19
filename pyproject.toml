@@ -60,7 +60,7 @@ py-modules = ["main"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["backend*", "agent*", "shared*", "security*", "intelligence*", "model_lab*", "mesh*"]
+include = ["backend*", "agent*", "shared*", "security*", "intelligence*", "model_lab*", "mesh*", "planning*"]
 namespaces = true
 
 [tool.setuptools.package-data]
@@ -83,4 +83,4 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["backend", "agent", "shared", "main", "security", "intelligence", "model_lab", "mesh"]
+known-first-party = ["backend", "agent", "shared", "main", "security", "intelligence", "model_lab", "mesh", "planning"]
