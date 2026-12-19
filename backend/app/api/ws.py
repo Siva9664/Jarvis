@@ -14,6 +14,7 @@ from backend.app.policy.engine import evaluate as policy_evaluate
 from backend.app.policy.mapping import build_operation_payload
 from backend.app.router.registry import get_connection_manager
 from backend.app.services.task_service import get_task_service
+from security.policy import action_hash, highest
 from shared.constants import RiskLevel
 from shared.protocols import DeviceHeartbeat
 
@@ -99,13 +100,18 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
             user_id=f"agent:{device_id}",
         )
         decision = policy_evaluate(operation)
+        # The device may know more (its own rules, untrusted content): its risk level can only raise the hub's.
+        risk = highest(decision.risk_level, RiskLevel(data.get("risk_level") or RiskLevel.SAFE.value))
+        digest = action_hash(str(data.get("tool_name") or ""), pld, str(task_id))  # of what the owner will see
+        if data.get("action_hash") not in (None, digest):
+            raise ValueError("the request does not describe the action it is for")
     except Exception as exc:
         await _reject_challenge(
             websocket, device_id, data, "policy_evaluation_failed", f"Policy evaluation failed: {exc}"
         )
         return
 
-    if decision.risk_level == RiskLevel.BLOCKED:
+    if risk == RiskLevel.BLOCKED:
         await _reject_challenge(
             websocket, device_id, data, "policy_blocked",
             f"Blocked by policy: {operation['operation']}", RiskLevel.BLOCKED.value,
@@ -121,9 +127,9 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
             desc,
             pld,
             diff,
-            operation_hash=decision.operation_hash,
+            operation_hash=digest,
             policy_version=decision.policy_version,
-            risk_level=decision.risk_level.value,
+            risk_level=risk.value,
             tool_name=data.get("tool_name"),
         )
     except Exception as exc:
@@ -141,10 +147,10 @@ async def _handle_approval_challenge(websocket: WebSocket, device_id: str, data:
         "description": desc,
         "payload": pld,
         "diff": diff,
-        "operation_hash": decision.operation_hash,
+        "operation_hash": digest,
         "policy_version": decision.policy_version,
-        "risk_level": decision.risk_level.value,
-        "requires_pin": decision.requires_pin,
+        "risk_level": risk.value,
+        "requires_pin": risk == RiskLevel.CONFIRM_PIN,
     })
 
 

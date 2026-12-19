@@ -128,8 +128,15 @@ def test_two_nodes_without_hub(cluster):
     assert r.status_code == 409
     assert stranger.get("/status").json()["device_id"] not in gpu.get("/status").json()["peers_connected"]
 
-    # Emergency stop from the phone reaches the GPU machine.
-    phone.post("/estop", {"active": True})
+    # The GPU machine logged who approved, and its log is intact.
+    log = gpu.get("/audit").json()
+    assert log["first_bad_entry"] is None
+    assert [e["approver"] for e in log["entries"] if e["outcome"] == "approved"] == [phone_id]
+
+    # One command on the phone stops the GPU machine too, and says so.
+    out = subprocess.run([sys.executable, "-m", "agent.jarvis_agent.node", "stop-all", "--data-dir", str(phone.dir)],
+                         cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and f"{gpu_id}: stopped" in out.stdout, out
     wait_for(lambda: gpu.get("/status").json()["estop"]["active"], what="estop propagated")
 
     # The GPU machine crashes and comes back: the phone reconnects on its own, and the

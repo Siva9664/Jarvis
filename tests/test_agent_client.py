@@ -116,7 +116,8 @@ class TestDaemon(unittest.TestCase):
             self.assertEqual(challenge["task_id"], "t3")
             self.assertEqual(challenge["action_type"], "SHELL_COMMAND")
             await self.daemon.handle_hub_message(
-                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": True})
+                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": True,
+                     "action_hash": challenge["action_hash"]})
             done = await ws.wait_for("task.completed")
             self.assertTrue(done["success"], done)
             self.assertEqual(done["result"]["exit_code"], 0)
@@ -176,7 +177,8 @@ class TestDaemon(unittest.TestCase):
             await self.daemon.handle_hub_message(ws, dispatch("t6", "sleep 30"))
             challenge = await ws.wait_for("approval.challenge")
             await self.daemon.handle_hub_message(
-                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": True})
+                ws, {"type": "approval.resolved", "approval_id": challenge["approval_id"], "approved": True,
+                     "action_hash": challenge["action_hash"]})
             # wait until the command has started
             while not any("$ sleep 30" in m["content"] for m in ws.of_type("task.output_stream")):
                 await asyncio.sleep(0.01)

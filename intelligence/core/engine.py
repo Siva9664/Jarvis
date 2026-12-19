@@ -3,7 +3,7 @@
 Used by the device agent / dev CLI (with local tools) and by the optional hub
 (chat only). It owns no I/O of its own: inference goes through an
 `InferenceRouter`, tools through a `ToolExecutor`, permissions through an
-`authorize` callback (the policy engine / SafetyManager) and history through a
+`authorize` callback (the policy gate, `security.gate`) and history through a
 `ConversationStore`.
 
 Safety properties:
@@ -11,6 +11,8 @@ Safety properties:
 - tool arguments are schema-validated before authorisation and execution;
 - every tool call is authorised by the caller's policy hook (fail closed);
 - tool output and retrieved memory are framed as untrusted data, not instructions;
+- once such content is in the conversation, every later tool request is reported to the policy as untrusted,
+  whatever the model says, for as long as it can still influence the answer;
 - inference failures are reported, never stored as if the assistant said them.
 """
 
@@ -25,15 +27,16 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from intelligence.inference.base import CancelToken, InferenceCancelled, InferenceError
 from intelligence.inference.toolcalls import validate_arguments
+from security.policy import Origin
 
 logger = logging.getLogger(__name__)
 
 _TAMIL = re.compile(r"[஀-௿]")
 
-Authorizer = Callable[[str, Dict[str, Any]], Tuple[bool, str]]
+Authorizer = Callable[[str, Dict[str, Any], Origin], Tuple[bool, str]]
 
 
-def deny_all(name: str, args: Dict[str, Any]) -> Tuple[bool, str]:
+def deny_all(name: str, args: Dict[str, Any], origin: Origin) -> Tuple[bool, str]:
     return False, "no authorizer configured"
 
 
@@ -81,6 +84,10 @@ class EngineResult:
     tool_trace: List[ToolTrace] = field(default_factory=list)
     memories_used: List[str] = field(default_factory=list)
     duration_s: float = 0.0
+
+
+OWNER_SOURCES = {"user", "user_correction"}
+UNTRUSTED_MARK = {"untrusted": True}  # stored with an answer that was influenced by content the owner did not write
 
 
 def detect_language(text: str) -> str:
@@ -150,6 +157,10 @@ class IntelligenceEngine:
             logger.exception("memory retrieval failed")
             return []
 
+    def _written_by_owner(self, hit) -> bool:
+        here = getattr(self.memory, "device_id", None)
+        return getattr(hit, "source", "") in OWNER_SOURCES and getattr(hit, "origin_device", None) in (None, here)
+
     # --- main loop ----------------------------------------------------------
     def respond(
         self,
@@ -162,7 +173,9 @@ class IntelligenceEngine:
         start = time.monotonic()
         notify = on_event or (lambda _msg: None)
         hits = self._retrieve(user_input)
-        prior = self.history.recent_messages(session_id, self.limits.history_messages)
+        prior = [dict(m) for m in self.history.recent_messages(session_id, self.limits.history_messages)]
+        # Content the owner did not write can steer the model, so from then on its requests are not the owner's.
+        untrusted = any([m.pop("untrusted", False) for m in prior]) or not all(map(self._written_by_owner, hits))
         self.history.add_message(session_id, "user", user_input)
         messages: List[Dict[str, Any]] = [{"role": "system", "content": self._system_prompt(user_input, hits)}]
         messages.extend(prior)
@@ -190,7 +203,8 @@ class IntelligenceEngine:
 
             if not result.tool_calls:
                 content = result.content.strip() or "(no answer)"
-                self.history.add_message(session_id, "assistant", content)
+                self.history.add_message(session_id, "assistant", content,
+                                         tool_calls=[UNTRUSTED_MARK] if untrusted else None)
                 return EngineResult(
                     content=content, model=result.model, backend=result.backend, tool_trace=trace,
                     memories_used=[h.id for h in hits], duration_s=time.monotonic() - start,
@@ -205,13 +219,16 @@ class IntelligenceEngine:
                 calls_made += 1
                 if calls_made > self.limits.max_tool_calls:
                     return self._fail("tool call limit reached", trace, hits, start)
-                output = self._run_tool(call.name, call.arguments, by_name, trace, notify)
+                output = self._run_tool(call.name, call.arguments, by_name, trace, notify,
+                                        Origin.UNTRUSTED if untrusted else Origin.OWNER)
+                untrusted = untrusted or trace[-1].status in ("executed", "error")
                 messages.append({"role": "tool", "tool_name": call.name, "content": output})
 
         return self._fail("reached the maximum number of reasoning turns", trace, hits, start,
                           model=getattr(result, "model", ""))
 
-    def _run_tool(self, name: str, args: Dict[str, Any], by_name, trace: List[ToolTrace], notify) -> str:
+    def _run_tool(self, name: str, args: Dict[str, Any], by_name, trace: List[ToolTrace], notify,
+                  origin: Origin) -> str:
         if name not in by_name:
             trace.append(ToolTrace(name, args, "unknown"))
             return json.dumps({"error": f"unknown tool '{name}'", "available": sorted(by_name)})
@@ -221,7 +238,7 @@ class IntelligenceEngine:
             return json.dumps({"error": f"invalid arguments: {problem}"})
         notify(f"checking permission for {name}")
         try:
-            allowed, reason = self.authorize(name, args)
+            allowed, reason = self.authorize(name, args, origin)
         except Exception as exc:  # noqa: BLE001 - an authoriser crash is a denial
             allowed, reason = False, f"authorization error: {exc}"
         if not allowed:

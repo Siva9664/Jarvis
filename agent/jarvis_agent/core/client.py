@@ -4,7 +4,7 @@ Device agent daemon for the optional JARVIS hub.
 Registers (with a signed proof of its device key), keeps an authenticated
 WebSocket open with jittered exponential backoff, streams live task output,
 and executes only an explicit allowlist of tools, each re-checked by the local
-SafetyManager and, when needed, the owner's approval through the hub.
+the policy gate and, when needed, the owner's approval through the hub.
 
 The daemon never blocks its event loop: commands run as async subprocesses
 that are killed on cancel, timeout or emergency stop.
@@ -83,8 +83,8 @@ class DeviceAgentDaemon:
         return self.executor.emergency_stopped
 
     @property
-    def safety(self):
-        return self.executor.safety
+    def gate(self):
+        return self.executor.gate
 
     def _detect_adapter(self) -> BaseOSAdapter:
         distro = platform.version().lower() + platform.release().lower()

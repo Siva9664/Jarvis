@@ -1,7 +1,7 @@
 """Task executor shared by the hub client and the peer mesh.
 
 One implementation of everything a device does with a task it was asked to
-run, whoever asked: an explicit tool allowlist, local SafetyManager checks,
+run, whoever asked: an explicit tool allowlist, the policy gate (`security.gate`),
 owner approval, a concurrency limit, duplicate-dispatch prevention, async
 subprocesses with live output, process-group kill on cancel / timeout /
 emergency stop.
@@ -19,25 +19,28 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
+import threading
 import time
-import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
 from websockets.exceptions import ConnectionClosed
 
+from agent.jarvis_agent.coding.process import child_env, kill_tree
 from agent.jarvis_agent.core.ledger import TaskLedger
-from shared.constants import ActionType
-from shared.safety import RiskLevel, SafetyManager
+from security.gate import Grant, PolicyDenied, PolicyGate
+from security.identity import PublicIdentity
+from security.policy import Action, Origin
+from shared.constants import ActionType, RiskLevel
+from shared.protocols import ApprovalRequest, ApprovalResponse
 
 logger = logging.getLogger("JarvisAgent.executor")
 
 MAX_CONCURRENT_TASKS = 2
+FIX_ITERATIONS = 3
 MAX_TASK_SECONDS = 3600
-APPROVAL_TIMEOUT_SECONDS = 300
 MAX_OUTPUT_CHUNK = 16_000
 REMEMBERED_COMPLETIONS = 256
 CLOCK_SKEW_SECONDS = 60
@@ -92,12 +95,16 @@ def _expired(data: Dict[str, Any]) -> bool:
 
 
 class TaskExecutor:
-    def __init__(self, work_dir: Optional[Path] = None, safety: Optional[SafetyManager] = None,
+    def __init__(self, work_dir: Optional[Path] = None, gate: Optional[PolicyGate] = None,
                  ledger: Optional[TaskLedger] = None):
         self.work_dir = Path(work_dir) if work_dir else Path.home()
-        self.safety = safety or SafetyManager(mode="standard")
+        self.gate = gate or PolicyGate()
+        # Shows an approval on this device's own screen (set by the node); called with every challenge.
+        self.on_challenge: Optional[Callable[[ApprovalRequest], None]] = None
+        self._hub_approvals: set = set()  # approvals the hub may answer: only those of its own tasks
         self.emergency_stopped = False
         self.pending_approvals: Dict[str, asyncio.Future] = {}
+        self._requests: Dict[str, ApprovalRequest] = {}
         self.running_tasks: Dict[str, asyncio.Task] = {}
         # task_id -> completion message, so a retried dispatch of a finished task
         # gets its original result instead of running again.
@@ -138,11 +145,19 @@ class TaskExecutor:
             self.running_tasks[task_id] = task
             task.add_done_callback(lambda _t, tid=task_id: self.running_tasks.pop(tid, None))
         elif msg_type == "approval.resolved":
-            self.resolve_approval(str(data.get("approval_id")), bool(data.get("approved", False)))
+            approval_id = str(data.get("approval_id"))
+            if approval_id in self._hub_approvals:
+                approved = data.get("approved") is True
+                ok, problem = self.gate.accept_from_hub(approval_id, approved, data.get("action_hash"),
+                                                        data.get("pin_verified") is True)
+                self._settle(approval_id, approved and ok)
+                if not ok:
+                    logger.warning("Hub approval %s refused: %s", approval_id, problem)
         elif msg_type == "approval.rejected":  # policy refused the challenge itself: no approval will come
             logger.warning("Approval %s rejected [%s]: %s", data.get("approval_id"), data.get("code"),
                            data.get("reason"))
-            self.resolve_approval(str(data.get("approval_id")), False)
+            if str(data.get("approval_id")) in self._hub_approvals:
+                self._settle(str(data.get("approval_id")), False)
         elif msg_type == "task.cancel":
             self.cancel(str(data.get("task_id")))
         elif msg_type == "agent.emergency_stop":
@@ -152,7 +167,17 @@ class TaskExecutor:
         elif msg_type == "error":
             logger.warning("Requester error [%s]: %s", data.get("code"), data.get("message"))
 
-    def resolve_approval(self, approval_id: str, approved: bool) -> bool:
+    async def answer(self, signer: PublicIdentity, response: ApprovalResponse) -> Tuple[bool, str]:
+        """An approval answer signed by a device that may approve. Returns (accepted, why not)."""
+        ok, problem = await asyncio.to_thread(self.gate.accept, response, signer)  # the PIN check is slow on purpose
+        if ok:
+            self._settle(response.approval_id, response.approved)
+        return ok, problem
+
+    def open_request(self, approval_id: str) -> Optional[ApprovalRequest]:
+        return self._requests.get(approval_id)
+
+    def _settle(self, approval_id: str, approved: bool) -> bool:
         fut = self.pending_approvals.get(approval_id)
         if fut is not None and not fut.done():
             fut.set_result(approved)
@@ -168,6 +193,7 @@ class TaskExecutor:
 
     def emergency_stop(self) -> None:
         self.emergency_stopped = True
+        self.gate.stopped.set()  # also stops steps of a running tool
         for task in list(self.running_tasks.values()):
             task.cancel()
         for fut in self.pending_approvals.values():
@@ -177,6 +203,7 @@ class TaskExecutor:
 
     def resume(self) -> None:
         self.emergency_stopped = False
+        self.gate.stopped.clear()
         logger.warning("Emergency stop lifted by the owner.")
 
     # --- execution ------------------------------------------------------------
@@ -226,59 +253,112 @@ class TaskExecutor:
             return
 
         await self._stream_output(channel, task_id, "stdout", f"[JARVIS] Starting task {task_id} ({tool_name})\n")
-        risk, reason = self.safety.evaluate(tool_name, args, is_dangerous_flag=True)
-        if risk == RiskLevel.BLOCKED:
-            await self._complete(channel, task_id, False, error=f"Blocked by safety policy: {reason}")
-            return
-        if risk in (RiskLevel.CONFIRM, RiskLevel.CONFIRM_PIN):
-            if not await self._request_approval(channel, task_id, tool_name, args, reason, risk):
-                await self._complete(channel, task_id, False, error="Declined, rejected by policy, or timed out.")
-                return
-            if _expired(data):
-                await self._complete(channel, task_id, False, error="expired before it was approved")
-                return
-
-        if self.ledger is not None:
-            self.ledger.mark(task_id, "executing")
         if tool_name == "run_and_fix_project":
-            from agent.jarvis_agent.coding.fixer import AutonomousFixer
-
-            fixer = AutonomousFixer(project_path=args["project_path"])
-            await self._stream_output(channel, task_id, "stdout",
-                                      f"Running autonomous debugger on {args['project_path']}\n")
-            res = await asyncio.to_thread(fixer.fix_and_verify, command=args.get("command"), max_iterations=3,
-                                          verbose=False)
-            await self._complete(channel, task_id, bool(res.get("success")), result=res)
+            args = self._complete_fix_arguments(args)  # so the owner sees the command that will really run
+        peer = getattr(channel, "peer_id", None)
+        # The channel says whether the requester is one of the owner's approving devices; a request may also
+        # declare itself untrusted, but never the opposite.
+        trusted = getattr(channel, "owner_device", True) and data.get("origin", Origin.OWNER.value) == Origin.OWNER.value
+        action = Action(tool_name, args, self._wire_id(channel, task_id),
+                        Origin.OWNER if trusted else Origin.UNTRUSTED, peer or "hub")
+        try:
+            grant = await self._authorize(channel, task_id, action)
+        except PolicyDenied as exc:
+            await self._complete(channel, task_id, False, error=str(exc))
+            return
+        if _expired(data):
+            await self._complete(channel, task_id, False, error="expired before it was approved")
             return
 
-        timeout = int(min(float(data.get("timeout_seconds") or 600), MAX_TASK_SECONDS))
-        res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout)
-        await self._complete(channel, task_id, res["success"], result=res)
+        with grant.use(tool_name, args) as running:
+            if self.ledger is not None:
+                self.ledger.mark(task_id, "executing")
+            if tool_name == "run_and_fix_project":
+                await self._stream_output(channel, task_id, "stdout",
+                                          f"Running autonomous debugger on {args['project_path']}\n")
+                res = await self._run_fixer(channel, task_id, grant)
+            else:
+                timeout = int(min(float(data.get("timeout_seconds") or 600), MAX_TASK_SECONDS))
+                res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout)
+            running.result(bool(res.get("success")), {k: res[k] for k in ("exit_code", "error") if res.get(k)})
+        await self._complete(channel, task_id, bool(res.get("success")), result=res)
 
-    async def _request_approval(self, channel: Channel, task_id: str, tool_name: str, args: Dict[str, Any],
-                                reason: str, risk: RiskLevel = RiskLevel.CONFIRM) -> bool:
-        appr_id = f"appr-{uuid.uuid4().hex}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.pending_approvals[appr_id] = fut
+    @staticmethod
+    def _wire_id(channel: Channel, task_id: str) -> str:
+        """The task id as the requester knows it; the mesh prefixes it with the requesting device."""
+        return task_id.removeprefix(getattr(channel, "prefix", ""))
+
+    @staticmethod
+    def _complete_fix_arguments(args: Dict[str, Any]) -> Dict[str, Any]:
+        from agent.jarvis_agent.coding.runner import ProjectRunner
+
+        path = str(Path(args["project_path"]).expanduser().resolve())
+        command = args.get("command") or ProjectRunner(path).detect_project_type().get("default_command")
+        return {"project_path": path, "command": command, "max_iterations": FIX_ITERATIONS}
+
+    async def _run_fixer(self, channel: Channel, task_id: str, grant: Grant) -> Dict[str, Any]:
+        from agent.jarvis_agent.coding.fixer import AutonomousFixer
+
+        loop, stop = asyncio.get_running_loop(), threading.Event()
+        waiting: list = []
+
+        def authorize(action: Action) -> Grant:  # called from the worker thread, for every patch
+            if stop.is_set():
+                raise InterruptedError("stopped")
+            waiting[:] = [asyncio.run_coroutine_threadsafe(self._authorize(channel, task_id, action), loop)]
+            granted = waiting[0].result()
+            if stop.is_set():  # approved a moment after the task was cancelled
+                raise InterruptedError("stopped")
+            return granted
+
+        args = grant.action.arguments
+        fixer = AutonomousFixer(project_path=args["project_path"], perform=self.gate.performer(grant, authorize),
+                                stop=stop)
         try:
-            sent = await self._send(channel, {
-                "type": "approval.challenge",
-                "approval_id": appr_id,
-                "task_id": task_id,
-                "action_type": DISPATCHABLE_TOOLS[tool_name].action_type.value,
-                "risk_level": risk.value,
-                "tool_name": tool_name,
-                "description": f"{tool_name} needs your approval: {reason}",
-                "payload": args,
-            })
-            if not sent:
+            return await asyncio.to_thread(fixer.fix_and_verify, command=args["command"],
+                                           max_iterations=FIX_ITERATIONS, verbose=False)
+        finally:
+            stop.set()  # cancelled: the thread ends, its running command is killed, open approvals are withdrawn
+            for future in waiting:
+                future.cancel()
+
+    async def _authorize(self, channel: Channel, task_id: str, action: Action) -> Grant:
+        """Policy decision and, when needed, the owner's approval. Raises PolicyDenied."""
+        decision = self.gate.decide(action)
+        if decision.risk in (RiskLevel.SAFE, RiskLevel.BLOCKED):
+            return self.gate.grant(action, decision)
+        request = self.gate.challenge(action, decision)
+        try:
+            await self._request_approval(channel, task_id, request, decision.reason)
+            return self.gate.grant(action, decision, request.approval_id)
+        finally:
+            self.gate.close(request.approval_id)
+
+    async def _request_approval(self, channel: Channel, task_id: str, request: ApprovalRequest, reason: str) -> bool:
+        """Show the request on the owner's screens and wait for the first valid answer."""
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        approval_id = request.approval_id
+        self.pending_approvals[approval_id] = fut
+        self._requests[approval_id] = request
+        if getattr(channel, "peer_id", None) is None:
+            self._hub_approvals.add(approval_id)
+        spec = DISPATCHABLE_TOOLS.get(request.tool_name)
+        request.action_type = (spec.action_type if spec else ActionType.FILE_WRITE).value
+        try:
+            if self.on_challenge is not None:
+                self.on_challenge(request)
+            sent = await self._send(channel, {"type": "approval.challenge", **request.model_dump(mode="json"),
+                                              "task_id": task_id})
+            if not sent and self.on_challenge is None:
                 return False
             await self._stream_output(channel, task_id, "stdout", f"Waiting for approval: {reason}\n")
-            return await asyncio.wait_for(fut, timeout=APPROVAL_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(fut, timeout=max(0.0, request.expires_at - time.time()))
         except asyncio.TimeoutError:
             return False
         finally:
-            self.pending_approvals.pop(appr_id, None)
+            self.pending_approvals.pop(approval_id, None)
+            self._requests.pop(approval_id, None)
+            self._hub_approvals.discard(approval_id)
 
     async def _run_shell(self, channel: Channel, task_id: str, command: str, cwd: Optional[str],
                          timeout: int) -> Dict[str, Any]:
@@ -286,7 +366,7 @@ class TaskExecutor:
         proc = await asyncio.create_subprocess_shell(
             command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=cwd or str(self.work_dir if self.work_dir.exists() else Path.home()),
-            start_new_session=True,
+            start_new_session=True, env=child_env(),
         )
         tails: Dict[str, list] = {"stdout": [], "stderr": []}
 
@@ -303,7 +383,7 @@ class TaskExecutor:
             await asyncio.wait_for(asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"),
                                                   proc.wait()), timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            self._kill(proc)
+            kill_tree(proc.pid)
             await proc.wait()
             if isinstance(exc, asyncio.CancelledError):
                 raise
@@ -311,17 +391,6 @@ class TaskExecutor:
                     "stdout": "".join(tails["stdout"]), "stderr": "".join(tails["stderr"])}
         return {"success": proc.returncode == 0, "exit_code": proc.returncode,
                 "stdout": "".join(tails["stdout"]), "stderr": "".join(tails["stderr"])}
-
-    @staticmethod
-    def _kill(proc) -> None:
-        """Kill the whole process group so child processes (builds, servers) die too."""
-        try:
-            if hasattr(os, "killpg"):
-                os.killpg(proc.pid, 9)
-            else:  # pragma: no cover - Windows
-                proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
 
     async def _stream_output(self, channel: Channel, task_id: str, stream: str, content: str):
         await self._send(channel, {"type": "task.output_stream", "task_id": task_id, "stream": stream,

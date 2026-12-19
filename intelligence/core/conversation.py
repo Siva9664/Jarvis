@@ -43,10 +43,11 @@ class ConversationLog:
         """The *latest* `limit` messages, returned oldest-first."""
         with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
-                "SELECT role, content FROM conversation_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                "SELECT role, content, tool_calls FROM conversation_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                 (session_id, max(0, limit)),
             ).fetchall()
-        return [{"role": r, "content": c} for r, c in reversed(rows)]
+        return [{"role": r, "content": c, **({"untrusted": True} if t and "untrusted" in t else {})}
+                for r, c, t in reversed(rows)]
 
     def delete_session(self, session_id: str) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

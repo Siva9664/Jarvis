@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from backend.app.db.database import get_db
-from shared.constants import ApprovalStatus, TaskStatus
+from shared.constants import APPROVAL_TTL_SECONDS, ApprovalStatus, TaskStatus
 from shared.protocols import DeviceHeartbeat, DeviceRegistrationRequest
 
 
@@ -222,7 +222,7 @@ class DBManager:
         description: str,
         payload: Dict[str, Any],
         diff: Optional[str] = None,
-        expires_seconds: int = 300,
+        expires_seconds: int = APPROVAL_TTL_SECONDS,
         operation_hash: Optional[str] = None,
         policy_version: Optional[str] = None,
         risk_level: Optional[str] = None,

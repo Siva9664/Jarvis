@@ -53,12 +53,18 @@ class TestCodingEngine(unittest.TestCase):
         broken_file = self.project_path / "calc.py"
         broken_file.write_text("def divide():\n    return 10 / 0\nif __name__ == '__main__':\n    print(divide())\n")
 
-        fixer = AutonomousFixer(str(self.project_path), client=MockLLMClient())
+        def perform(tool, arguments, run, untrusted=False):  # stands in for the policy gate
+            steps.append((tool, untrusted))
+            return run()
+
+        steps = []
+        fixer = AutonomousFixer(str(self.project_path), client=MockLLMClient(), perform=perform)
         result = fixer.fix_and_verify(command="python3 calc.py", max_iterations=2, verbose=False)
 
         self.assertTrue(result["success"])
         self.assertIn("5.0", result["final_output"])
         self.assertEqual(len(result["changes"]), 1)
+        self.assertEqual(steps, [("run_project_command", False), ("write_file", True), ("run_project_command", False)])
 
 if __name__ == "__main__":
     unittest.main()

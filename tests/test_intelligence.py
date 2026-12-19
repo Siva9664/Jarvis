@@ -102,7 +102,7 @@ class Tools:
 
 def _engine(tmp_path, backend, tools=None, authorize=None, **kw):
     return IntelligenceEngine(_router(backend), ConversationLog(tmp_path / "c.db"), tools=tools,
-                              authorize=authorize or (lambda n, a: (True, "ok")), **kw)
+                              authorize=authorize or (lambda n, a, origin: (True, "ok")), **kw)
 
 
 def test_engine_runs_authorized_tool_and_frames_output_as_untrusted(tmp_path):
@@ -125,7 +125,7 @@ def test_engine_rejects_unauthorized_invalid_and_unknown_tools(tmp_path):
         ChatResult("done"),
     ])
     tools = Tools()
-    res = _engine(tmp_path, backend, tools, authorize=lambda n, a: (False, "needs approval")).respond("s", "go")
+    res = _engine(tmp_path, backend, tools, authorize=lambda n, a, origin: (False, "needs approval")).respond("s", "go")
     assert tools.ran == []
     assert [t.status for t in res.tool_trace] == ["rejected", "invalid", "unknown"]
 

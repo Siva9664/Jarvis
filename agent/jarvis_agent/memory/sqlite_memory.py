@@ -156,7 +156,9 @@ class SQLiteMemory:
     def recent_messages(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
         """`intelligence.core.ConversationStore`: user/assistant turns only, latest `limit`, oldest first."""
         msgs = [m for m in self.get_messages(session_id, limit=limit * 3) if m["role"] in ("user", "assistant")]
-        return [{"role": m["role"], "content": m["content"]} for m in msgs if m["content"]][-limit:]
+        return [{"role": m["role"], "content": m["content"],
+                 **({"untrusted": True} if "untrusted" in str(m.get("tool_calls")) else {})}
+                for m in msgs if m["content"]][-limit:]
 
     def log_task(self, title: str, status: str, project_path: str = "", log: str = "") -> int:
         with self._get_connection() as conn:

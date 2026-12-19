@@ -26,7 +26,7 @@ class Settings(BaseModel):
     db_name: str = "jarvis_memory.db"
 
     # Safety & Permissions
-    # Levels: "strict" (always ask for side-effects), "standard" (ask for dangerous/write), "permissive"
+    # "standard" follows security/policy.json; "strict" also asks for actions the policy calls SAFE.
     safety_mode: str = Field(default_factory=lambda: os.getenv("JARVIS_SAFETY_MODE", "standard"))
     require_confirmation_for_destructive: bool = True
 

@@ -28,20 +28,24 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
-from mesh import Discovery, MeshError, PeerNode
+from mesh import Discovery, MeshError, PeerNode, sign_approval
 from mesh import protocol as P
+from security.audit import AuditLog
+from security.gate import PolicyGate
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
 from security.pairing import PairingError, short_auth_string
+from security.pin import HashedPinVerifier, hash_pin
+from security.policy import LOCAL_FILE_NAME, PolicyEngine, PolicyError
 from security.scopes import Scope, parse_scopes
 from security.trust import TrustStore
+from shared.protocols import ApprovalRequest
 
 logger = logging.getLogger("jarvis.node")
 
-APPROVAL_WAIT_SECONDS = 300
 DEFAULT_APP_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,tauri://localhost,http://tauri.localhost"
 
 
@@ -62,7 +66,14 @@ class JarvisNode:
         self.name = name or os.getenv("JARVIS_DEVICE_NAME") or f"{socket.gethostname()} ({platform.system()})"
         self.identity = DeviceIdentity.load_or_create(self.data_dir / "keys", self.name)
         self.trust = TrustStore(self.data_dir / "trust.db")
-        self.executor = TaskExecutor(work_dir=work_dir or Path.home(), ledger=TaskLedger(self.data_dir / "tasks.db"))
+        self.pin_verifier = HashedPinVerifier(self._load_pin_hash())
+        self.gate = PolicyGate(
+            PolicyEngine(local_file=self.data_dir / LOCAL_FILE_NAME, protected_dirs=[self.data_dir]),
+            AuditLog(self.data_dir / "audit.db"), pin_verifier=self.pin_verifier, device_id=self.identity.device_id)
+        self.executor = TaskExecutor(work_dir=work_dir or Path.home(), gate=self.gate,
+                                     ledger=TaskLedger(self.data_dir / "tasks.db"))
+        self.executor.on_challenge = self._on_local_challenge
+        self._local_prompts: set = set()
         self._runtime = runtime
         self.discovery_enabled = discovery
         self.discovery_port = discovery_port
@@ -98,6 +109,34 @@ class JarvisNode:
         with os.fdopen(fd, "w") as fh:
             fh.write(token)
         return token
+
+    # --- owner PIN --------------------------------------------------------------
+    def _load_pin_hash(self) -> Optional[str]:
+        path = self.data_dir / "pin.hash"
+        return os.getenv("JARVIS_OWNER_PIN_HASH") or (path.read_text().strip() if path.exists() else None)
+
+    def set_pin(self, new: str, current: str = "") -> bool:
+        """Set the owner PIN for actions on this device. Changing it needs the current one."""
+        if os.getenv("JARVIS_OWNER_PIN_HASH"):
+            raise ValueError("the PIN is set by JARVIS_OWNER_PIN_HASH on this device")
+        if self.pin_verifier.pin_hash and not self.pin_verifier.verify("local", current):
+            return False
+        encoded = hash_pin(new)
+        tmp = self.data_dir / "pin.hash.tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            fh.write(encoded)
+        os.replace(tmp, self.data_dir / "pin.hash")
+        self.pin_verifier.pin_hash = encoded
+        self.gate.audit.record("settings", tool="set_pin", requester="this device", outcome="changed")
+        return True
+
+    def allow_project(self, path: str, pin: str) -> Optional[List[str]]:
+        """Let the tests of one project run without asking. Needs the PIN; None if it is wrong."""
+        ok = self.pin_verifier.verify("local", pin)
+        projects = self.gate.engine.allow_project(path) if ok else None
+        self.gate.audit.record("settings", tool="allow_project", requester="this device", detail=path,
+                               outcome="changed" if ok else "refused: PIN missing, wrong or locked")
+        return projects
 
     def capabilities(self) -> Dict[str, Any]:
         rt = self._runtime
@@ -168,14 +207,32 @@ class JarvisNode:
             raise RuntimeError(result.error or "model unavailable")
         return result.content
 
-    async def _on_challenge(self, executor_id: str, challenge: Dict[str, Any]) -> Optional[bool]:
-        """Hold an approval challenge for the owner (control API) until decided or timed out."""
+    def _on_local_challenge(self, request: ApprovalRequest) -> None:
+        """A task on this device needs approval: the owner may also answer on this device's own screen."""
+        async def prompt() -> None:
+            while True:
+                decision = await self._on_challenge(self.identity.device_id, request.model_dump(mode="json"))
+                if decision is None:
+                    return
+                approved, pin = decision
+                ok, problem = await self.executor.answer(self.identity.public,
+                                                         sign_approval(self.identity, request, approved, pin))
+                if ok or self.executor.open_request(request.approval_id) is None:
+                    return
+                request.error = problem
+
+        task = asyncio.get_running_loop().create_task(prompt())
+        self._local_prompts.add(task)
+        task.add_done_callback(self._local_prompts.discard)
+
+    async def _on_challenge(self, executor_id: str, challenge: Dict[str, Any]) -> Optional[tuple]:
+        """Show an approval on this device's screen (control API) until it is answered or expires."""
         fut = asyncio.get_running_loop().create_future()
         approval_id = str(challenge.get("approval_id"))
         self.challenges[approval_id] = {"challenge": challenge, "executor": executor_id, "future": fut,
                                         "received_at": time.time()}
         try:
-            return await asyncio.wait_for(fut, APPROVAL_WAIT_SECONDS)
+            return await asyncio.wait_for(fut, max(0.0, float(challenge.get("expires_at") or 0) - time.time()))
         except asyncio.TimeoutError:
             return None
         finally:
@@ -219,6 +276,8 @@ class JarvisNode:
             self.mesh.dial(found.identity.device_id, found.address)
 
     async def stop(self) -> None:
+        for task in list(self._local_prompts):
+            task.cancel()
         if self.hub is not None:
             self.hub.running = False
         if self._hub_task is not None:
@@ -242,7 +301,7 @@ class JarvisNode:
             "estop": self.mesh.estop_state,
             "hub": {"enabled": self.hub is not None, "connected": bool(self.hub and self.hub.auth_token)},
             "running_tasks": sorted(self.executor.running_tasks),
-            "pending_approvals": len(self.challenges),
+            "pending_approvals": len(self.pending_approvals()),
             "peers_connected": self.mesh.connected_peers(),
             "discovered": [{"device_id": d.identity.device_id, "name": d.identity.name, "address": d.address}
                            for d in (self.discovery.peers.values() if self.discovery else [])],
@@ -278,17 +337,19 @@ class JarvisNode:
     def set_scopes(self, device_id: str, scopes: List[str]) -> bool:
         return self.trust.set_scopes(device_id, parse_scopes(scopes))
 
-    def decide(self, approval_id: str, approved: bool) -> bool:
+    def decide(self, approval_id: str, approved: bool, pin: Optional[str] = None) -> bool:
         entry = self.challenges.get(approval_id)
         if entry is None or entry["future"].done():
             return False
-        entry["future"].set_result(approved)
+        entry["future"].set_result((approved, pin))
         return True
 
     def pending_approvals(self) -> List[Dict[str, Any]]:
         return [{"approval_id": k, "executor": v["executor"], "received_at": v["received_at"],
-                 **{f: v["challenge"].get(f) for f in ("task_id", "tool_name", "description", "payload", "risk_level")}}
-                for k, v in self.challenges.items()]
+                 **{f: v["challenge"].get(f) for f in ("task_id", "tool_name", "description", "payload", "risk_level", "origin",
+                                                      "expires_at", "error")}}
+                for k, v in self.challenges.items()
+                if v["executor"] != self.identity.device_id or self.executor.open_request(k) is not None]
 
 
 # --- control API (127.0.0.1 only) ---------------------------------------------------------------
@@ -306,6 +367,15 @@ class Scopes(BaseModel):
 
 class Decision(BaseModel):
     approved: bool
+    pin: Optional[str] = Field(default=None, repr=False)  # typed on the screen, for CONFIRM_PIN actions
+
+class NewPin(BaseModel):
+    pin: str = Field(min_length=4, max_length=64, repr=False)
+    current: str = Field(default="", repr=False)
+
+class AllowProject(BaseModel):
+    path: str
+    pin: str = Field(repr=False)
 
 class Ask(BaseModel):
     message: str
@@ -394,9 +464,40 @@ def build_control_app(node: JarvisNode):
 
     @app.post("/approvals/{approval_id}")
     def decide(approval_id: str, req: Decision):
-        if not node.decide(approval_id, req.approved):
+        if not node.decide(approval_id, req.approved, req.pin):
             raise HTTPException(404, "no such pending approval")
         return {"ok": True}
+
+    @app.post("/pin")
+    def set_pin(req: NewPin):
+        try:
+            if not node.set_pin(req.pin, req.current):
+                raise HTTPException(403, "the current PIN is missing, wrong or locked")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True}
+
+    @app.get("/policy")
+    def policy():
+        eng = node.gate.engine
+        return {"version": eng.version, "operations": eng.operations, "tools": eng.tools,
+                "projects": [str(p) for p in eng.projects], "safe_apps": sorted(eng.safe_apps),
+                "pin_set": bool(node.pin_verifier.pin_hash)}
+
+    @app.post("/policy/projects")
+    def allow_project(req: AllowProject):
+        try:
+            projects = node.allow_project(req.path, req.pin)
+        except PolicyError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if projects is None:
+            raise HTTPException(403, "PIN missing, wrong or locked")
+        return {"projects": projects}
+
+    @app.get("/audit")
+    def audit(limit: int = 100, task_id: Optional[str] = None):
+        return {"entries": node.gate.audit.entries(max(1, min(limit, 1000)), task_id),
+                "first_bad_entry": node.gate.audit.verify()}
 
     @app.post("/estop")
     async def estop(req: EStop):
@@ -521,9 +622,28 @@ async def serve(node: JarvisNode, control_port: int) -> None:
         await node.stop()
 
 
+def stop_all(data_dir: Path, active: bool) -> int:
+    """`jarvis-node stop-all`: cancel running and queued tasks on every device that can be reached."""
+    import httpx
+
+    try:
+        port, token = (data_dir / "control.port").read_text().strip(), (data_dir / "control.token").read_text().strip()
+        reply = httpx.post(f"http://127.0.0.1:{port}/estop", json={"active": active}, timeout=20,
+                           headers={"Authorization": f"Bearer {token}"})
+        reply.raise_for_status()
+    except (OSError, httpx.HTTPError) as exc:
+        print(f"Could not reach the JARVIS node on this device: {exc}")
+        return 1
+    print(f"this device: {'stopped' if active else 'running'}")
+    for device, state in reply.json()["devices"].items():
+        print(f"{device}: {state}")
+    return 0
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="jarvis-node")
-    ap.add_argument("command", choices=["run", "id"])
+    ap.add_argument("command", choices=["run", "id", "stop-all", "resume-all"],
+                    help="stop-all: emergency stop on every reachable device (the node must be running here)")
     ap.add_argument("--data-dir", type=Path)
     ap.add_argument("--name")
     ap.add_argument("--host", default="0.0.0.0")
@@ -534,6 +654,8 @@ def main(argv=None) -> None:
     ap.add_argument("--hub", action="store_true", default=None,
                     help="also connect to a hub (JARVIS_BRAIN_URL / JARVIS_BRAIN_WS_URL / JARVIS_CLUSTER_SECRET)")
     args = ap.parse_args(argv)
+    if args.command in ("stop-all", "resume-all"):
+        raise SystemExit(stop_all(args.data_dir or default_data_dir(), args.command == "stop-all"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
                       discovery=not args.no_discovery, discovery_port=args.discovery_port, hub=args.hub)

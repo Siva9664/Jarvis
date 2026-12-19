@@ -17,7 +17,7 @@ class TestSafetyManager(unittest.TestCase):
 
     def test_confirmation_required_for_dangerous_command(self):
         risk, reason = self.safety.evaluate("run_shell_command", {"command": "rm file.txt"}, is_dangerous_flag=True)
-        self.assertEqual(risk, RiskLevel.CONFIRM)
+        self.assertEqual(risk, RiskLevel.CONFIRM_PIN)
 
     def test_safe_read_evaluation(self):
         risk, reason = self.safety.evaluate("read_file", {"file_path": "hello.txt"}, is_dangerous_flag=False)
@@ -47,12 +47,25 @@ def test_destructive_and_download_exec_commands_are_blocked(cmd):
 
 
 @pytest.mark.parametrize("cmd", [
-    "rm -rf build", "rm -rf ./node_modules", "rm -rf /tmp/foo", "rm -rf ~/Downloads/old", "chmod -R 755 ./dist",
+    "chmod -R 755 ./dist",
     "curl -O https://x/y.sh", "shutdown -h now",
 ])
 def test_legitimate_commands_still_only_need_approval(cmd):
     risk, _ = SafetyManager(mode="standard").evaluate("run_shell_command", {"command": cmd}, is_dangerous_flag=True)
     assert risk == RiskLevel.CONFIRM
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf build", "rm -rf ./node_modules", "rm -rf /tmp/foo", "rm -rf ~/Downloads/old",
+])
+def test_deleting_files_needs_the_pin_but_is_not_blocked(cmd):
+    risk, _ = SafetyManager(mode="standard").evaluate("run_shell_command", {"command": cmd}, is_dangerous_flag=True)
+    assert risk == RiskLevel.CONFIRM_PIN
+
+
+def test_there_is_no_mode_that_skips_the_policy():
+    with pytest.raises(ValueError):
+        SafetyManager(mode="permissive")
 
 
 if __name__ == "__main__":

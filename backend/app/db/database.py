@@ -165,6 +165,15 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
         policy_version TEXT NOT NULL,
         risk_level TEXT NOT NULL
     );
+    -- The audit tables are append-only: no code path can change or delete an entry.
+    CREATE TRIGGER IF NOT EXISTS security_audit_no_update BEFORE UPDATE ON security_audit_logs
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS security_audit_no_delete BEFORE DELETE ON security_audit_logs
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS policy_audit_no_update BEFORE UPDATE ON policy_audit
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS policy_audit_no_delete BEFORE DELETE ON policy_audit
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 """
 
 class Database:

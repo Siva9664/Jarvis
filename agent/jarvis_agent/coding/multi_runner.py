@@ -10,6 +10,8 @@ from typing import Optional
 
 from pydantic import BaseModel
 
+from agent.jarvis_agent.coding.process import run_command as run_process
+
 
 class ProjectInspection(BaseModel):
     project_path: str
@@ -198,22 +200,15 @@ class UniversalProjectRunner:
             )
 
         try:
-            res = subprocess.run(
-                cmd,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=str(self.project_path),
-            )
-            success = res.returncode == 0
-            err_summary = self._extract_diagnostics(res.stdout, res.stderr) if not success else None
+            exit_code, stdout, stderr = run_process(cmd, str(self.project_path), timeout)
+            success = exit_code == 0
+            err_summary = self._extract_diagnostics(stdout, stderr) if not success else None
 
             return ExecutionOutcome(
                 command=cmd,
-                exit_code=res.returncode,
-                stdout=res.stdout,
-                stderr=res.stderr,
+                exit_code=exit_code,
+                stdout=stdout,
+                stderr=stderr,
                 success=success,
                 error_summary=err_summary,
             )

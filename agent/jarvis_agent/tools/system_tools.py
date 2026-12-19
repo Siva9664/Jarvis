@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.jarvis_agent.coding.process import run_command
 from agent.jarvis_agent.memory.personal import get_personal_memory
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
@@ -25,24 +26,28 @@ def run_shell_command(command: str, timeout: int = 60, cwd: Optional[str] = None
     Executes a shell command.
     """
     try:
-        process = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd or os.getcwd(),
-        )
-        return {
-            "stdout": process.stdout.strip(),
-            "stderr": process.stderr.strip(),
-            "exit_code": process.returncode,
-            "success": process.returncode == 0,
-        }
+        exit_code, stdout, stderr = run_command(command, cwd or os.getcwd(), timeout)
+        return {"stdout": stdout.strip(), "stderr": stderr.strip(), "exit_code": exit_code, "success": exit_code == 0}
     except subprocess.TimeoutExpired:
         return {"error": f"Command timed out after {timeout} seconds", "exit_code": -1, "success": False}
     except Exception as e:
         return {"error": str(e), "exit_code": -1, "success": False}
+
+
+@register_tool(
+    name="system_status",
+    description="Current CPU, memory, battery and temperature of this computer.",
+    dangerous=False,
+)
+def system_status() -> Dict[str, Any]:
+    import psutil
+
+    from intelligence.hardware import detect
+
+    hw = detect()
+    return {"cpu_percent": psutil.cpu_percent(interval=0.2), "ram_available_mb": hw.ram_available_mb,
+            "ram_total_mb": hw.ram_total_mb, "battery_percent": hw.battery_percent, "on_ac_power": hw.on_ac_power,
+            "max_temp_c": hw.max_temp_c, "disk_free_gb": hw.disk_free_gb}
 
 
 @register_tool(

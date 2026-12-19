@@ -6,23 +6,10 @@ from typing import Any, Dict
 
 from backend.app.db.models import DBManager
 from backend.app.policy.models import OPERATION_MODEL_MAP, PolicyDecision, RiskLevel
+from security.policy import default_engine
 
-# Static policy: operation -> risk level (could be loaded from DB in future).
-# Unknown operations are BLOCKED (fail closed).
-DEFAULT_POLICY: Dict[str, RiskLevel] = {
-    "read_info": RiskLevel.SAFE,
-    "file_read": RiskLevel.SAFE,
-    "install_package": RiskLevel.CONFIRM,
-    "shell_command": RiskLevel.CONFIRM,
-    "file_write": RiskLevel.CONFIRM,
-    "project_run": RiskLevel.CONFIRM,
-    "gui_action": RiskLevel.CONFIRM,
-    "file_delete": RiskLevel.CONFIRM_PIN,
-    "admin_op": RiskLevel.CONFIRM_PIN,
-    "home_lock": RiskLevel.CONFIRM_PIN,
-    "home_camera": RiskLevel.CONFIRM_PIN,
-    "disk_format": RiskLevel.BLOCKED,
-}
+# Operation -> risk level, from the rules every device uses (security/policy.json).
+DEFAULT_POLICY: Dict[str, RiskLevel] = default_engine().operations
 
 _AUDIT_RESULT = {
     RiskLevel.SAFE: "allow",
@@ -63,8 +50,8 @@ def evaluate(operation_payload: Dict[str, Any]) -> PolicyDecision:
     # Instantiating validates the payload (raises pydantic.ValidationError on bad input).
     model_cls(**operation_payload)
 
-    # Lookup policy rules (static for now)
-    risk = DEFAULT_POLICY.get(op_name, RiskLevel.BLOCKED)
+    risk = default_engine().evaluate(str(operation_payload.get("tool_name") or ""),
+                                     operation_payload.get("arguments") or {}, operation=op_name).risk
     allow = risk == RiskLevel.SAFE
     requires_approval = risk in (RiskLevel.CONFIRM, RiskLevel.CONFIRM_PIN)
 
@@ -76,7 +63,7 @@ def evaluate(operation_payload: Dict[str, Any]) -> PolicyDecision:
         requires_approval=requires_approval,
         requires_pin=risk == RiskLevel.CONFIRM_PIN,
         risk_level=risk,
-        policy_version="v1.0",
+        policy_version=default_engine().version,
         operation_hash=op_hash,
     )
 

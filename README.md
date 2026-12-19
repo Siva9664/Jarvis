@@ -31,7 +31,7 @@ It is built for machines nobody sits at: the hub and agents run in different cit
 | --- | --- |
 | `backend/` | The **hub**: FastAPI app (`backend/app/main.py`). Device registry, task dispatch and routing, approvals, policy engine, memory, Ollama model access, WebSockets for agents and clients. |
 | `agent/` | The **device agent** (`agent/run_agent.py`). Registers with the hub, sends heartbeats, runs dispatched tasks (shell, autonomous code fixing, GUI/Wayland and browser automation) and streams output back. |
-| `shared/` | Code used by both sides: wire formats (`protocols.py`), enums (`constants.py`) and safety rules (`safety.py`). All wire formats go through here. |
+| `shared/` | Code used by both sides: wire formats (`protocols.py`), enums (`constants.py`) and a classification-only view of the policy (`safety.py`). All wire formats go through here. |
 | `dashboard/` | React + Vite + Tailwind web UI: devices, tasks, chat, approvals. Will later be wrapped in Tauri 2 for desktop and Android. |
 | `main.py` | Developer CLI: runs the agent loop locally against Ollama (chat, voice or autonomous code repair) without a hub. |
 | `android/` | Legacy Compose skeleton, excluded from CI (see `android/README.md`). |
@@ -148,7 +148,7 @@ On deployed machines these live in `/etc/jarvis/jarvis.env` (mode 600). Never co
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint. |
 | `JARVIS_MODEL` | `qwen3:4b` | Model to use. |
 | `JARVIS_DATA_DIR` | `~/.jarvis` | Local memory database location. |
-| `JARVIS_SAFETY_MODE` | `standard` | `strict`, `standard` or `permissive`. |
+| `JARVIS_SAFETY_MODE` | `standard` | `standard` follows `security/policy.json`; `strict` also asks for SAFE actions. |
 
 ### Dashboard (build time)
 

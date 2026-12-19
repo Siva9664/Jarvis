@@ -11,7 +11,7 @@ def test_live_agent():
     settings = get_settings()
     settings.default_model = "qwen3:8b"
 
-    agent = JarvisAgent(safety_mode="permissive")
+    agent = JarvisAgent()
     print(f"Connecting to model: {agent.client.model}")
     print(f"Available tools: {agent.registry.list_tools()}")
 

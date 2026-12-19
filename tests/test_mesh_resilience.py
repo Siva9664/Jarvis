@@ -58,7 +58,8 @@ def test_ledger_decides_what_may_run_after_a_restart(tmp_path):
         assert not marker.exists() and not ex.running_tasks
         await ex.handle(chan, {**msg, "task_id": "waiting"})  # had not started: allowed, after approval
         await until(lambda: ex.pending_approvals)
-        ex.resolve_approval(next(iter(ex.pending_approvals)), True)
+        challenge = next(m for m in chan.sent if m["type"] == "approval.challenge")
+        await ex.handle(chan, {**challenge, "type": "approval.resolved", "approved": True})
         await until(lambda: ledger.get("waiting")[0] == "completed")
         assert marker.read_text() == "x\n"
     run(scenario())

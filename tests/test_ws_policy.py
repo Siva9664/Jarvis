@@ -123,7 +123,7 @@ def test_mappable_challenge_creates_pending_approval():
     assert appr["status"] == "PENDING"
     assert appr["risk_level"] == "CONFIRM"
     assert appr["operation_hash"]
-    assert appr["policy_version"] == "v1.0"
+    assert appr["policy_version"] == "v2.0"
 
 
 def test_blocked_challenge_is_rejected_and_socket_stays_open():

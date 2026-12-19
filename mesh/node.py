@@ -10,7 +10,7 @@ Security model
   revoked peer is cut off mid-session, and a link is pinned to the peer that
   authenticated on it.
 * Requests need scopes (`mesh.protocol.REQUIRED_SCOPES`); tasks additionally
-  pass the executor's allowlist, SafetyManager and owner approval.
+  pass the executor's allowlist, the policy gate and a signed owner approval.
 * Freshness + nonce replay guard on every frame.
 
 Resilience
@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Set
 
+from pydantic import ValidationError
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
@@ -47,13 +48,16 @@ from mesh.selection import Need, Offer, rank
 from security.envelope import EnvelopeError, ReplayGuard, open_envelope, seal
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
 from security.pairing import PairingError, PairingManager, short_auth_string
+from security.policy import action_hash
 from security.scopes import Scope, scope_for_operation
 from security.trust import TrustedPeer, TrustStore
+from shared.protocols import ApprovalRequest, ApprovalResponse
 
 logger = logging.getLogger("jarvis.mesh")
 
 ChatHandler = Callable[[str, str], str]  # (peer_id, message) -> reply
-ApprovalHandler = Callable[[str, Dict[str, Any]], Awaitable[Optional[bool]]]
+# (executor device, request) -> approve?, or (approve?, PIN), or None for no answer
+ApprovalHandler = Callable[[str, Dict[str, Any]], Awaitable[Any]]
 
 
 class MeshError(RuntimeError):
@@ -80,6 +84,16 @@ class DelegatedTask:
     on_output: Optional[Callable[[str, str], None]] = None
 
 
+def sign_approval(identity: DeviceIdentity, request: ApprovalRequest, approved: bool,
+                  pin: Optional[str] = None) -> ApprovalResponse:
+    """The owner's answer on this device, signed with this device's key for exactly this action."""
+    response = ApprovalResponse(approval_id=request.approval_id, task_id=request.task_id,
+                                action_hash=request.action_hash, approved=approved, approver=identity.device_id,
+                                pin=pin)
+    response.signature = identity.sign(response.signing_bytes())
+    return response
+
+
 def _is_expired(message: Dict[str, Any]) -> bool:
     return float(message.get("expires_at") or float("inf")) < time.time()
 
@@ -91,6 +105,9 @@ class _PeerChannel:
         self.node = node
         self.peer_id = peer_id
         self.prefix = f"{peer_id}/"
+        peer = node.trust.get(peer_id)
+        # Only a device the owner approves from speaks for the owner; what other peers ask is untrusted.
+        self.owner_device = peer is not None and peer.has_scope(Scope.APPROVE)
 
     async def send(self, raw: str) -> None:
         msg = json.loads(raw)
@@ -400,8 +417,10 @@ class PeerNode:
                         return
                     continue
                 if not P.allowed(peer.has_scope, msg_type):
+                    # A refused approval answer says nothing about the task itself, so the task is not named.
+                    about = None if msg_type == P.APPROVAL_RESOLVED else body.get("task_id")
                     await self.send(peer.device_id, P.ERROR, {"code": "forbidden", "request": msg_type,
-                                                              "task_id": body.get("task_id"), "rid": body.get("rid"),
+                                                              "task_id": about, "rid": body.get("rid"),
                                                               "message": f"missing scope for {msg_type}"})
                     continue
                 try:
@@ -446,8 +465,7 @@ class PeerNode:
             if self.executor is not None:
                 self.executor.cancel(f"{pid}/{body.get('task_id')}")
         elif msg_type == P.APPROVAL_RESOLVED:
-            if self.executor is not None:
-                self.executor.resolve_approval(str(body.get("approval_id")), bool(body.get("approved")))
+            await self._handle_approval_answer(peer, body)
         elif msg_type == P.ESTOP:
             await self._apply_estop(body, from_peer=pid)
         elif msg_type == P.MEMORY_PULL:
@@ -566,18 +584,41 @@ class PeerNode:
         """A peer running a task asks us (requester or owner device) to approve it."""
         if self.approval_handler is None:
             return  # no human here; the challenge times out and the task is declined
+        try:
+            request = ApprovalRequest(**body)
+        except ValidationError as exc:
+            logger.warning("Ignoring malformed approval request from %s: %s", peer.device_id, exc)
+            return
+        if request.action_hash != action_hash(request.tool_name, request.payload, request.task_id):
+            logger.warning("Ignoring approval request from %s: it does not describe what would run", peer.device_id)
+            return
         decision = await self.approval_handler(peer.device_id, body)
         if decision is None:
             return
-        target = str(body.get("executor") or peer.device_id)
-        if self.trust.get(target) is None:
+        approved, pin = decision if isinstance(decision, tuple) else (decision, None)
+        response = sign_approval(self.identity, request, bool(approved), pin)
+        await self.send(peer.device_id, P.APPROVAL_RESOLVED, response.model_dump(), queue_if_offline=True)
+
+    async def _handle_approval_answer(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
+        if self.executor is None:
             return
-        await self.send(target, P.APPROVAL_RESOLVED, {"approval_id": body.get("approval_id"),
-                                                      "approved": bool(decision)}, queue_if_offline=True)
+        try:
+            response = ApprovalResponse(**body)
+        except ValidationError:
+            logger.warning("Ignoring malformed approval answer from %s", peer.device_id)
+            return
+        ok, problem = await self.executor.answer(peer.identity, response)
+        if ok:
+            return
+        logger.warning("Approval answer from %s refused: %s", peer.device_id, problem)
+        request = self.executor.open_request(response.approval_id)
+        if request is not None and response.approved:  # still open, e.g. a mistyped PIN: ask again and say why
+            await self._send_quiet(peer.device_id, P.APPROVAL_CHALLENGE, dict(request.model_dump(mode="json"),
+                                                                             error=problem))
 
     async def _broadcast_challenge(self, requester_id: str, challenge: Dict[str, Any]) -> None:
         """Owner devices (APPROVE scope) other than the requester also see the challenge."""
-        challenge = dict(challenge, executor=self.device_id, requester=requester_id)
+        challenge = dict(challenge, requester=requester_id)
         for pid in self.connected_peers():
             peer = self.trust.get(pid)
             if pid != requester_id and peer is not None and peer.has_scope(Scope.APPROVE):
@@ -590,7 +631,24 @@ class PeerNode:
     async def emergency_stop(self, active: bool = True) -> Dict[str, Any]:
         state = {"active": active, "id": uuid.uuid4().hex, "ts": time.time(), "by": self.device_id}
         await self._apply_estop(state, from_peer=None)
-        return state
+        return dict(state, devices=await self._estop_report(active))
+
+    async def _estop_report(self, active: bool) -> Dict[str, str]:
+        """What each paired device confirmed, so nobody assumes that an unreachable device has stopped."""
+        connected = set(self.connected_peers())
+
+        async def check(pid: str) -> str:
+            if pid not in connected:
+                return "offline: will be told when it reconnects"
+            offer = await self.probe(pid, timeout=3)
+            if offer is None:
+                return "no answer"
+            if bool(offer.live.get("estop")) != active:
+                return "did not accept it (this device may not approve there)"
+            return "stopped" if active else "running"
+
+        ids = [p.device_id for p in self.trust.list()]
+        return dict(zip(ids, await asyncio.gather(*(check(i) for i in ids)), strict=True))
 
     async def _apply_estop(self, state: Dict[str, Any], from_peer: Optional[str]) -> bool:
         try:
@@ -609,9 +667,9 @@ class PeerNode:
         if self.executor is not None:
             self.executor.emergency_stop() if active else self.executor.resume()
         if active:
-            for task in self.delegated.values():
+            for task in list(self.delegated.values()):  # running there, or still waiting here for an offline device
                 if not task.future.done():
-                    await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task.message["task_id"]})
+                    await self.cancel_delegated(task.message["task_id"])
         logger.warning("Emergency stop %s (by %s)", "ACTIVE" if active else "lifted", self.estop_state["by"])
         if self.on_estop:
             self.on_estop(dict(self.estop_state))
@@ -720,10 +778,6 @@ class PeerNode:
             return
         await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task_id})
 
-    async def resolve_approval(self, executor_id: str, approval_id: str, approved: bool) -> None:
-        await self.send(executor_id, P.APPROVAL_RESOLVED, {"approval_id": approval_id, "approved": approved},
-                        queue_if_offline=True)
-
     # --- pairing (joiner side) ------------------------------------------------
     @staticmethod
     async def fetch_identity(address: str) -> PublicIdentity:
@@ -764,4 +818,4 @@ class PeerNode:
         return peer
 
 
-__all__ = ["PeerNode", "MeshError", "PeerUnavailable"]
+__all__ = ["PeerNode", "sign_approval", "MeshError", "PeerUnavailable"]

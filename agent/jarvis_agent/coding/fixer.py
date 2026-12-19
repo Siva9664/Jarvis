@@ -4,21 +4,28 @@ Iteratively executes projects/tests, parses failures, queries local LLM for code
 patches the code, and re-verifies until tests pass.
 """
 
+import difflib
 import re
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from rich.console import Console
 
 from agent.jarvis_agent.coding.runner import ExecutionResult, ProjectRunner
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
+from security.gate import PolicyDenied, no_gate
 from shared.llm.ollama_client import OllamaClient
 
 console = Console()
 
 class AutonomousFixer:
-    def __init__(self, project_path: str, client: Optional[OllamaClient] = None):
+    def __init__(self, project_path: str, client: Optional[OllamaClient] = None,
+                 perform: Callable[..., Any] = no_gate, stop: Optional[threading.Event] = None):
+        """`perform` (PolicyGate.performer) runs each command and each patch through the policy gate."""
+        self.perform = perform
+        self.stop = stop
         self.project_path = Path(project_path).expanduser().resolve()
         self.runner = ProjectRunner(str(self.project_path))
         self.client = client or OllamaClient()
@@ -59,6 +66,10 @@ class AutonomousFixer:
         Main autonomous loop: Run -> Traceback -> Fix -> Re-test.
         """
         changes_log: List[Dict[str, Any]] = []
+        command = command or self.runner.detect_project_type().get("default_command")
+        if not command:
+            return {"success": False, "iterations": 0, "changes": [],
+                    "error": "Could not work out how to run this project. Please give the command."}
 
         if verbose:
             console.print(f"[bold cyan]🔍 Starting Autonomous Runner & Fixer on:[/] {self.project_path}")
@@ -67,7 +78,9 @@ class AutonomousFixer:
             if verbose:
                 console.print(f"\n[bold yellow]─── Iteration {iteration}/{max_iterations} ───[/]")
 
-            result: ExecutionResult = self.runner.run(command=command)
+            result: ExecutionResult = self.perform(
+                "run_project_command", {"command": command, "cwd": str(self.project_path)},
+                lambda: self.runner.run(command=command, stop=self.stop))
 
             if result.success:
                 msg = f"✅ Project command succeeded with exit code 0 on iteration {iteration}!"
@@ -146,8 +159,18 @@ Rules:
                 new_code = assistant_msg.strip() + "\n"
 
             if new_code.strip() and new_code.strip() != original_code.strip():
-                with open(target_file, "w", encoding="utf-8") as f:
-                    f.write(new_code)
+                diff = "".join(difflib.unified_diff(original_code.splitlines(True), new_code.splitlines(True),
+                                                    target_file.name, target_file.name))
+
+                def apply_patch(path: Path = target_file, code: str = new_code) -> None:
+                    path.write_text(code, encoding="utf-8")
+
+                try:  # written by a model from program output, so never trusted
+                    self.perform("write_file", {"file_path": str(target_file), "content": new_code, "diff": diff},
+                                 apply_patch, untrusted=True)
+                except PolicyDenied as exc:
+                    return {"success": False, "iterations": iteration, "changes": changes_log,
+                            "error": f"The change to {target_file.name} was not made: {exc}", "proposed_diff": diff}
 
                 change_entry = {
                     "iteration": iteration,
@@ -183,6 +206,7 @@ Rules:
     dangerous=True,
     confirm_prompt="Run project and automatically patch errors",
 )
-def run_and_fix_project(project_path: str, command: Optional[str] = None, max_iterations: int = 5) -> Dict[str, Any]:
-    fixer = AutonomousFixer(project_path=project_path)
+def run_and_fix_project(project_path: str, command: Optional[str] = None, max_iterations: int = 5,
+                        _perform: Callable[..., Any] = no_gate) -> Dict[str, Any]:
+    fixer = AutonomousFixer(project_path=project_path, perform=_perform)
     return fixer.fix_and_verify(command=command, max_iterations=max_iterations, verbose=False)

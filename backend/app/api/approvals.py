@@ -58,6 +58,8 @@ async def resolve_approval(
         "approved": resolution.approved,
         "reason": resolution.reason,
         "operation_hash": appr.get("operation_hash"),
+        "action_hash": appr.get("operation_hash"),  # the device checks that this is the action it asked about
+        "pin_verified": resolution.approved and appr.get("risk_level") == RiskLevel.CONFIRM_PIN.value,
     }
     await conn_mgr.broadcast_to_clients(message)
     if appr.get("device_id"):

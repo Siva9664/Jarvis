@@ -20,7 +20,7 @@ def test_read_info_allow():
     assert decision.requires_approval is False
     assert decision.requires_pin is False
     assert decision.risk_level is RiskLevel.SAFE
-    assert decision.policy_version == "v1.0"
+    assert decision.policy_version == "v2.0"
     assert decision.operation_hash == evaluate(_op("read_info")).operation_hash
 
 
