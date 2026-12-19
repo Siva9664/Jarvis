@@ -1,6 +1,7 @@
 """Phone -> GPU PC: "fix the failing tests in <project>", with a real local model writing the patch.
 
-    python scripts/e2e_real_model.py --out trace.json [--after-training] [--repeat 2]
+    python scripts/e2e_real_model.py --out trace.json [--after-training] [--repeat 2] [--only two_files]
+                                     [--model qwen3:4b] [--think default|on|off] [--limit-minutes 30]
 
 Two complete nodes on this computer (mutual TLS, policy gate, signed approvals). The phone has no model. The owner is
 simulated (security/auto_approval.py, which only works for this script): every CONFIRM is granted, and recorded. `--scripted` replaces the model with fixed answers, to try out this
@@ -20,8 +21,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List
+
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -32,10 +36,11 @@ from intelligence.inference.base import ChatResult  # noqa: E402
 from intelligence.inference.ollama import OllamaBackend  # noqa: E402
 from intelligence.runtime import IntelligenceRuntime  # noqa: E402
 from model_lab import lab_dir  # noqa: E402
+from planning.models import NEEDS  # noqa: E402
 from security.auto_approval import AutoApprover  # noqa: E402
 from security.scopes import Scope  # noqa: E402
 
-MODEL = "qwen3:4b"
+MODEL = "qwen3:4b"  # unless --model names another one
 SCENARIOS: Dict[str, Dict[str, str]] = {
     "one_wrong_operator": {
         "calc.py": "def add(a, b):\n    return a - b\n\n\ndef double(a):\n    return a * 2\n",
@@ -87,6 +92,12 @@ class Recorder(OllamaBackend):
         return result
 
 
+def commit() -> str:
+    """The code that was tested, so that results of different versions are not mixed up."""
+    git = ["git", "-C", str(Path(__file__).resolve().parent)]
+    return subprocess.run([*git, "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
+
+
 def make_project(root: Path, name: str) -> Path:
     folder = root / "projects" / name.replace("_", "-")
     folder.mkdir(parents=True)
@@ -98,7 +109,7 @@ def make_project(root: Path, name: str) -> Path:
     return folder
 
 
-async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any]:
+async def one_run(root: Path, scenario: str, backend: Recorder, limit_s: float) -> Dict[str, Any]:
     folder = make_project(root, scenario)
     phone = JarvisNode(root / "phone", name="phone", host="127.0.0.1", port=0, discovery=False, hub=False,
                        runtime=IntelligenceRuntime(root / "phone" / "ai", backends={}))
@@ -121,12 +132,18 @@ async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any
             await asyncio.sleep(0.05)
         calls_before = len(backend.calls)
         work = phone.assistant.start(f"fix the failing tests in {folder.name}")
+        stopped = False
         while not work.finished_at:
+            if not stopped and time.time() - work.started_at > limit_s:
+                stopped = phone.assistant.cancel(work.id) or True
+            if stopped and time.time() - work.started_at > limit_s + 30:
+                break  # a model that is still writing cannot be interrupted from here
             answered = owner.answer()
             if answered:
                 approvals.append({k: answered.get(k) for k in ("approval_id", "tool_name", "risk_level", "origin",
                                                                "payload", "approved")} | {"at": time.time()})
             await asyncio.sleep(0.05)
+        finished = work.finished_at or time.time()
         previous, steps = work.started_at, []
         for step in work.steps:
             steps.append({**step, "seconds": round(step["at"] - previous, 2)})
@@ -139,8 +156,8 @@ async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any
                 before = asked.split("```\n", 1)[1].split("\n```", 1)[0]
                 call["problem"] = patch_problem(name, before, extract_code(call["answer"]))
         git = ["git", "-C", str(folder)]
-        return {"scenario": scenario, "state": work.state, "reply": work.reply, "branch": work.branch,
-                "total_seconds": round(work.finished_at - work.started_at, 1), "plan": work.plan,
+        return {"scenario": scenario, "state": "time limit" if stopped else work.state, "reply": work.reply, "branch": work.branch,
+                "total_seconds": round(finished - work.started_at, 1), "plan": work.plan,
                 "attempts": max((s.get("attempt") or 0 for s in steps), default=0), "steps": steps,
                 "schedule": work.schedule, "model_choices": work.models, "model_calls": calls, "approvals": approvals,
                 "owner_folder_clean": subprocess.run([*git, "status", "--porcelain"], capture_output=True,
@@ -150,6 +167,17 @@ async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any
     finally:
         await phone.stop()
         await gpu.stop()
+
+
+def unload(backend: Recorder, seconds: float = 60) -> None:
+    """Every run starts with the model out of memory. Each run has new nodes, which cannot know that Ollama still
+    holds the model from the run before: they would count its memory as taken and refuse to use it."""
+    backend.unload(MODEL)
+    deadline = time.monotonic() + seconds
+    while any(m.get("name") == MODEL for m in requests.get(f"{backend.base_url}/api/ps", timeout=5).json()["models"]):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{MODEL} is still in memory")
+        time.sleep(0.5)
 
 
 def wait_for_turn(after_training: bool):
@@ -171,27 +199,39 @@ def wait_for_turn(after_training: bool):
 
 
 def main() -> None:
+    global MODEL
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--repeat", type=int, default=2)
+    p.add_argument("--only", choices=sorted(SCENARIOS), help="run just this project")
     p.add_argument("--after-training", action="store_true")
     p.add_argument("--scripted", action="store_true")
+    p.add_argument("--model", default=MODEL)
+    p.add_argument("--think", choices=["default", "on", "off"], default="default",
+                   help="whether the model may think before its first patch for a file")
+    p.add_argument("--limit-minutes", type=float, default=30, help="stop a run that takes longer")
     args = p.parse_args()
+    MODEL = args.model
+    if args.think != "default":
+        NEEDS["propose_patch"] = replace(NEEDS["propose_patch"], think=args.think == "on")
     os.environ["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"  # python3 with pytest
     os.environ["JARVIS_MODEL"], os.environ["JARVIS_EMBED_MODEL"] = MODEL, ""
     lock, training = (None, None) if args.scripted else wait_for_turn(args.after_training)
     hw = detect()
     trace: Dict[str, Any] = {
-        "scripted": args.scripted, "model": MODEL, "training_stage": training, "started_at": time.time(),
+        "scripted": args.scripted, "model": MODEL, "think": args.think, "commit": commit(),
+        "training_stage": training, "started_at": time.time(),
         "machine": {"cpu": hw.cpu_model, "ram_available_mb": hw.ram_available_mb, "on_ac_power": hw.on_ac_power},
         "note": "both nodes on one computer; approvals were granted automatically", "runs": []}
     backend = Recorder(args.scripted)
     for number in range(args.repeat):
-        for scenario in SCENARIOS:
+        for scenario in [args.only] if args.only else SCENARIOS:
             with tempfile.TemporaryDirectory(prefix="jarvis-e2e-") as tmp:
                 os.environ["XDG_CACHE_HOME"] = f"{tmp}/cache"
                 try:
-                    result = asyncio.run(one_run(Path(tmp), scenario, backend))
+                    if not args.scripted:
+                        unload(backend)
+                    result = asyncio.run(one_run(Path(tmp), scenario, backend, args.limit_minutes * 60))
                 except Exception as exc:  # noqa: BLE001 - a crash is a result too
                     result = {"scenario": scenario, "state": "crashed", "error": repr(exc)}
                 trace["runs"].append({"repeat": number + 1, **result})

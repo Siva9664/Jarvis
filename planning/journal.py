@@ -247,9 +247,9 @@ class Recorded:
             return [asdict(o) for o in await self.inner.model_options(offers)]
         return [ModelOption(**o) for o in await self._noted("models", None, ask)]
 
-    async def generate(self, option: ModelOption, messages: List[Dict[str, str]]) -> str:
+    async def generate(self, option: ModelOption, messages: List[Dict[str, str]], think: Optional[bool] = None) -> str:
         return await self._noted("generate", [option.device_id, option.model, messages],
-                                 lambda: self.inner.generate(option, messages), option.device_id)
+                                 lambda: self.inner.generate(option, messages, think), option.device_id)
 
     async def converse(self, option: ModelOption, text: str) -> str:
         return await self._noted("converse", [option.device_id, option.model, text],

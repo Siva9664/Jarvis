@@ -150,6 +150,42 @@ def test_a_model_that_already_fills_the_memory_of_the_gpu_pc_is_still_used(tmp_p
     run(scenario(), timeout=60)
 
 
+@pytest.mark.parametrize("first, second", [("price.py", "slug.py"), ("slug.py", "price.py")])
+def test_the_second_attempt_goes_to_the_file_whose_test_still_fails(tmp_path, first, second):
+    """The two_files project of scripts/e2e_real_model.py, where the same file was chosen twice."""
+    from scripts.e2e_real_model import SCENARIOS
+
+    fixed = {"price.py": "def total(prices, discount=0):\n    return sum(prices) * (1 - discount)\n",
+             "slug.py": "def slug(title):\n    return title.lower().replace(' ', '-')\n"}
+
+    async def scenario():
+        folder = project(tmp_path)
+        for old in ("calc.py", "test_calc.py"):
+            (folder / old).unlink()
+        for name, text in SCENARIOS["two_files"].items():
+            (folder / name).write_text(text)
+        if first == "price.py":  # its test fails first
+            head, slug, total = (folder / "test_shop.py").read_text().split("\n\n\n")
+            (folder / "test_shop.py").write_text("\n\n\n".join([head, total.rstrip(), slug]) + "\n")
+        git(folder, "add", "-A")
+        git(folder, "commit", "-q", "-m", "shop")
+        phone = node(tmp_path, "phone", ["qwen3:0.6b"])
+        gpu = node(tmp_path, "gpu-pc", ["qwen3:4b"], [code(fixed[first]), code(fixed[second])])
+        for n in (phone, gpu):
+            await n.start()
+        gpu.add_project(str(folder))
+        await pair(phone, gpu)
+        try:
+            done, _ = await ask(phone, "fix the failing tests in app-a")
+            assert done.state == "done" and "2 attempts" in done.reply, done.reply
+            asked = [c["messages"][-1]["content"].split("content of '")[1].split("'")[0] for c in gpu.backend.calls]
+            assert asked == [first, second]
+        finally:
+            for n in (phone, gpu):
+                await n.stop()
+    run(scenario(), timeout=60)
+
+
 def test_refused_patch_changes_nothing_and_is_reported(tmp_path):
     async def scenario():
         folder = project(tmp_path)

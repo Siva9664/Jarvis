@@ -4,11 +4,11 @@ import asyncio
 
 import pytest
 
-from agent.jarvis_agent.coding.patching import extract_code, failure_files, patch_problem
+from agent.jarvis_agent.coding.patching import extract_code, failure_files, failure_tests, patch_problem
 from mesh.selection import Offer
 from planning import IntentRouter, PlanRunner, TaskType, Vocabulary, choose_device, choose_model, make_plan
 from planning.intents import Intent
-from planning.models import ModelOption, params_b
+from planning.models import NEEDS, ModelOption, params_b
 from planning.plans import MAX_FIX_ATTEMPTS
 from planning.runner import Unreachable, claims_action, judge_tests
 
@@ -273,6 +273,66 @@ def test_failure_files_point_at_the_source_not_only_the_test(tmp_path):
     assert failure_files(tmp_path, 'File "link.py", line 1') == []
 
 
+SHOP = {
+    "slug.py": "def slug(title):\n    return title.lower().replace(' ', '_')\n",
+    "price.py": "def total(prices, discount=0):\n    return sum(prices) * discount\n",
+    "test_shop.py": "from price import total\nfrom slug import slug\n\n\ndef test_slug():\n"
+                    "    assert slug('Blue Shoes') == 'blue-shoes'\n\n\ndef test_total():\n"
+                    "    assert total([10, 20]) == 30\n"}
+
+
+def write(root, files):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+
+def test_the_file_that_defines_what_the_failing_test_uses_comes_first(tmp_path):
+    write(tmp_path, SHOP)
+    slug, total = "FAILED test_shop.py::test_slug - assert", "FAILED test_shop.py::test_total - assert 0 == 30"
+    assert failure_files(tmp_path, f"test_shop.py:6: AssertionError\n{slug}") == ["slug.py", "price.py", "test_shop.py"]
+    assert failure_files(tmp_path, f"test_shop.py:10: AssertionError\n{total}")[0] == "price.py"
+    assert failure_files(tmp_path, "test_shop.py:6: AssertionError")[0] == "slug.py"  # only the line is known
+    assert failure_tests(tmp_path, f"{total}\n{slug}") == {"price.py": ["test_shop.py::test_total"],
+                                                           "slug.py": ["test_shop.py::test_slug"]}
+
+
+@pytest.mark.parametrize("files, output, expected", [
+    ({"b.py": "def f(): pass\n", "a.py": "def g(): pass\n",  # the module is imported, not the name
+      "test_x.py": "import a\nimport b\ndef test_f():\n    assert b.f()\n"}, "FAILED test_x.py::test_f", "b.py"),
+    ({"pkg/__init__.py": "from pkg.inner import f\n", "pkg/inner.py": "def f(): pass\n",  # passed on by a package
+      "tests/test_x.py": "from pkg import f\ndef test_f():\n    assert f()\n"}, "FAILED tests/test_x.py::test_f",
+     "pkg/inner.py"),
+    ({"a.py": "X = 1\n", "b.py": "class B:\n    pass\n",  # used by a fixture and by a helper
+      "conftest.py": "import pytest\nfrom b import B\n@pytest.fixture\ndef thing():\n    return B()\n",
+      "test_x.py": "import a\ndef test_f(thing):\n    assert thing.size\n"}, "FAILED test_x.py::test_f", "b.py"),
+    ({"a.py": "X = 1\n", "b.py": "def f(): pass\n",
+      "test_x.py": "from a import X\nfrom b import f\ndef check():\n    return f()\nclass TestAll:\n"
+                   "    def test_f(self):\n        assert check()\n"}, "FAILED test_x.py::TestAll::test_f", "b.py"),
+    ({"a.py": "X = 1\n", "b.py": "def f(): pass\n",  # unittest
+      "test_x.py": "import unittest\nfrom a import X\nfrom b import f\nclass T(unittest.TestCase):\n"
+                   "    def test_f(self):\n        self.assertTrue(f())\n"},
+     'File "test_x.py", line 6, in test_f\nAssertionError', "b.py"),
+    ({"a.py": "def f():\n    from c import g\n    return g()\n", "c.py": "def g(): return 1 / 0\n",
+      "test_x.py": "from a import f\ndef test_f():\n    f()\n"},  # the traceback knows better
+     "test_x.py:3: \na.py:3: in f\nc.py:1: ZeroDivisionError\nFAILED test_x.py::test_f", "c.py"),
+])
+def test_names_are_followed_to_their_definition(tmp_path, files, output, expected):
+    write(tmp_path, files)
+    assert failure_files(tmp_path, output)[0] == expected
+
+
+def test_the_search_for_a_definition_stays_in_the_project(tmp_path):
+    root = tmp_path / "project"
+    write(root, {"test_x.py": "from a import f\nfrom pytest import raises\ndef test_f():\n    assert f() and raises\n",
+                 "a.py": "from hidden import f\n", "raises.py": "def raises(): pass\n",
+                 ".venv/lib.py": "def f(): pass\n", "broken.py": "def (\n"})
+    write(tmp_path, {"outside.py": "def f(): pass\n"})
+    (root / "link.py").symlink_to(tmp_path / "outside.py")
+    output = "FAILED test_x.py::test_f\nFAILED ../outside.py::f\nFAILED gone.py::test_f"
+    assert failure_tests(root, output) == {"a.py": ["test_x.py::test_f"]}
+
+
 def test_unusable_model_answers_are_recognised():
     assert extract_code("Here:\n```python\nx = 1\n```\nDone") == "x = 1\n"
     assert patch_problem("a.py", "x = 1\n", "x = 1") and patch_problem("a.py", "x = 1\n", "def (")
@@ -335,7 +395,8 @@ class FakeWorld:
     async def model_options(self, offers):
         return [option("me", m) for m in self.models]
 
-    async def generate(self, opt, messages):
+    async def generate(self, opt, messages, think=None):
+        self.asked = [*getattr(self, "asked", []), (messages[-1]["content"], think)]
         return f"```python\n{self.answers.pop(0)}```"
 
     async def converse(self, opt, text):
@@ -458,3 +519,35 @@ def test_status_memory_and_questions():
     assert "nothing stored" in ask(world, "what do you remember about tea?").reply
     question = ask(FakeWorld(), "run the tests of nope")
     assert question.state == "needs_input" and "nope" in question.reply
+
+
+def test_a_patched_file_whose_tests_pass_now_is_not_chosen_again():
+    """The device lists price.py first both times. Only the failing tests say that it has been repaired."""
+    class Shop(FakeWorld):
+        done = ()
+
+        async def execute(self, device_id, tool, arguments, **kw):
+            if tool == "write_project_file":
+                self.done = (*self.done, arguments["path"])
+            if tool == "run_project_command" and len(set(self.done)) < 2:
+                tests = {"price.py": ["t::total"], "slug.py": ["t::slug"]}
+                return {"success": False, "result": {"exit_code": 1, "stdout": "1 failed", "failure": {
+                    "summary": "assert", "files": ["price.py", "slug.py"],
+                    "tests": {f: t for f, t in tests.items() if f not in self.done}}}}
+            if tool == "run_project_command":
+                return {"success": True, "result": {"exit_code": 0, "stdout": "2 passed"}}
+            return await super().execute(device_id, tool, arguments, **kw)
+
+    world = Shop(answers=["x = 1\n", "x = 2\n"])
+    done = ask(world, "fix the failing tests in app-a")
+    assert done.state == "done" and world.done == ("price.py", "slug.py"), done.reply
+    assert "earlier correction" not in world.asked[1][0]  # that was about the other file
+    assert world.asked[0][1] == world.asked[1][1] == NEEDS["propose_patch"].think
+
+
+def test_a_second_try_for_the_same_file_may_think():
+    world = FakeWorld(answers=["def add(a, b):\n    return 0\n", FIXED])
+    assert ask(world, "fix the failing tests in app-a").state == "done"
+    need = NEEDS["propose_patch"]
+    assert [think for _, think in world.asked] == [need.think, need.think_on_retry] and need.think_on_retry is True
+    assert "earlier correction" in world.asked[1][0]
