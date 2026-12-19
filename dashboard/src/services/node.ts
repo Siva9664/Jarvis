@@ -2,13 +2,16 @@
 // The node listens on 127.0.0.1 only; the desktop app (Tauri) reads the token from
 // <node data dir>/control.token, a browser session asks the owner to paste it once.
 
-const NODE_BASE = import.meta.env.VITE_NODE_BASE || 'http://127.0.0.1:47471'
+export const desktop = !!document.querySelector('meta[name="jarvis-desktop"]')
+const NODE_BASE = desktop ? window.location.origin : (import.meta.env.VITE_NODE_BASE || 'http://127.0.0.1:47471')
 const TOKEN_KEY = 'jarvis.node.token'
 
+// Discard the old persistent credential. Desktop and development keep it in this tab only.
+localStorage.removeItem(TOKEN_KEY)
 export const nodeToken = {
-  get: () => localStorage.getItem(TOKEN_KEY) || '',
-  set: (t: string) => localStorage.setItem(TOKEN_KEY, t.trim()),
-  clear: () => localStorage.removeItem(TOKEN_KEY),
+  get: () => sessionStorage.getItem(TOKEN_KEY) || '',
+  set: (t: string) => sessionStorage.setItem(TOKEN_KEY, t.trim()),
+  clear: () => sessionStorage.removeItem(TOKEN_KEY),
 }
 
 export class NodeError extends Error {
@@ -77,6 +80,17 @@ export interface QueuedTask {
   result: { success: boolean; error?: string | null } | null
 }
 
+export interface RunApproval {
+  approval_id: string
+  run_id: string
+  task_id: string
+  tool: string | null
+  risk: string | null
+  asked_at: number
+  decision: string | null
+  decided_at: number | null
+}
+
 export interface AssistantRun {
   waiting_for: string | null; asked_at: number | null; resumed: number
   id: string; choices: string[]; state: 'planning' | 'running' | 'done' | 'partial' | 'failed' | 'queued' | 'needs_input' | 'cancelled'
@@ -109,8 +123,16 @@ export interface Conflict { record_id: string; memory_id: string; content: strin
 export interface UpgradeResult { status: 'upgraded' | 'rolled_back'; active: string | null; health: { ok: boolean; error?: string } }
 
 export const nodeApi = {
+  transcribe: (audio: ArrayBuffer) => call<{ text: string }>('/voice/transcribe', {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: audio,
+  }),
   status: () => call<NodeStatus>('/status'),
   peers: () => call<Peer[]>('/peers'),
+  setScopes: (id: string, scopes: string[]) =>
+    post<{ updated: boolean }>(`/peers/${encodeURIComponent(id)}/scopes`, { scopes }),
+  projects: () => call<Record<string, string>>('/projects'),
+  addProject: (path: string) => post<{ name: string }>('/projects', { path }),
+  allowProject: (path: string, pin: string) => post<{ projects: string[] }>('/policy/projects', { path, pin }),
   offer: (scopes: string[]) => post<{ code: string; expires_at: number; scopes: string[] }>('/pair/offer', { scopes }),
   join: (address: string, code: string) => post<{ device_id: string; name: string; sas: string }>('/pair/join', { address, code }),
   revoke: (id: string) => post<{ revoked: boolean }>(`/peers/${id}/revoke`),
@@ -120,6 +142,7 @@ export const nodeApi = {
   setPin: (pin: string, current: string) => post('/pin', { pin, current }),
   policy: () => call<{ version: string; pin_set: boolean; projects: string[] }>('/policy'),
   audit: (limit = 30) => call<{ entries: AuditEntry[]; first_bad_entry: number | null }>(`/audit?limit=${limit}`),
+  runApprovals: (id: string) => call<RunApproval[]>(`/runs/${encodeURIComponent(id)}/approvals`),
   assistantRuns: () => call<AssistantRun[]>('/runs'),
   repeatStep: (id: string, again: boolean) => post<{ ok: boolean }>(`/runs/${id}/repeat`, { again }),
   assist: (text: string) => post<AssistantRun>('/assist', { text, wait_seconds: 1 }),

@@ -78,7 +78,9 @@ def complete_arguments(tool: str, args: Dict[str, Any], root: Path, workspaces: 
         purpose = args.get("purpose", "test")
         command = ProjectRunner(str(root)).command_for(purpose)
         if command is None:
-            raise ValueError(f"could not work out how to {'test' if purpose == 'test' else 'start'} this project")
+            action = "test" if purpose == "test" else "start"
+            raise ValueError(f"could not work out how to {action} this project. Check its scripts or register "
+                             "the individual service folders if more than one command matches.")
         return {"command": command, "cwd": str(root), "purpose": purpose}
     if tool == "inspect_project":
         return {"directory_path": str(root)}

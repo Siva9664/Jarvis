@@ -1,6 +1,7 @@
 // src/App.tsx
 import React from 'react'
 import { BrowserRouter, NavLink, Routes, Route, Navigate } from 'react-router-dom'
+import { desktop } from './services/node'
 import Overview from './pages/Overview'
 import Devices from './pages/Devices'
 import Tasks from './pages/Tasks'
@@ -19,9 +20,10 @@ const links = [
 ]
 
 function App() {
+  if (desktop) return <Node />
   return (
     <BrowserRouter>
-      <nav className="flex gap-4 px-6 py-3 border-b border-gray-800 text-sm">
+      <nav className="flex overflow-x-auto whitespace-nowrap gap-4 px-6 py-3 border-b border-gray-800 text-sm">
         {links.map(([to, label]) => (
           <NavLink key={to} to={to} className={({ isActive }) => (isActive ? 'text-white font-semibold' : 'text-gray-400')}>
             {label}

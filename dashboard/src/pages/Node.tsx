@@ -1,5 +1,7 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
+import { Dictate, Speak, Unlock } from '../components/DesktopTools'
+import { LocalProjects, PeerPermissions, RunDecisions } from '../components/NodeControls'
 import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -14,8 +16,17 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 const btn = 'px-3 py-1 rounded text-sm font-medium disabled:opacity-50'
 const input = 'bg-gray-900 border border-gray-700 rounded px-2 py-1 text-sm w-full'
 
+const panes = ['Assistant', 'Projects', 'Devices', 'Models', 'Memory', 'Safety'] as const
+
 export default function Node() {
   const [token, setToken] = useState(nodeToken.get())
+  if (!token) return <Unlock connected={setToken} />
+  return <Workspace lock={() => { nodeToken.clear(); setToken('') }} />
+}
+
+function Workspace({ lock }: { lock: () => void }) {
+  const [pane, setPane] = useState<typeof panes[number]>('Assistant')
+  const [connection, setConnection] = useState('')
   const [status, setStatus] = useState<NodeStatus | null>(null)
   const [peers, setPeers] = useState<Peer[]>([])
   const [approvals, setApprovals] = useState<Approval[]>([])
@@ -45,9 +56,9 @@ export default function Node() {
     if (!nodeToken.get()) return
     try {
       const [s, p, a, l, t] = await Promise.all([nodeApi.status(), nodeApi.peers(), nodeApi.approvals(), nodeApi.learning(), nodeApi.tasks()])
-      setStatus(s); setPeers(p); setApprovals(a); setCandidates(l.pending); setTasks(t); setError('')
+      setStatus(s); setPeers(p); setApprovals(a); setCandidates(l.pending); setTasks(t); setConnection('')
     } catch (e) {
-      setError(e instanceof NodeError && e.status === 401 ? 'Wrong control token' : `Node unreachable: ${(e as Error).message}`)
+      setConnection(e instanceof NodeError && e.status === 401 ? 'Wrong control token' : `Node unreachable: ${(e as Error).message}`)
     }
   }, [])
 
@@ -70,13 +81,12 @@ export default function Node() {
     const fast = setInterval(refresh, 2000)
     const slow = setInterval(refreshSlow, 10000)
     return () => { clearInterval(fast); clearInterval(slow) }
-  }, [refresh, refreshSlow, token])
+  }, [refresh, refreshSlow])
 
   // After this device restarted, show the plan that it is continuing.
   useEffect(() => {
-    if (!token) return
     nodeApi.assistantRuns().then(all => setWork(w => w ?? all.find(r => !r.finished_at) ?? null)).catch(() => undefined)
-  }, [token])
+  }, [])
 
   // Follow the assistant until it is finished; approvals appear in their own section meanwhile.
   useEffect(() => {
@@ -89,43 +99,52 @@ export default function Node() {
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
+    setError('')
     try { await fn(); await refresh() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
-  }
-
-  if (!token) {
-    return (
-      <div className="p-6 max-w-lg space-y-3">
-        <h1 className="text-2xl font-bold">Connect to this device</h1>
-        <p className="text-sm text-gray-400">Paste the control token from <code>~/.jarvis/node/control.token</code>. It never leaves this device.</p>
-        <input className={input} type="password" onChange={e => nodeToken.set(e.target.value)} />
-        <button className={`${btn} bg-blue-600`} onClick={() => setToken(nodeToken.get())}>Connect</button>
-      </div>
-    )
   }
 
   const estopActive = !!status?.estop?.active
 
   return (
-    <div className="p-6 space-y-4">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold">{status?.name ?? 'This device'}</h1>
-          <p className="text-xs text-gray-500">{status?.device_id} · fingerprint {status?.fingerprint}</p>
+    <div className="j-shell space-y-5">
+      <header className="j-top">
+        <div className="j-brand"><span>J</span> JARVIS</div>
+        <div className="mr-auto text-sm">
+          <b>{status?.name ?? 'This device'}</b>
+          <p className={connection ? 'text-amber-300' : 'text-emerald-300'}>
+            {connection ? 'Disconnected' : status ? 'Local node connected' : 'Connecting…'}
+          </p>
         </div>
+        <button className="btn-secondary" onClick={lock}>Lock</button>
         <button
           className={`${btn} ${estopActive ? 'bg-emerald-700' : 'bg-red-700'} text-white`}
-          disabled={busy}
+          disabled={!status || !!connection}
           onClick={() => run(async () => {
             const { devices } = await nodeApi.estop(!estopActive)
             setNotice(Object.entries(devices).map(([id, st]) => `${peers.find(p => p.device_id === id)?.name ?? id}: ${st}`).join(' · '))
           })}
         >{estopActive ? 'Lift emergency stop' : 'EMERGENCY STOP (all devices)'}</button>
       </header>
-      {error && <div className="text-amber-400 text-sm">{error}</div>}
+      <nav aria-label="Workspace" className="j-tabs">
+        {panes.map(p => <button key={p} aria-current={pane === p ? 'page' : undefined} onClick={() => setPane(p)}>{p}</button>)}
+      </nav>
+      {pane === 'Assistant' && <div className="j-hero">
+        <div><p className="j-kicker">LOCAL ASSISTANT</p>
+          <h1 className="text-2xl font-semibold">What can I help with?</h1></div>
+        <div className={`j-reactor j-reactor-small ${busy ? "j-reactor-busy" : ""}`} aria-hidden="true"><i/><i/><i/><b>J</b></div>
+        <div className="j-metrics">
+          <span><strong>{status?.peers_connected.length ?? '–'}</strong>Peers online</span>
+          <span><strong>{status?.running_tasks.length ?? '–'}</strong>Running</span>
+          <span><strong>{approvals.length}</strong>To review</span>
+        </div>
+      </div>}
+      {estopActive && <p role="alert" className="text-amber-300">Emergency stop is active. Check each device before resuming.</p>}
+      {connection && <p role="alert" className="text-amber-300">{connection}. Retrying automatically. Lock to change the key.</p>}
+      {error && <button role="alert" onClick={() => setError('')} className="text-amber-400 text-sm">{error} · Dismiss</button>}
       {notice && <div className="text-emerald-400 text-sm cursor-pointer" onClick={() => setNotice("")}>{notice}</div>}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Section title={`Approvals (${approvals.length})`}>
+        {(pane === 'Safety' || approvals.length > 0) && <Section title={`Approvals (${approvals.length})`}>
           {approvals.length === 0 && <p className="text-sm text-gray-500">Nothing waiting.</p>}
           {approvals.map(a => (
             <div key={a.approval_id} className="border border-gray-700 rounded p-2 text-sm space-y-1">
@@ -143,9 +162,9 @@ export default function Node() {
               </div>
             </div>
           ))}
-        </Section>
+        </Section>}
 
-        <Section title="Tasks sent from this device">
+        {(pane === 'Projects') && <Section title="Tasks sent from this device">
           {tasks.length === 0 && <p className="text-sm text-gray-500">None.</p>}
           {tasks.map(t => (
             <div key={t.task_id} className="flex justify-between items-center text-sm">
@@ -158,9 +177,9 @@ export default function Node() {
               {t.state !== 'done' && <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.cancelTask(t.task_id))}>Cancel</button>}
             </div>
           ))}
-        </Section>
+        </Section>}
 
-        <Section title="Audit log">
+        {(pane === 'Safety') && <Section title="Audit log">
           {audit?.first_bad_entry != null && <p className="text-sm text-red-400">Entry {audit.first_bad_entry} was altered or removed.</p>}
           {!pinSet && <p className="text-sm text-amber-400">No owner PIN is set on this device, so deleting files and security changes are refused.</p>}
           <div className="flex gap-2">
@@ -175,14 +194,23 @@ export default function Node() {
               <div key={e.seq}><span className="text-gray-500">{new Date(e.ts * 1000).toLocaleString()}</span> {e.event} {e.tool} {e.risk} — {e.outcome}{e.approver ? ` (${peers.find(p => p.device_id === e.approver)?.name ?? e.approver})` : ''}</div>
             ))}
           </div>
-        </Section>
+        </Section>}
 
-        <Section title="Ask JARVIS">
-          <textarea className={input} rows={2} value={request} onChange={e => setRequest(e.target.value)}
+        {pane === 'Projects' && <LocalProjects />}
+        {pane === 'Devices' && status && <Section title="This device">
+          <p>Peer port {status.mesh_port}</p>
+          <p className="text-xs">Device ID <code>{status.device_id}</code></p>
+          <p className="text-xs">Fingerprint <code>{status.fingerprint}</code></p>
+        </Section>}
+
+        {(pane === 'Assistant') && <Section title="Ask JARVIS">
+          <p className="text-sm text-gray-400">Run an action here or on a paired device. Review any requested permissions before approving.</p>
+          <Dictate onText={text => setRequest(r => [r, text].filter(Boolean).join(' '))} />
+          <textarea aria-label="Assistant request" className={input} rows={3} value={request} onChange={e => setRequest(e.target.value)}
             placeholder="run the tests of app-a · fix shop · open firefox · which devices are online?" />
           <div className="flex gap-2">
             <button className={`${btn} bg-blue-600`} disabled={busy || !request.trim() || (!!work && !work.finished_at)}
-              onClick={() => run(async () => { setWork(await nodeApi.assist(request)) })}>Go</button>
+              onClick={() => run(async () => { setWork(await nodeApi.assist(request)) })}>Run request</button>
             {work && !work.finished_at && <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.cancelRun(work.id))}>Cancel</button>}
             {work?.app_task && <button className={`${btn} bg-gray-700`} onClick={() => run(async () => {
               await nodeApi.cancelTask(work.app_task!)
@@ -199,6 +227,7 @@ export default function Node() {
                   <pre className="whitespace-pre-wrap text-gray-400">{s.detail}</pre>
                 </details>
               ))}
+              <Speak text={work.reply || ''} />
               {work.reply && <pre className="terminal-output whitespace-pre-wrap">{work.reply}</pre>}
               {work.state === 'needs_input' && work.choices.length > 0 && (
                 <div className="flex flex-wrap gap-2">
@@ -211,6 +240,7 @@ export default function Node() {
                   ))}
                 </div>
               )}
+              <RunDecisions key={work.id} runId={work.id} finished={!!work.finished_at} />
               {(work.schedule || work.models.length > 0) && (
                 <details className="text-xs text-gray-400">
                   <summary>Why this device and model</summary>
@@ -221,25 +251,29 @@ export default function Node() {
               )}
             </div>
           )}
-        </Section>
+        </Section>}
 
-        <Section title="Chat with a model">
-          <select className={input} value={chat.device} onChange={e => setChat({ ...chat, device: e.target.value })}>
+        {(pane === 'Assistant') && <Section title="Chat with a model">
+          <p className="text-sm text-gray-400">Ask a question without running tools. Choose where the model answers.</p>
+          <Dictate onText={text => setChat(c => ({ ...c, message: [c.message, text].filter(Boolean).join(' ') }))} />
+          <select aria-label="Answering device" className={input} value={chat.device} onChange={e => setChat({ ...chat, device: e.target.value })}>
             <option value="">This device's model</option>
             {peers.filter(p => p.connected).map(p => <option key={p.device_id} value={p.device_id}>{p.name}</option>)}
           </select>
-          <textarea className={input} rows={2} value={chat.message} onChange={e => setChat({ ...chat, message: e.target.value })} />
+          <textarea className={input} rows={2} aria-label="Chat message" value={chat.message} onChange={e => setChat({ ...chat, message: e.target.value })} />
           <button className={`${btn} bg-blue-600`} disabled={busy || !chat.message}
             onClick={() => run(async () => {
               const r = await nodeApi.chat(chat.message, chat.device || undefined)
               setChat(c => ({ ...c, reply: r.reply || r.error || '' }))
             })}>Send</button>
+          <Speak text={chat.reply} />
           {chat.reply && <pre className="terminal-output whitespace-pre-wrap">{chat.reply}</pre>}
-        </Section>
+        </Section>}
 
-        <Section title={`Devices (${peers.filter(p => !p.revoked).length} paired)`}>
+        {(pane === 'Devices') && <Section title={`Devices (${peers.filter(p => !p.revoked).length} paired)`}>
           {peers.map(p => (
-            <div key={p.device_id} className="flex justify-between items-center text-sm">
+            <div key={p.device_id} className="space-y-2 border-b border-gray-700 pb-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <span className={p.connected ? 'text-emerald-400' : 'text-gray-500'}>●</span> {p.name}
                 <span className="text-xs text-gray-500"> {p.revoked ? 'revoked' : p.scopes.join(', ')} · code {p.sas}</span>
@@ -248,11 +282,16 @@ export default function Node() {
                 <div className="flex gap-2">
                   {p.connected && <button className={`${btn} bg-gray-700`} title="Two-way sync of facts you marked as shared"
                     onClick={() => run(async () => { const r = await nodeApi.memorySync(p.device_id); setNotice(`Memory sync with ${p.name}: pulled ${r.pulled}, pushed ${r.pushed}`) })}>Sync memory</button>}
-                  <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.revoke(p.device_id))}>Revoke</button>
+                  <button className={`${btn} bg-gray-700`} onClick={() => {
+                    if (window.confirm('Permanently revoke access for ' + p.name + '?')) void run(() => nodeApi.revoke(p.device_id))
+                  }}>Revoke</button>
                 </div>
               )}
+              </div>
+              <PeerPermissions peer={p} refresh={refresh} />
             </div>
           ))}
+          <p className="text-xs text-gray-400">Pair only with a device you own. Verify the matching code on both devices.</p>
           <div className="flex gap-2">
             <button className={`${btn} bg-blue-600`} onClick={() => run(async () => setOffer(await nodeApi.offer(['status', 'chat', 'delegate'])))}>Show pairing code</button>
             {offer && <span className="font-mono text-lg tracking-widest">{offer.code}</span>}
@@ -265,9 +304,9 @@ export default function Node() {
           {status && status.discovered.length > 0 && (
             <p className="text-xs text-gray-500">On this network: {status.discovered.map(d => `${d.name} (${d.address})`).join(', ')}</p>
           )}
-        </Section>
+        </Section>}
 
-        <Section title="Model">
+        {(pane === 'Models') && <Section title="Model">
           <p className="text-sm">Profile <b>{models?.profile}</b> · active <b>{models?.active_model?.name ?? (models?.routes.chat?.[0] || '—')}</b></p>
           <p className="text-xs text-gray-500">Fallbacks: {(models?.routes.chat || []).slice(1).join(', ') || 'none'} · tools route: {models?.routes.tools?.[0] || '—'}</p>
           {resources && (
@@ -279,13 +318,20 @@ export default function Node() {
               {resources.disk_free_gb !== null ? ` ${Math.round(resources.disk_free_gb)} GB disk free` : ''}
             </p>
           )}
+          {inventory && <div className="space-y-2 text-sm">
+            <p>Available in Ollama</p>
+            {!inventory.ollama.length && <p className="text-gray-400">No models found. Start Ollama locally and install a model to use chat.</p>}
+            {inventory.ollama.map(name => <button key={name} className="btn-secondary mr-2" disabled={busy}
+              onClick={() => run(async () => { await nodeApi.switchModel(name); await refreshSlow(); setNotice('Selected ' + name) })}>{name}</button>)}
+          </div>}
           {(inventory?.registered || []).filter(m => m.status !== 'rejected').map(m => (
             <div key={m.name} className="flex justify-between items-center text-sm">
               <span>{m.name} <span className="text-xs text-gray-500">{m.backend} · {m.status}{typeof m.metrics.pass_rate === 'number' ? ` · pass ${m.metrics.pass_rate}` : ''}</span></span>
               {m.status === 'candidate' && (
                 <button className={`${btn} bg-emerald-700`} title="Promote if it scores at least as well; a live health check rolls back on failure"
                   onClick={() => run(async () => {
-                    const r = await nodeApi.upgrade(m.name, typeof m.metrics.pass_rate !== 'number')
+                    const r = await nodeApi.upgrade(m.name)
+                    await refreshSlow()
                     setNotice(r.status === 'upgraded' ? `Now running ${r.active}` : `Upgrade failed health check (${r.health.error}); still running ${r.active ?? 'the previous model'}`)
                   })}>Upgrade</button>
               )}
@@ -296,9 +342,9 @@ export default function Node() {
             <button className={`${btn} bg-blue-600`} onClick={() => run(async () => { const e = await nodeApi.install(pkgPath); setNotice(`Installed ${e.name} (checksum verified) as a candidate`); setPkgPath('') })}>Install</button>
           </div>
           <button className={`${btn} bg-gray-700`} onClick={() => run(async () => { await nodeApi.rollback(); await refreshSlow() })}>Roll back to previous model</button>
-        </Section>
+        </Section>}
 
-        <Section title="Training">
+        {(pane === 'Models') && <Section title="Training">
           {runs.length === 0 && <p className="text-sm text-gray-500">No training runs on this device. Training runs where the model lab is installed; finished models arrive here as packages.</p>}
           {runs.map(r => (
             <div key={r.run} className="text-sm space-y-1">
@@ -308,9 +354,9 @@ export default function Node() {
               {r.result && <p className="text-xs text-gray-500">validation loss {r.result.val_loss_before} → {r.result.val_loss_after}</p>}
             </div>
           ))}
-        </Section>
+        </Section>}
 
-        <Section title="Memory">
+        {(pane === 'Memory') && <Section title="Memory">
           <div className="flex gap-2">
             <input className={input} placeholder="Teach JARVIS something" value={memory.fact} onChange={e => setMemory({ ...memory, fact: e.target.value })} />
             <label className="text-xs text-gray-400 flex items-center gap-1"><input type="checkbox" checked={memory.share} onChange={e => setMemory({ ...memory, share: e.target.checked })} /> share with my devices</label>
@@ -321,9 +367,9 @@ export default function Node() {
             <button className={`${btn} bg-gray-700`} onClick={() => run(async () => { const hits = await nodeApi.search(memory.query); setMemory(m => ({ ...m, hits })) })}>Search</button>
           </div>
           {memory.hits.map(h => <p key={h.id} className="text-sm text-gray-300">• {h.content}</p>)}
-        </Section>
+        </Section>}
 
-        <Section title={`Learning — ${candidates.length} examples awaiting your approval`}>
+        {(pane === 'Memory') && <Section title={`Learning — ${candidates.length} examples awaiting your approval`}>
           <p className="text-xs text-gray-500">Nothing is used for training unless you approve it. Sensitive data is never proposed.</p>
           {conflicts.map(c => (
             <div key={c.record_id} className="text-sm border border-amber-700 rounded p-2">
@@ -341,7 +387,7 @@ export default function Node() {
               </div>
             </div>
           ))}
-        </Section>
+        </Section>}
       </div>
     </div>
   )

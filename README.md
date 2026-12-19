@@ -1,45 +1,38 @@
 # JARVIS
 
-JARVIS is one installable app that puts all of your devices — PCs, phone and home devices — under a
-single personal AI agent. You talk to it (text now, voice later); it plans the work, runs it on the
-right machine, asks your phone for approval when an action is risky, and reports back.
-
-It is built for machines nobody sits at: the hub and agents run in different cities and talk only over
-[Tailscale](https://tailscale.com), so everything is designed for drop-outs, power cuts and high latency.
+JARVIS is a personal AI agent designed around independent, paired device nodes. Each node can run its own intelligence runtime, memory, policy gate and executor. A central hub is optional, not required for peer-to-peer operation.
 
 ## Architecture
 
-```
-            phone / browser (dashboard)
-                       │  HTTPS + WebSocket over Tailscale
-                       ▼
-┌──────────────────────────────────────────┐
-│ Hub  ("Central Brain", backend/)          │   one always-on GPU machine
-│ FastAPI · SQLite · Ollama · device router │
-│ policy + approvals · audit log            │
-└──────────────────────────────────────────┘
-        ▲ WebSocket (JWT)          ▲
-        │                          │
-┌───────────────┐          ┌───────────────┐
-│ Agent (agent/)│   ...    │ Agent (agent/)│   every other machine
-│ shell · files │          │ build · GUI   │
-│ coding runner │          │ automation    │
-└───────────────┘          └───────────────┘
+```text
+Laptop node <--- mutual TLS 1.3 ---> PC node
+     |                                  |
+Local model, memory, policy       Local model, memory, policy
+     |                                  |
+Local tools and executor          Local tools and executor
 ```
 
-| Path | What it is |
+Nodes discover peers on a LAN or connect using configured Tailscale addresses. Pairing establishes trust; discovery alone does not authorize actions. The optional legacy hub provides centralized coordination when desired.
+
+| Path | Purpose |
 | --- | --- |
-| `backend/` | The **hub**: FastAPI app (`backend/app/main.py`). Device registry, task dispatch and routing, approvals, policy engine, memory, Ollama model access, WebSockets for agents and clients. |
-| `agent/` | The **device agent** (`agent/run_agent.py`). Registers with the hub, sends heartbeats, runs dispatched tasks (shell, autonomous code fixing, GUI/Wayland and browser automation) and streams output back. |
-| `shared/` | Code used by both sides: wire formats (`protocols.py`), enums (`constants.py`) and a classification-only view of the policy (`safety.py`). All wire formats go through here. |
-| `dashboard/` | React + Vite + Tailwind web UI: devices, tasks, chat, approvals. Will later be wrapped in Tauri 2 for desktop and Android. |
-| `main.py` | Developer CLI: runs the agent loop locally against Ollama (chat, voice or autonomous code repair) without a hub. |
-| `android/` | Legacy Compose skeleton, excluded from CI (see `android/README.md`). |
-| `docs/prompts/` | Phase build prompts. Phase plans go in `docs/phases/`. |
-| `scripts/` | Manual helper scripts (e.g. `smoke_live_ollama.py`, a live check against a real Ollama). |
+| `agent/` | Independent node, desktop launcher and legacy hub agent |
+| `mesh/` | Peer discovery, secure links and task delivery |
+| `intelligence/` | Local model runtime, memory and learning |
+| `planning/` | Request planning and device selection |
+| `security/` | Identity, pairing, policy and approvals |
+| `model_lab/` | Dataset, training, evaluation and model export |
+| `backend/` | Optional FastAPI hub |
+| `dashboard/` | React control interface |
+| `android/` | Legacy Android skeleton, not a verified native node |
+| `shared/` | Shared protocols and constants |
+| `tests/` | Automated verification |
 
-Every action is classified by risk (SAFE / needs confirmation / BLOCKED) and recorded in the audit log;
-risky actions wait for an approval from the dashboard.
+See [decentralized architecture](docs/decentralized-architecture.md) and [architecture gaps](docs/architecture-gap-report.md). Physical multi-device networking and native Android operation still require verification.
+
+## Quick start (Linux)
+
+From the repository root, run `bash scripts/start-local.sh` to synchronize Python dependencies, build the dashboard and launch the local desktop. Run `bash scripts/start-local.sh --check` to build and run the automated checks instead. Start Ollama separately and install a model with `ollama pull qwen3:4b` if needed. The launcher reports Ollama availability without exposing the API or changing network permissions.
 
 ## Local development
 
@@ -56,7 +49,15 @@ pip install -e ".[gui]"            # pyautogui / pynput desktop control
 pip install -e ".[browser]"        # Playwright (then: playwright install chromium)
 ```
 
-### 2. Hub (brain)
+### 2. Independent node (recommended)
+
+Start a standalone node with `jarvis-node run`. Use `jarvis-node id` to inspect its identity.
+The mesh listener accepts peer connections; pairing and the local policy gate control authorization.
+For a local desktop interface, build the dashboard (`cd dashboard && npm ci && npm run build`),
+then run `jarvis-desktop` from the installed Python environment.
+See the decentralized architecture guide for pairing and network configuration.
+
+### 3. Optional hub (legacy coordination)
 
 The hub **refuses to start** unless `JARVIS_CLUSTER_SECRET` and `JARVIS_JWT_SECRET` are set to at least
 32 characters each. Generate them once and keep them out of git:

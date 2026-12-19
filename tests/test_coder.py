@@ -15,6 +15,29 @@ class TestCodingEngine(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_project_commands_are_specific_to_the_requested_action(self):
+        runner = ProjectRunner(str(self.project_path))
+        package = self.project_path / "package.json"
+        package.write_text('{"scripts":{"dev":"vite","build":"tsc && vite build"}}')
+        self.assertEqual(runner.command_for("run"), "npm run dev")
+        self.assertIsNone(runner.command_for("test"))
+        self.assertIsNone(runner.command_for("deploy"))
+        package.write_text('{"scripts":{"start":"node index.js","dev":"vite","test":"vitest"}}')
+        self.assertEqual(runner.command_for("run"), "npm start")
+        self.assertEqual(runner.command_for("test"), "npm test")
+        (self.project_path / "main.py").touch()
+        self.assertEqual(runner.command_for("test"), "npm test")
+        self.assertIsNone(runner.command_for("run"))
+        (self.project_path / "pyproject.toml").touch()
+        self.assertIsNone(runner.command_for("test"))
+
+    def test_invalid_package_scripts_do_not_select_commands(self):
+        runner = ProjectRunner(str(self.project_path))
+        for manifest in ('[]', 'invalid', '{"scripts":["test"]}', '{"scripts":{"test":false,"dev":" "}}'):
+            (self.project_path / "package.json").write_text(manifest)
+            self.assertIsNone(runner.command_for("test"))
+            self.assertIsNone(runner.command_for("run"))
+
     def test_project_detection(self):
         # Create a sample python script
         script_file = self.project_path / "main.py"
