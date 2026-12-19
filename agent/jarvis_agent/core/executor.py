@@ -31,6 +31,7 @@ from websockets.exceptions import ConnectionClosed
 from agent.jarvis_agent.coding.process import child_env, kill_tree
 from agent.jarvis_agent.coding.project_tools import PROJECT_TOOLS, START_SECONDS, complete_arguments, explain_failure
 from agent.jarvis_agent.coding.project_tools import run as run_project_tool
+from agent.jarvis_agent.coding.workspace import WorkspaceError, Workspaces
 from agent.jarvis_agent.core.ledger import TaskLedger
 from agent.jarvis_agent.tools.system_tools import launch
 from security.gate import Grant, PolicyDenied, PolicyGate
@@ -74,6 +75,8 @@ DISPATCHABLE_TOOLS: Dict[str, ToolSpec] = {
     "run_shell_command": ToolSpec(ActionType.SHELL_COMMAND, ("command",)),
     "run_and_fix_project": ToolSpec(ActionType.PROJECT_RUN, ("project_path",)),
     "run_project_command": ToolSpec(ActionType.PROJECT_RUN, ("command", "cwd")),
+    "start_fix": ToolSpec(ActionType.PROJECT_RUN, ("project_path",)),
+    "finish_fix": ToolSpec(ActionType.PROJECT_RUN, ("workspace",)),
     "inspect_project": ToolSpec(ActionType.FILE_READ, ("directory_path",)),
     "read_project_file": ToolSpec(ActionType.FILE_READ, ("file_path",)),
     "write_project_file": ToolSpec(ActionType.FILE_WRITE, ("file_path", "diff")),
@@ -81,7 +84,7 @@ DISPATCHABLE_TOOLS: Dict[str, ToolSpec] = {
 }
 
 
-FILE_TOOLS = {"inspect_project", "read_project_file", "write_project_file"}
+FILE_TOOLS = {"start_fix", "finish_fix", "inspect_project", "read_project_file", "write_project_file"}
 
 
 def validate_dispatch(tool_name: Optional[str], args: Any) -> Optional[str]:
@@ -107,13 +110,15 @@ def _expired(data: Dict[str, Any]) -> bool:
 
 class TaskExecutor:
     def __init__(self, work_dir: Optional[Path] = None, gate: Optional[PolicyGate] = None,
-                 ledger: Optional[TaskLedger] = None):
+                 ledger: Optional[TaskLedger] = None, workspaces: Optional[Path] = None):
         self.work_dir = Path(work_dir) if work_dir else Path.home()
         self.gate = gate or PolicyGate()
         # Shows an approval on this device's own screen (set by the node); called with every challenge.
         self.on_challenge: Optional[Callable[[ApprovalRequest], None]] = None
+        self.on_challenge_closed: Optional[Callable[[str], None]] = None  # answered, timed out or cancelled
         self.projects: Optional[Callable[[], Dict[str, Path]]] = None  # project name -> folder on this device
         self._hub_approvals: set = set()  # approvals the hub may answer: only those of its own tasks
+        self.workspaces = Workspaces(workspaces, self.gate)
         self.emergency_stopped = False
         self.pending_approvals: Dict[str, asyncio.Future] = {}
         self._requests: Dict[str, ApprovalRequest] = {}
@@ -266,7 +271,8 @@ class TaskExecutor:
         task_id = str(data["task_id"])
         steps = data.get("steps") or [{"tool": data.get("tool_name"), "arguments": data.get("arguments") or {}}]
         try:
-            steps = [(s["tool"], self._in_project(data.get("project"), s["tool"], s["arguments"])) for s in steps]
+            steps = [(s["tool"], await asyncio.to_thread(self._in_project, data.get("project"), s["tool"],
+                                                         s["arguments"])) for s in steps]
         except ValueError as exc:
             await self._complete(channel, task_id, False, error=f"Rejected: {exc}")
             return
@@ -284,7 +290,7 @@ class TaskExecutor:
         for tool, args in steps:
             try:
                 res = await self._run_step(channel, task_id, data, tool, args)
-            except PolicyDenied as exc:
+            except (PolicyDenied, WorkspaceError) as exc:
                 res = {"success": False, "error": str(exc)}
             done.append({"tool": tool, "success": bool(res.get("success")), "result": res})
             if not done[-1]["success"]:
@@ -300,7 +306,7 @@ class TaskExecutor:
             root = (self.projects() if self.projects else {}).get(project or "")
             if root is None:
                 raise ValueError(f"project '{project}' is not known on this device")
-            return complete_arguments(tool, args if isinstance(args, dict) else {}, root)
+            return complete_arguments(tool, args if isinstance(args, dict) else {}, root, self.workspaces)
         if project is None or not isinstance(args, dict):
             return args
         path = (self.projects() if self.projects else {}).get(project)
@@ -313,7 +319,8 @@ class TaskExecutor:
                         args: Dict[str, Any]) -> Dict[str, Any]:
         """One step, through the policy gate. Raises PolicyDenied when it was not allowed."""
         if tool_name == "run_and_fix_project":
-            args = self._complete_fix_arguments(args)  # so the owner sees the command that will really run
+            # so the owner sees the command that will really run
+            args = await asyncio.to_thread(self._complete_fix_arguments, args)
         peer = getattr(channel, "peer_id", None)
         # The channel says whether the requester is one of the owner's approving devices; a request may also
         # declare itself untrusted, but never the opposite.
@@ -333,7 +340,7 @@ class TaskExecutor:
                 res = await self._run_fixer(channel, task_id, grant)
             elif tool_name in FILE_TOOLS:
                 try:
-                    res = await asyncio.to_thread(run_project_tool, tool_name, args)
+                    res = await asyncio.to_thread(run_project_tool, tool_name, args, self.workspaces)
                 except (OSError, ValueError) as exc:
                     res = {"success": False, "error": str(exc)}
             elif tool_name == "open_application":
@@ -345,6 +352,8 @@ class TaskExecutor:
                                             START_SECONDS if starting else None)
                 if tool_name == "run_project_command":
                     res["command"] = args["command"]
+                    if args.get("purpose") == "test":
+                        self.workspaces.tested(Path(args["cwd"]), res.get("exit_code") == 0)
                     res["failure"] = await asyncio.to_thread(explain_failure, args["cwd"], res)
             running.result(bool(res.get("success")), {k: res[k] for k in ("exit_code", "error") if res.get(k)})
         return res
@@ -354,13 +363,13 @@ class TaskExecutor:
         """The task id as the requester knows it; the mesh prefixes it with the requesting device."""
         return task_id.removeprefix(getattr(channel, "prefix", ""))
 
-    @staticmethod
-    def _complete_fix_arguments(args: Dict[str, Any]) -> Dict[str, Any]:
+    def _complete_fix_arguments(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from agent.jarvis_agent.coding.runner import ProjectRunner
 
         path = str(Path(args["project_path"]).expanduser().resolve())
         command = args.get("command") or ProjectRunner(path).detect_project_type().get("default_command")
-        return {"project_path": path, "command": command, "max_iterations": FIX_ITERATIONS}
+        return {"project_path": path, "command": command, "max_iterations": FIX_ITERATIONS,
+                "uncommitted": self.workspaces.check(Path(path))}
 
     async def _run_fixer(self, channel: Channel, task_id: str, grant: Grant) -> Dict[str, Any]:
         from agent.jarvis_agent.coding.fixer import AutonomousFixer
@@ -379,10 +388,11 @@ class TaskExecutor:
 
         args = grant.action.arguments
         fixer = AutonomousFixer(project_path=args["project_path"], perform=self.gate.performer(grant, authorize),
-                                stop=stop)
+                                stop=stop, workspaces=self.workspaces)
         try:
             return await asyncio.to_thread(fixer.fix_and_verify, command=args["command"],
-                                           max_iterations=FIX_ITERATIONS, verbose=False)
+                                           max_iterations=FIX_ITERATIONS, verbose=False,
+                                           uncommitted=args["uncommitted"])
         finally:
             stop.set()  # cancelled: the thread ends, its running command is killed, open approvals are withdrawn
             for future in waiting:
@@ -425,6 +435,8 @@ class TaskExecutor:
             self.pending_approvals.pop(approval_id, None)
             self._requests.pop(approval_id, None)
             self._hub_approvals.discard(approval_id)
+            if self.on_challenge_closed is not None:
+                self.on_challenge_closed(approval_id)
 
     async def _run_shell(self, channel: Channel, task_id: str, command: str, cwd: Optional[str],
                          timeout: int, started_after: Optional[float] = None) -> Dict[str, Any]:

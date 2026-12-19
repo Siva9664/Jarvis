@@ -25,7 +25,8 @@ def failure_files(root: Path, output: str, limit: int = 5) -> List[str]:
     """Project files behind a failure, most likely cause first, as paths relative to the project.
 
     The last project file in a traceback comes first. A failed assertion only names the test, so the project
-    modules that test imports are added. Test files come last.
+    modules that test imports are added. Test files come last. Any other file whose own assertion failed is a check
+    as well and is left out: "fixing" it would only silence the failure.
     """
     root = root.resolve()
     named = re.findall(r'File\s+"([^"]+)"', output) + re.findall(r"^\s*([\w./-]+\.\w{1,4}):\d+", output, re.M)
@@ -43,7 +44,8 @@ def failure_files(root: Path, output: str, limit: int = 5) -> List[str]:
 
     for name in reversed(named):
         add(root / name)
-    for test in [f for f in found if is_test_file(f) and f.endswith(".py")]:
+    checks = set(found[:1]) if "AssertionError" in output and found and not is_test_file(found[0]) else set()
+    for test in [f for f in found if (f in checks or is_test_file(f)) and f.endswith(".py")]:
         source = (root / test).read_text(encoding="utf-8", errors="replace")
         for module in re.findall(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))", source, re.M):
             relative = (module[0] or module[1]).replace(".", "/")
@@ -51,7 +53,7 @@ def failure_files(root: Path, output: str, limit: int = 5) -> List[str]:
                 for candidate in (base / f"{relative}.py", base / relative / "__init__.py"):
                     if candidate.is_file():
                         add(candidate)
-    return sorted(found, key=is_test_file)[:limit]
+    return sorted((f for f in found if f not in checks), key=is_test_file)[:limit]
 
 
 def patch_prompt(name: str, code: str, error: str, failed_before: Optional[str] = None) -> str:

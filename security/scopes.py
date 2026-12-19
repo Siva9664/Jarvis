@@ -34,6 +34,7 @@ OPERATION_SCOPE: Dict[str, Scope] = {
     "file_delete": Scope.FILES_WRITE,
     "shell_command": Scope.SHELL,
     "project_run": Scope.SHELL,
+    "fix_branch": Scope.SHELL,
     "install_package": Scope.SHELL,
     "gui_action": Scope.SCREEN_INPUT,
     "admin_op": Scope.ADMIN,

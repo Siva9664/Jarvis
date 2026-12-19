@@ -22,6 +22,7 @@ from tests.test_intelligence import FakeBackend
 from tests.test_mesh import run
 from tests.test_mesh_resilience import until
 from tests.test_runtime import hw
+from tests.test_workspace import git, make_repo, snapshot
 
 OWNER = [s.value for s in Scope]
 BROKEN, FIXED = "def add(a, b):\n    return a - b\n", "def add(a, b):\n    return a + b\n"
@@ -40,6 +41,8 @@ def project(root: Path, name="app-a") -> Path:
     (folder / "calc.py").write_text(BROKEN)
     (folder / "test_calc.py").write_text("from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n")
     (folder / "README.md").write_text("A small calculator.\n")
+    (folder / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    make_repo(folder)
     return folder
 
 
@@ -87,13 +90,15 @@ def test_phone_fixes_a_project_on_the_gpu_pc_with_its_model(tmp_path):
         for n in (phone, gpu, laptop):
             await n.start()
         gpu.add_project(str(folder))
+        before = snapshot(folder)
         await pair(phone, gpu)
         await pair(phone, laptop)
         try:
             done, approvals = await ask(phone, "fix the failing tests in app-a")
             assert done.state == "done", done.reply
             assert "1 passed, exit code 0" in done.reply and "2 attempts" in done.reply
-            assert (folder / "calc.py").read_text() == FIXED
+            assert snapshot(folder).keys() == before.keys() and (folder / "calc.py").read_text() == BROKEN
+            assert git(folder, "show", f"{done.branch}:calc.py") == FIXED and done.branch in done.reply
             assert done.schedule["device_id"] == gpu.identity.device_id
             assert done.schedule["considered"]["laptop"] == "does not have app-a"
             assert {m["model"] for m in done.models} == {"ollama:qwen3:4b"}  # the phone's 0.6B was refused
@@ -121,15 +126,36 @@ def test_phone_fixes_a_project_on_the_gpu_pc_with_its_model(tmp_path):
 def test_refused_patch_changes_nothing_and_is_reported(tmp_path):
     async def scenario():
         folder = project(tmp_path)
-        phone, gpu = node(tmp_path, "phone", []), node(tmp_path, "gpu-pc", ["qwen3:4b"], [code(FIXED)])
+        phone, gpu = node(tmp_path, "phone", []), node(tmp_path, "gpu-pc", ["qwen3:4b"], [code(FIXED)] * 2)
         await phone.start()
         await gpu.start()
         gpu.add_project(str(folder))
+        before = snapshot(folder)
         await pair(phone, gpu)
         try:
             done, _ = await ask(phone, "fix app-a", decide=lambda a: a["tool_name"] != "write_project_file")
-            assert done.state == "failed" and "No file in app-a was changed" in done.reply
-            assert (folder / "calc.py").read_text() == BROKEN
+            assert done.state == "failed" and "exactly as before" in done.reply
+            assert snapshot(folder) == before
+
+            # uncommitted work: the owner is asked, sees the files, and refusing changes nothing
+            (folder / "calc.py").write_text(BROKEN + "# mine\n")
+            before = snapshot(folder)
+            done, asked = await ask(phone, "fix app-a", decide=lambda a: False)
+            assert [a["tool_name"] for a in asked] == ["start_fix"] and asked[0]["payload"]["uncommitted"] == ["calc.py"]
+            assert done.state == "failed" and "I changed nothing" in done.reply
+            assert snapshot(folder) == before
+
+            # cancelled in the middle: cleaned up as well
+            started = phone.assistant.start("fix app-a")
+            for _ in range(2):  # copying uncommitted work, then the tests
+                await until(phone.pending_approvals)
+                phone.decide(phone.pending_approvals()[0]["approval_id"], True)
+                await until(lambda: not phone.pending_approvals())
+            await until(phone.pending_approvals)  # the patch
+            phone.assistant.cancel(started.id)
+            await until(lambda: started.finished_at)
+            assert started.state == "cancelled" and snapshot(folder) == before
+            await until(lambda: not phone.pending_approvals() and not gpu.pending_approvals())
         finally:
             await phone.stop()
             await gpu.stop()
@@ -261,16 +287,22 @@ def test_peers_cannot_reach_outside_a_project_or_start_the_planner(tmp_path):
 
 
 def test_file_changed_meanwhile_is_not_overwritten(tmp_path):
-    folder = project(tmp_path)
-    args = {"path": "calc.py", "content": FIXED, "expected_sha256": sha256(BROKEN)}
-    ready = complete_arguments("write_project_file", args, folder)
-    (folder / "calc.py").write_text("# edited by the owner\n")
-    with pytest.raises(ValueError, match="changed"):
-        complete_arguments("write_project_file", args, folder)
     from agent.jarvis_agent.coding.project_tools import run as run_tool
-    with pytest.raises(ValueError, match="changed"):
-        run_tool("write_project_file", ready)
-    assert (folder / "calc.py").read_text() == "# edited by the owner\n"
+    from agent.jarvis_agent.coding.workspace import Workspaces
+
+    folder, spaces = project(tmp_path), Workspaces(tmp_path / "trees")
+    args = {"path": "calc.py", "content": FIXED, "expected_sha256": sha256(BROKEN)}
+    with pytest.raises(ValueError, match="only be changed on a fix branch"):
+        complete_arguments("write_project_file", args, folder, spaces)
+    space = spaces.create(folder)
+    args["workspace"] = space.id
+    ready = complete_arguments("write_project_file", args, folder, spaces)
+    (Path(space.path) / "calc.py").write_text("# changed\n")
+    with pytest.raises(ValueError, match="has changed"):
+        complete_arguments("write_project_file", args, folder, spaces)
+    with pytest.raises(ValueError, match="has changed"):
+        run_tool("write_project_file", ready, spaces)
+    assert (Path(space.path) / "calc.py").read_text() == "# changed\n"
 
 
 def test_memory_is_searched_honestly_and_projects_that_moved_are_forgotten(tmp_path):

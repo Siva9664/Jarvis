@@ -32,7 +32,7 @@ the message is treated as chat.
 | `open_app` | open_app → report |
 | `project_analysis` | locate_project → inspect_project → summarize → report |
 | `run_tests` | locate_project → run_tests → report |
-| `fix_errors` | locate_project → run_tests → analyze_failures → propose_patch → **[CONFIRM] apply_patch** → rerun_tests → report |
+| `fix_errors` | locate_project → create_branch → run_tests → analyze_failures → propose_patch → **[CONFIRM] apply_patch** → rerun_tests → keep_or_remove_branch → report |
 | `run_app` | locate_project → start_app → report |
 | `memory_store` | store_memory → report |
 | `memory_query` | search_memory → report |
@@ -40,7 +40,22 @@ the message is treated as chat.
 
 `fix_errors` repeats analyze → rerun at most 3 times. It stops earlier if a patch is refused, no source file can be
 identified, or no suitable model is left. An invalid, shortened or repeated proposal counts as an attempt and is never
-shown for approval. Test files are never changed.
+shown for approval. Test files, and any other file whose own assertion failed, are never changed.
+
+### Where a fix happens
+
+Never in the owner's folder. The target makes a git worktree in `~/.cache/jarvis/worktrees/` on a new branch
+`jarvis/fix-<time>-<id>`. Tests and patches run there (`agent/jarvis_agent/coding/workspace.py`). This also holds for
+`run_and_fix_project`, used for queued tasks, the hub and `main.py`.
+
+- **Success:** the changed files are committed on that branch and the worktree is removed. Nothing is merged. The target
+  refuses to keep a branch unless the tests passed after the last change.
+- **Failure, refusal or cancel:** worktree and branch are removed. The reply says whether the owner's files are exactly
+  as before, which is checked by comparing them with the start.
+- **Uncommitted changes:** the fix does not start unless the owner approves a request that lists the files. They are
+  then copied to the fix branch as a separate first commit.
+- **Not possible:** projects without git or without a commit, and projects that use `node_modules`.
+- After a crash or a lost connection, leftovers are removed when the node starts again, or after two hours without use.
 
 ## Device
 
@@ -79,7 +94,7 @@ the reply are not, because that log cannot be erased.
 ## Tools added for this
 
 They take the name of a registered project, never a folder or a command: `run_project_command` (test or start),
-`inspect_project`, `read_project_file`, `write_project_file`. The target works out the real command, path and diff, and
+`inspect_project`, `start_fix`, `read_project_file`, `write_project_file`, `finish_fix`. The target works out the real command, path and diff, and
 that is what the policy gate checks and the owner sees. A file that changed after it was read is not overwritten.
 `open_application` can now also be requested from another device.
 
@@ -88,7 +103,9 @@ that is what the policy gate checks and the owner sees. A file that changed afte
 - The patch step was tested with scripted model answers, not yet with a real model.
 - The Tamil and Tanglish rules were written by a developer and need review by a native speaker.
 - Each test run and patch of a project asks for approval, unless the project's tests were allowed with the PIN.
-- If a fix fails, files that were changed stay changed. The reply names them.
+- A fix branch contains only what git tracks, plus approved uncommitted files. A project that needs ignored files
+  (a local `.env`, a virtual environment inside the folder) can fail its tests there for that reason.
+- Project commands are not sandboxed. A test that writes to an absolute path can still change files anywhere.
 - Runs are kept in memory (the last 50) and are lost when the node restarts. Queued tasks are not.
 - An app counts as started if it is still running after 8 seconds. It ends when the node stops.
 - Speeds are estimated until a model has been used once since the node started.

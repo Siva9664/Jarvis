@@ -17,6 +17,7 @@ from rich.status import Status
 
 from agent.jarvis_agent.coding.fixer import AutonomousFixer
 from agent.jarvis_agent.coding.runner import ProjectRunner
+from agent.jarvis_agent.coding.workspace import WorkspaceError, Workspaces
 from agent.jarvis_agent.core.local_agent import JarvisAgent
 from agent.jarvis_agent.core.settings import get_settings
 from agent.jarvis_agent.voice.stt import SpeechToText
@@ -86,19 +87,25 @@ def run_code_fixer(project_path: str, command: Optional[str] = None, model: Opti
     project_path = str(Path(project_path).expanduser().resolve())
     command = command or ProjectRunner(project_path).detect_project_type().get("default_command")
     gate = PolicyGate()
-    arguments = {"project_path": project_path, "command": command, "max_iterations": 5}
+    workspaces = Workspaces(gate=gate)
+    try:
+        dirty = workspaces.check(Path(project_path))
+    except WorkspaceError as exc:
+        console.print(f"[bold red]{exc}.[/bold red]")
+        return
+    arguments = {"project_path": project_path, "command": command, "max_iterations": 5, "uncommitted": dirty}
     try:
         grant = gate.authorize(Action("run_and_fix_project", arguments), cli_ask)
     except PolicyDenied as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         return
-    fixer = AutonomousFixer(project_path=project_path,
+    fixer = AutonomousFixer(project_path=project_path, workspaces=workspaces,
                             perform=gate.performer(grant, lambda a: gate.authorize(a, cli_ask)))
     if model:
         fixer.client.model = model
 
     with grant.use("run_and_fix_project", arguments) as running:
-        result = fixer.fix_and_verify(command=command, max_iterations=5, verbose=True)
+        result = fixer.fix_and_verify(command=command, max_iterations=5, verbose=True, uncommitted=dirty)
         running.result(bool(result["success"]), result.get("error") or "")
     if result["success"]:
         console.print(Panel(f"[bold green]PROJECT REPAIRED SUCCESSFULLY![/bold green]\n{result.get('message', '')}", border_style="green"))

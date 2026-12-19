@@ -96,8 +96,8 @@ def test_long_pasted_text_never_starts_anything():
     (T.OPEN_APP, ["open_app", "report"]),
     (T.PROJECT_ANALYSIS, ["locate_project", "inspect_project", "summarize", "report"]),
     (T.RUN_TESTS, ["locate_project", "run_tests", "report"]),
-    (T.FIX_ERRORS, ["locate_project", "run_tests", "analyze_failures", "propose_patch", "[CONFIRM] apply_patch",
-                    "rerun_tests", "report"]),
+    (T.FIX_ERRORS, ["locate_project", "create_branch", "run_tests", "analyze_failures", "propose_patch",
+                    "[CONFIRM] apply_patch", "rerun_tests", "keep_or_remove_branch", "report"]),
     (T.RUN_APP, ["locate_project", "start_app", "report"]),
     (T.MEMORY_STORE, ["store_memory", "report"]),
     (T.MEMORY_QUERY, ["search_memory", "report"]),
@@ -256,6 +256,9 @@ def test_failure_files_point_at_the_source_not_only_the_test(tmp_path):
     (tmp_path / "test_calc.py").write_text("from calc import add\n")
     assert failure_files(tmp_path, "test_calc.py:5: AssertionError") == ["calc.py", "test_calc.py"]
     assert failure_files(tmp_path, 'File "/etc/passwd", line 1') == []
+    (tmp_path / "check.py").write_text("from calc import add\nassert add(1, 1) == 2\n")
+    trace = 'Traceback:\n  File "check.py", line 2, in <module>\nAssertionError'
+    assert failure_files(tmp_path, trace) == ["calc.py"]  # never the check itself
     (tmp_path / "link.py").symlink_to("/etc/hostname")
     assert failure_files(tmp_path, 'File "link.py", line 1') == []
 
@@ -278,9 +281,11 @@ class FakeWorld:
     def __init__(self, answers=(), approve=True, models=("ollama:qwen3:4b",), online=True):
         self.code, self.answers, self.approve, self.models, self.online = BROKEN, list(answers), approve, models, online
         self.calls, self.logged, self.submitted, self.lost = [], [], [], 0
+        self.dirty, self.open, self.kept = [], False, None
 
     async def offers(self):
-        tools = ["run_project_command", "inspect_project", "read_project_file", "write_project_file", "open_application"]
+        tools = ["run_project_command", "inspect_project", "read_project_file", "write_project_file", "open_application",
+                 "start_fix", "finish_fix"]
         return [offer("me", tools=tools), offer("gpu", ["app-a"], tools=tools, online=self.online)]
 
     async def execute(self, device_id, tool, arguments, *, project, task_type, origin, task_id):
@@ -288,6 +293,15 @@ class FakeWorld:
         if self.lost:
             self.lost -= 1
             raise Unreachable("link down")
+        if tool == "start_fix":
+            if self.dirty and not self.approve:
+                return {"success": False, "result": {}, "error": "the project has uncommitted changes"}
+            self.open = True
+            return {"success": True, "result": {"workspace": "w", "branch": "jarvis/fix-1", "included": self.dirty}}
+        if tool == "finish_fix":
+            self.open, self.kept = False, arguments["keep"]
+            return {"success": True, "result": {"unchanged": True, "branch_removed": True, "diff_stat": "calc.py | 2 +-"}}
+        assert task_type != "fix_errors" or (self.open and arguments["workspace"] == "w")  # never in the owner's folder
         if tool == "run_project_command":
             if self.code == FIXED:
                 return {"success": True, "result": {"exit_code": 0, "stdout": "1 passed"}}
@@ -341,23 +355,26 @@ def test_fix_follows_the_template_and_reports_the_evidence():
     world = FakeWorld([FIXED])
     run = ask(world, "fix app-a")
     assert run.state == "done" and "1 passed, exit code 0" in run.reply and "calc.py" in run.reply
-    assert names(run) == [("locate_project", "done"), ("run_tests", "failed"), ("analyze_failures", "done"),
-                          ("propose_patch", "done"), ("apply_patch", "done"), ("rerun_tests", "done")]
+    assert names(run) == [("locate_project", "done"), ("create_branch", "done"), ("run_tests", "failed"),
+                          ("analyze_failures", "done"), ("propose_patch", "done"), ("apply_patch", "done"),
+                          ("rerun_tests", "done"), ("keep_or_remove_branch", "done")]
+    assert world.kept and run.branch == "jarvis/fix-1" and "jarvis/fix-1" in run.reply and "merge it yourself" in run.reply
     assert [c for c in world.calls if c[1] == "write_project_file"] == [("gpu", "write_project_file", "untrusted")]
     assert {e for e, _ in world.logged} == {"plan", "schedule", "model", "plan_result"}
 
 
-def test_fix_gives_up_after_the_limit_and_says_what_is_still_changed():
+def test_fix_gives_up_after_the_limit_and_removes_the_branch():
     world = FakeWorld([f"def add(a, b):\n    return a * b + {i}\n" for i in range(9)])
     run = ask(world, "fix app-a")
     assert run.state == "failed" and len(world.answers) == 9 - MAX_FIX_ATTEMPTS
-    assert "could not fix" in run.reply and "still changed: calc.py" in run.reply and "Fixed" not in run.reply
+    assert "could not fix" in run.reply and "exactly as before" in run.reply and "Fixed" not in run.reply
+    assert world.kept is False and run.branch is None
 
 
 def test_unusable_and_repeated_proposals_are_never_applied():
     world = FakeWorld(["def (", BROKEN, "def (:"])
     run = ask(world, "fix app-a")
-    assert run.state == "failed" and "No file in app-a was changed" in run.reply
+    assert run.state == "failed" and "exactly as before" in run.reply and world.kept is False
     assert not [c for c in world.calls if c[1] == "write_project_file"]
     wrong = "def add(a, b):\n    return 0\n"
     world = FakeWorld([wrong, wrong, wrong])
@@ -367,7 +384,18 @@ def test_unusable_and_repeated_proposals_are_never_applied():
 
 def test_refused_patch_ends_the_plan_without_a_claim():
     run = ask(FakeWorld([FIXED], approve=False), "fix app-a")
-    assert run.state == "failed" and "the owner refused" in run.reply and "No file in app-a was changed" in run.reply
+    assert run.state == "failed" and "the owner refused" in run.reply and "exactly as before" in run.reply
+
+
+def test_uncommitted_changes_stop_the_fix_before_anything_runs():
+    world = FakeWorld([FIXED], approve=False)
+    world.dirty = ["notes.txt"]
+    run = ask(world, "fix app-a")
+    assert run.state == "failed" and "uncommitted" in run.reply and "I changed nothing" in run.reply
+    assert [c[1] for c in world.calls] == ["start_fix"]
+    world = FakeWorld([FIXED])
+    world.dirty = ["notes.txt"]
+    assert "includes your uncommitted notes.txt" in ask(world, "fix app-a").reply
 
 
 def test_fix_without_a_capable_model_starts_nothing():

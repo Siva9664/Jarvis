@@ -76,8 +76,10 @@ class JarvisNode:
             PolicyEngine(local_file=self.data_dir / LOCAL_FILE_NAME, protected_dirs=[self.data_dir]),
             AuditLog(self.data_dir / "audit.db"), pin_verifier=self.pin_verifier, device_id=self.identity.device_id)
         self.executor = TaskExecutor(work_dir=work_dir or Path.home(), gate=self.gate,
-                                     ledger=TaskLedger(self.data_dir / "tasks.db"))
+                                     ledger=TaskLedger(self.data_dir / "tasks.db"),
+                                     workspaces=self._worktrees_dir())
         self.executor.on_challenge = self._on_local_challenge
+        self.executor.on_challenge_closed = self._on_local_challenge_closed
         self.executor.projects = self.projects
         self._runtime_lock = threading.Lock()
         self._peer_projects: Dict[str, List[str]] = {}  # as last written to memory
@@ -100,6 +102,11 @@ class JarvisNode:
         self.hub = None
         self._hub_task: Optional[asyncio.Task] = None
         self.assistant = Assistant(self)
+
+    def _worktrees_dir(self) -> Path:
+        """Outside the data folder, which no task may touch, and separate for every node on this computer."""
+        cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+        return cache / "jarvis" / "worktrees" / self.identity.device_id
 
     # --- components -------------------------------------------------------------
     @property
@@ -303,6 +310,11 @@ class JarvisNode:
         self._local_prompts.add(task)
         task.add_done_callback(self._local_prompts.discard)
 
+    def _on_local_challenge_closed(self, approval_id: str) -> None:
+        entry = self.challenges.get(approval_id)
+        if entry is not None and not entry["future"].done():
+            entry["future"].set_result(None)
+
     async def _on_challenge(self, executor_id: str, challenge: Dict[str, Any]) -> Optional[tuple]:
         """Show an approval on this device's screen (control API) until it is answered or expires."""
         fut = asyncio.get_running_loop().create_future()
@@ -318,6 +330,7 @@ class JarvisNode:
 
     # --- lifecycle --------------------------------------------------------------
     async def start(self) -> None:
+        await asyncio.to_thread(self.executor.workspaces.recover)
         await self.mesh.start()
         for peer in self.trust.list():
             if peer.address:

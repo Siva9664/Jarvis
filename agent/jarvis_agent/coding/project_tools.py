@@ -15,13 +15,16 @@ from typing import Any, Dict, Optional
 
 from agent.jarvis_agent.coding.patching import MAX_FILE_CHARS, failure_files
 from agent.jarvis_agent.coding.runner import ProjectRunner
+from agent.jarvis_agent.coding.workspace import Workspaces
 
 # tool -> the arguments a requester may give
 PROJECT_TOOLS: Dict[str, frozenset] = {
-    "run_project_command": frozenset({"purpose"}),
+    "start_fix": frozenset(),
+    "finish_fix": frozenset({"workspace", "keep"}),
+    "run_project_command": frozenset({"purpose", "workspace"}),
     "inspect_project": frozenset(),
-    "read_project_file": frozenset({"path"}),
-    "write_project_file": frozenset({"path", "content", "expected_sha256"}),
+    "read_project_file": frozenset({"path", "workspace"}),
+    "write_project_file": frozenset({"path", "content", "expected_sha256", "workspace"}),
 }
 START_SECONDS = 8  # an app that is still running after this counts as started
 _SKIP = {".git", "node_modules", "__pycache__", "venv", ".venv", "build", "dist", "target", ".idea", ".gradle"}
@@ -52,12 +55,22 @@ def _read(path: Path) -> str:
         return fh.read()
 
 
-def complete_arguments(tool: str, args: Dict[str, Any], root: Path) -> Dict[str, Any]:
+def complete_arguments(tool: str, args: Dict[str, Any], root: Path, workspaces: Workspaces) -> Dict[str, Any]:
     """What will really be done. Raises ValueError when the request is not acceptable."""
     root = root.resolve()
     unknown = set(args) - PROJECT_TOOLS[tool]
     if unknown:
         raise ValueError(f"'{tool}' does not take {', '.join(sorted(unknown))}")
+    if tool == "start_fix":
+        return {"project_path": str(root), "uncommitted": workspaces.check(root)}
+    if tool == "finish_fix":
+        found = workspaces.get(args.get("workspace"), root)
+        return {"project_path": str(root), "workspace": found.id, "branch": found.branch,
+                "keep": args.get("keep") is True}
+    if "workspace" in args:
+        root = Path(workspaces.get(args["workspace"], root).path).resolve()
+    elif tool == "write_project_file":
+        raise ValueError("a project may only be changed on a fix branch")
     if tool == "run_project_command":
         purpose = args.get("purpose", "test")
         command = ProjectRunner(str(root)).command_for(purpose)
@@ -80,8 +93,13 @@ def complete_arguments(tool: str, args: Dict[str, Any], root: Path) -> Dict[str,
     return {"file_path": str(path), "content": content, "diff": diff, "expected_sha256": sha256(before)}
 
 
-def run(tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+def run(tool: str, args: Dict[str, Any], workspaces: Workspaces) -> Dict[str, Any]:
     """Carry out a file tool, with the completed arguments the gate approved."""
+    if tool == "start_fix":
+        made = workspaces.create(Path(args["project_path"]), approved=args["uncommitted"])
+        return {"success": True, "workspace": made.id, "branch": made.branch, "included": made.included}
+    if tool == "finish_fix":
+        return {"success": True, **(workspaces.keep if args["keep"] else workspaces.discard)(args["workspace"])}
     if tool == "inspect_project":
         return inspect(Path(args["directory_path"]))
     path = Path(args["file_path"])
@@ -98,6 +116,7 @@ def run(tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+    workspaces.patched(path)
     return {"success": sha256(_read(path)) == sha256(args["content"]), "diff": args["diff"]}
 
 

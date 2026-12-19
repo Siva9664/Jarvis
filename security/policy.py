@@ -100,6 +100,7 @@ class PolicyEngine:
             raise PolicyError(f"cannot load policy {policy_file}: {exc}") from exc
         self.local_file = Path(local_file) if local_file else None
         self.protected_dirs = [str(Path(p).expanduser().resolve()) for p in protected_dirs]
+        self.workspaces: Dict[Path, Path] = {}  # fix worktree -> the project it belongs to (set by Workspaces)
         self.reload()
 
     # --- owner's local additions ------------------------------------------------------------
@@ -145,6 +146,9 @@ class PolicyEngine:
         risk, reason, rule = self.operations[op], f"{op.replace('_', ' ')}", f"operation:{op}"
 
         raised = [*self._path_rules(op, arguments), *self._command_rules(arguments)]
+        if arguments.get("uncommitted"):
+            raised.append(("uncommitted-work", RiskLevel.CONFIRM, "the project has uncommitted changes; they would be "
+                           "copied to the fix branch"))
         for r_rule, r_risk, r_reason in raised:
             if highest(r_risk, risk) != risk or (r_risk == risk and rule.startswith("operation:")):
                 risk, reason, rule = r_risk, r_reason, r_rule
@@ -203,6 +207,7 @@ class PolicyEngine:
                 or not isinstance(cwd, str) or _SHELL_SYNTAX.search(command):
             return None
         root = Path(cwd).expanduser().resolve()
+        root = self.workspaces.get(root, root)
         if not any(root == p or p in root.parents for p in self.projects):
             return None
         words = shlex.split(command)

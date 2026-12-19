@@ -4,6 +4,7 @@ from pathlib import Path
 
 from agent.jarvis_agent.coding.fixer import AutonomousFixer
 from agent.jarvis_agent.coding.runner import ProjectRunner
+from tests.test_workspace import make_repo
 
 
 class TestCodingEngine(unittest.TestCase):
@@ -53,6 +54,8 @@ class TestCodingEngine(unittest.TestCase):
         broken_file = self.project_path / "calc.py"
         broken_file.write_text("def divide():\n    return 10 / 0\nif __name__ == '__main__':\n    print(divide())\n")
 
+        make_repo(self.project_path)
+
         def perform(tool, arguments, run, untrusted=False):  # stands in for the policy gate
             steps.append((tool, untrusted))
             return run()
@@ -64,6 +67,7 @@ class TestCodingEngine(unittest.TestCase):
         self.assertTrue(result["success"])
         self.assertIn("5.0", result["final_output"])
         self.assertEqual(len(result["changes"]), 1)
+        self.assertIn("10 / 0", broken_file.read_text())  # fixed on a branch, not here
         self.assertEqual(steps, [("run_project_command", False), ("write_file", True), ("run_project_command", False)])
 
 if __name__ == "__main__":

@@ -65,7 +65,9 @@ class Run:
     schedule: Optional[Dict[str, Any]] = None
     models: List[Dict[str, Any]] = field(default_factory=list)
     steps: List[Dict[str, Any]] = field(default_factory=list)
+    calls: int = 0
     queued_task: Optional[str] = None
+    branch: Optional[str] = None  # fix branch left for the owner's review
     app_task: Optional[str] = None  # cancel this task to stop the app that was started
     started_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
@@ -179,7 +181,8 @@ class PlanRunner:
         """One tool on the chosen device. Returns its result; raises _Stop when it could not be carried out."""
         tries = READ_TRIES if step.tool in READ_ONLY else 1  # anything else may have run before contact was lost
         for attempt in range(1, tries + 1):
-            task_id = f"{run.id}-{len(run.steps)}-{attempt}"
+            run.calls += 1  # never reuse an id: a device runs each one only once
+            task_id = f"{run.id}-{run.calls}"
             try:
                 done = await self.world.execute(device_id, step.tool, arguments, project=intent.project,
                                                 task_type=intent.task_type.value, origin=origin, task_id=task_id)
@@ -255,8 +258,9 @@ class PlanRunner:
         raise _Stop(f"The tests of {intent.project} do not pass: {evidence}."
                     + (f"\n{summary[-1200:]}" if summary and evidence != "no tests were found" else ""))
 
-    async def _test(self, run: Run, step: Step, device: str, intent: Intent, **extra: Any):
-        res = await self._tool(run, step, device, intent, step.arguments)
+    async def _test(self, run: Run, step: Step, device: str, intent: Intent,
+                    where: Optional[Dict[str, Any]] = None, **extra: Any):
+        res = await self._tool(run, step, device, intent, {**step.arguments, **(where or {})})
         passed, evidence = judge_tests(res)
         self._note(run, step.name, "done" if passed else "failed", evidence, device=device, **extra)
         return passed, evidence, res
@@ -316,11 +320,59 @@ class PlanRunner:
         steps = {s.name: s for s in plan.steps}
         if (await self._model(run, "propose_patch", offers, device)).option is None:
             raise _Stop(f"I can't fix {project} now. {run.models[-1]['reason']} I can still run its tests.")
-        passed, evidence, res = await self._test(run, steps["run_tests"], device, intent)
+        try:
+            space = await self._tool(run, steps["create_branch"], device, intent, {})
+        except _Stop as stop:
+            raise _Stop(f"{stop}. I changed nothing in {project}.") from stop
+        run.branch = space["branch"]
+        included = f" It includes your uncommitted {', '.join(space['included'])}." if space.get("included") else ""
+        self._note(run, "create_branch", "done", f"{run.branch}.{included}", device=device)
+        kept = False
+        try:
+            changed, evidence, attempts = await self._fix_on_branch(run, intent, plan, offers, device,
+                                                                    space["workspace"])
+            if not changed:
+                return f"The tests of {project} already pass ({evidence}). I changed nothing."
+            result = await self._tool(run, steps["keep_or_remove_branch"], device, intent,
+                                      {"workspace": space["workspace"], "keep": True})
+            kept = True
+            self._note(run, "keep_or_remove_branch", "done", result["diff_stat"], device=device)
+            own = ("Your own files were not touched." if result.get("unchanged") else
+                   "Your own folder changed while I worked, but not by me.")
+            return (f"Fixed on branch {run.branch}: the tests of {project} pass there ({evidence}, {attempts} "
+                    f"attempt{'s' if attempts > 1 else ''}).{included}\n{result['diff_stat']}\n"
+                    f"{own} Review the branch and merge it yourself if you agree. {choice.reason}")
+        except _Stop as stop:
+            kept = True  # removed here, so that the reply can say how that went
+            raise _Stop(f"{stop} {await self._remove_branch(run, steps, device, intent, space['workspace'])}") from stop
+        finally:
+            if not kept:  # cancelled, or the tests passed from the start
+                await asyncio.shield(asyncio.ensure_future(
+                    self._remove_branch(run, steps, device, intent, space["workspace"])))
+
+    async def _remove_branch(self, run: Run, steps: Dict[str, Step], device: str, intent: Intent, space: str) -> str:
+        branch, project, run.branch = run.branch, intent.project, None
+        try:
+            done = await self._tool(run, steps["keep_or_remove_branch"], device, intent,
+                                    {"workspace": space, "keep": False})
+        except _Stop as stop:
+            return (f"I worked on the separate branch {branch}, not in your folder, but could not remove it yet "
+                    f"({stop}). It is removed when that device next starts.")
+        self._note(run, "keep_or_remove_branch", "done", f"removed {branch}", device=device)
+        own = ("is exactly as before" if done.get("unchanged") else
+               "was not touched by me, but something else changed it meanwhile")
+        return f"Your folder of {project} {own}" + ("." if done.get("branch_removed") else
+                                                     f". The branch {branch} could not be removed.")
+
+    async def _fix_on_branch(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer], device: str,
+                             space: str) -> Tuple[List[str], str, int]:
+        """(changed files, evidence that the tests pass, attempts). Raises _Stop when it did not work."""
+        steps, project, here = {s.name: s for s in plan.steps}, intent.project, {"workspace": space}
+        passed, evidence, res = await self._test(run, steps["run_tests"], device, intent, here)
         if passed:
-            return f"The tests of {project} already pass ({evidence}). I changed nothing."
+            return [], evidence, 0
         if evidence == "no tests were found":
-            raise _Stop(f"I found no tests in {project}, so I could not check a fix. I changed nothing.")
+            raise _Stop(f"I found no tests in {project}, so I could not check a fix.")
 
         changed: List[str] = []
         proposed: set = set()
@@ -336,7 +388,7 @@ class PlanRunner:
                 self._note(run, "analyze_failures", "failed", why, attempt=attempt)
                 break
             path = sources[0]
-            read = await self._tool(run, steps["analyze_failures"], device, intent, {"path": path})
+            read = await self._tool(run, steps["analyze_failures"], device, intent, {"path": path, **here})
             code = read["content"]
             self._note(run, "analyze_failures", "done", f"{path}: {str(failure.get('summary') or '')[-300:]}",
                        attempt=attempt)
@@ -372,30 +424,23 @@ class PlanRunner:
             proposed.add((path, new))
             self._note(run, "propose_patch", "done", model.reason, attempt=attempt)
 
-            try:  # the text came from a model that read program output, so it is never treated as the owner's
-                written = await self._tool(run, steps["apply_patch"], device, intent, {
-                    "path": path, "content": new, "expected_sha256": read["sha256"]}, origin="untrusted")
-            except _Stop as stop:
-                raise _Stop(f"{stop}{self._left(changed, project)}") from stop
+            # The text came from a model that read program output, so it is never treated as the owner's.
+            written = await self._tool(run, steps["apply_patch"], device, intent, {
+                    "path": path, "content": new, "expected_sha256": read["sha256"], **here}, origin="untrusted")
             if path not in changed:
                 changed.append(path)
             self._note(run, "apply_patch", "done", written.get("diff") or "", attempt=attempt, device=device)
 
-            passed, evidence, res = await self._test(run, steps["rerun_tests"], device, intent, attempt=attempt)
+            passed, evidence, res = await self._test(run, steps["rerun_tests"], device, intent, here,
+                                                     attempt=attempt)
             if passed:
-                return (f"Fixed: the tests of {project} now pass ({evidence}). I changed {', '.join(changed)} in "
-                        f"{attempt} attempt{'s' if attempt > 1 else ''}. {choice.reason}")
+                return changed, evidence, attempt
             summary = (res.get("failure") or {}).get("summary") or evidence
             why = f"the tests still fail ({evidence})"
             feedback = f"{(written.get('diff') or '')[:3000]}\nResult: {summary[-1500:]}"
         else:
             why = f"{why}; I stopped after {plan.max_attempts} attempts"
-        raise _Stop(f"I could not fix {project}: {why}.{self._left(changed, project)}")
-
-    @staticmethod
-    def _left(changed: List[str], project: Optional[str]) -> str:
-        return (f" These files in {project} were changed and are still changed: {', '.join(changed)}." if changed
-                else f" No file in {project} was changed.")
+        raise _Stop(f"I could not fix {project}: {why}.")
 
     async def _memory_store(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
         try:

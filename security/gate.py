@@ -199,9 +199,11 @@ class PolicyGate:
     def rerun(self, parent: Grant, tool: str, arguments: Dict[str, Any]) -> Optional[Grant]:
         """Approving `run_and_fix_project` covers running its one command again after each separately approved patch."""
         args = parent.action.arguments
+        folder = Path(str(arguments.get("cwd")))
+        folder = self.engine.workspaces.get(folder, folder)  # a fix branch of the approved project
         if tool != "run_project_command" or parent.action.tool != "run_and_fix_project" or not parent._used \
                 or arguments.get("command") != args.get("command") \
-                or Path(str(args.get("project_path"))).expanduser().resolve() != Path(str(arguments.get("cwd"))) \
+                or Path(str(args.get("project_path"))).expanduser().resolve() != folder \
                 or parent._reruns >= int(args.get("max_iterations") or 3):
             return None
         action = Action(tool, arguments, parent.action.task_id, parent.action.origin, parent.action.requester)

@@ -27,6 +27,7 @@ from shared.constants import RiskLevel
 from tests.test_intelligence import FakeBackend, _router
 from tests.test_mesh import Mesh, approve_all, run
 from tests.test_mesh_resilience import until
+from tests.test_workspace import git, make_repo
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -138,6 +139,7 @@ def test_grant_is_for_one_use_of_one_exact_action(gate):
 
 def test_fixer_without_a_gate_does_nothing(tmp_path):
     (tmp_path / "a.py").write_text("print(1)")
+    make_repo(tmp_path)
     with pytest.raises(PolicyDenied):
         AutonomousFixer(str(tmp_path), client=object()).fix_and_verify(command="touch ran", verbose=False)
     assert not (tmp_path / "ran").exists()
@@ -151,6 +153,7 @@ EXPECTED_PRIMITIVES = {
     "agent/jarvis_agent/automation/wayland_control.py": "not connected to any tool (checked below)",
     "agent/jarvis_agent/coding/autonomous_engine.py": "removes its own backup folder; its steps use the gate",
     "agent/jarvis_agent/coding/process.py": "primitive used by gated tools",
+    "agent/jarvis_agent/coding/workspace.py": "fixed git commands and its own worktree folder; used by gated tools",
     "agent/jarvis_agent/core/executor.py": "primitive, inside Grant.use",
     "agent/jarvis_agent/tools/system_tools.py": "registered tools, need a grant",
     "agent/jarvis_agent/voice/tts.py": "fixed speech programs",
@@ -186,7 +189,8 @@ def test_primitives_are_only_used_by_gated_code():
             for module in users:
                 if f"{module} import" in text or f"import agent.jarvis_agent.{module}" in text:
                     users[module].add(path.name)
-    assert users == {"coding.process": {"runner.py", "multi_runner.py", "system_tools.py", "executor.py"},
+    assert users == {"coding.process": {"runner.py", "multi_runner.py", "system_tools.py", "executor.py",
+                                        "workspace.py"},
                      "wayland_control": set(), "browser_control": set(),
                      "tools.system_tools": {"local_agent.py", "executor.py"},
                      "tools.gui_tools": {"local_agent.py"}, "coding.project_tools": {"executor.py"}}
@@ -421,6 +425,7 @@ def test_each_patch_needs_its_own_approval_with_a_diff(tmp_path, monkeypatch):
     project = tmp_path / "proj"
     project.mkdir()
     (project / "calc.py").write_text("print(10 / 0)\n")
+    make_repo(project)
 
     class Model:
         def chat(self, **kw):
@@ -443,7 +448,9 @@ def test_each_patch_needs_its_own_approval_with_a_diff(tmp_path, monkeypatch):
             assert asked[0]["payload"]["command"] == "python3 calc.py"  # shown before anything runs
             assert "+print(10 / 2)" in asked[1]["payload"]["diff"] and asked[1]["origin"] == "untrusted"
             assert result["success"] is approve_patch
-            assert (project / "calc.py").read_text() == f"print(10 / {2 if approve_patch else 0})\n"
+            assert (project / "calc.py").read_text() == "print(10 / 0)\n"  # the owner's folder is never written to
+            if approve_patch:
+                assert git(project, "show", f"{result['result']['branch']}:calc.py") == "print(10 / 2)\n"
         await m.close()
     run(scenario())
 
@@ -451,7 +458,9 @@ def test_each_patch_needs_its_own_approval_with_a_diff(tmp_path, monkeypatch):
 def test_emergency_stop_ends_a_running_project_command(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
-    (project / "slow.py").write_text("import time\nopen('started','w').close()\ntime.sleep(3)\nopen('late','w').close()\n")
+    (project / "slow.py").write_text(
+        f"import time\nopen('{tmp_path}/started','w').close()\ntime.sleep(3)\nopen('{tmp_path}/late','w').close()\n")
+    make_repo(project)
 
     async def scenario():
         m = Mesh(tmp_path)
@@ -459,12 +468,12 @@ def test_emergency_stop_ends_a_running_project_command(tmp_path):
         await m.pair(phone, gpu)
         approve_all(phone)
         job = asyncio.create_task(phone.delegate(gpu.device_id, "run_and_fix_project", {"project_path": str(project)}))
-        await until(lambda: (project / "started").exists())
+        await until(lambda: (tmp_path / "started").exists())
         report = await phone.emergency_stop()
         assert report["devices"] == {gpu.device_id: "stopped"}
         assert not (await job)["success"]
         await asyncio.sleep(3.2)
-        assert not (project / "late").exists()
+        assert not (tmp_path / "late").exists()
         await m.close()
     run(scenario())
 

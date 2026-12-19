@@ -11,8 +11,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 from rich.console import Console
 
-from agent.jarvis_agent.coding.patching import PATCH_SYSTEM, extract_code, failure_files, patch_problem, patch_prompt
+from agent.jarvis_agent.coding.patching import (
+    PATCH_SYSTEM,
+    extract_code,
+    failure_files,
+    is_test_file,
+    patch_problem,
+    patch_prompt,
+)
 from agent.jarvis_agent.coding.runner import ExecutionResult, ProjectRunner
+from agent.jarvis_agent.coding.workspace import WorkspaceError, Workspaces
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
 from security.gate import PolicyDenied, no_gate
@@ -22,37 +30,61 @@ console = Console()
 
 class AutonomousFixer:
     def __init__(self, project_path: str, client: Optional[OllamaClient] = None,
-                 perform: Callable[..., Any] = no_gate, stop: Optional[threading.Event] = None):
+                 perform: Callable[..., Any] = no_gate, stop: Optional[threading.Event] = None,
+                 workspaces: Optional[Workspaces] = None):
         """`perform` (PolicyGate.performer) runs each command and each patch through the policy gate."""
         self.perform = perform
         self.stop = stop
+        self.workspaces = workspaces or Workspaces()
         self.project_path = Path(project_path).expanduser().resolve()
         self.runner = ProjectRunner(str(self.project_path))
         self.client = client or OllamaClient()
         self.memory = SQLiteMemory()
 
     def _find_referenced_files(self, error_trace: str) -> List[Path]:
-        """Project files behind the failure. Without any hint: the first files of the project."""
-        found = [self.project_path / f for f in failure_files(self.project_path, error_trace)]
-        return found or list(self.project_path.glob("*.py"))[:3]
+        """Project files behind the failure. Empty when the output does not name any: nothing is guessed."""
+        return [self.project_path / f for f in failure_files(self.project_path, error_trace)]
 
     def fix_and_verify(
         self,
         command: Optional[str] = None,
         max_iterations: int = 5,
         verbose: bool = True,
+        uncommitted: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        """Fix the project on a separate branch (see `workspace`). Its own folder is never written to.
+
+        `uncommitted` lists the uncommitted files the owner agreed to copy to that branch.
         """
-        Main autonomous loop: Run -> Traceback -> Fix -> Re-test.
-        """
-        changes_log: List[Dict[str, Any]] = []
         command = command or self.runner.detect_project_type().get("default_command")
         if not command:
             return {"success": False, "iterations": 0, "changes": [],
                     "error": "Could not work out how to run this project. Please give the command."}
+        try:
+            space = self.workspaces.create(self.project_path, approved=uncommitted)
+        except WorkspaceError as exc:
+            return {"success": False, "iterations": 0, "changes": [], "error": f"{exc}."}
+        owner_path, kept = self.project_path, False
+        self.project_path, self.runner = Path(space.path), ProjectRunner(space.path)
+        try:
+            result = self._fix(command, max_iterations, verbose, owner_path)
+            if result["success"] and result["changes"]:
+                result.update(self.workspaces.keep(space.id))
+                kept = True
+                result["message"] += f" The fix is on branch {space.branch} for your review; nothing was merged."
+            return result
+        finally:
+            self.project_path, self.runner = owner_path, ProjectRunner(str(owner_path))
+            if not kept:
+                self.workspaces.discard(space.id)
 
+    def _fix(self, command: str, max_iterations: int, verbose: bool, owner_path: Path) -> Dict[str, Any]:
+        """
+        Main autonomous loop: Run -> Traceback -> Fix -> Re-test.
+        """
+        changes_log: List[Dict[str, Any]] = []
         if verbose:
-            console.print(f"[bold cyan]🔍 Starting Autonomous Runner & Fixer on:[/] {self.project_path}")
+            console.print(f"[bold cyan]🔍 Starting Autonomous Runner & Fixer on:[/] {owner_path}")
 
         for iteration in range(1, max_iterations + 1):
             if verbose:
@@ -61,15 +93,16 @@ class AutonomousFixer:
             result: ExecutionResult = self.perform(
                 "run_project_command", {"command": command, "cwd": str(self.project_path)},
                 lambda: self.runner.run(command=command, stop=self.stop))
+            self.workspaces.tested(self.project_path, result.success)
 
             if result.success:
                 msg = f"✅ Project command succeeded with exit code 0 on iteration {iteration}!"
                 if verbose:
                     console.print(f"[bold green]{msg}[/]")
                 self.memory.log_task(
-                    title=f"Autonomous Fix: {self.project_path.name}",
+                    title=f"Autonomous Fix: {owner_path.name}",
                     status="SUCCESS",
-                    project_path=str(self.project_path),
+                    project_path=str(owner_path),
                     log=f"Fixed in {iteration} iterations. Changes: {len(changes_log)}",
                 )
                 return {
@@ -85,7 +118,8 @@ class AutonomousFixer:
                 console.print(f"[bold red]❌ Execution failed (exit code {result.exit_code})[/]")
                 console.print(f"[dim]{result.error_summary or result.stderr[:300]}[/]")
 
-            relevant_files = self._find_referenced_files(result.error_summary or result.stderr)
+            relevant_files = [f for f in self._find_referenced_files(result.error_summary or result.stderr)
+                              if not is_test_file(f.relative_to(self.project_path).as_posix())]
             if not relevant_files:
                 return {
                     "success": False,
@@ -123,6 +157,7 @@ class AutonomousFixer:
 
                 def apply_patch(path: Path = target_file, code: str = new_code) -> None:
                     path.write_text(code, encoding="utf-8")
+                    self.workspaces.patched(path)
 
                 try:  # written by a model from program output, so never trusted
                     self.perform("write_file", {"file_path": str(target_file), "content": new_code, "diff": diff},
@@ -133,7 +168,7 @@ class AutonomousFixer:
 
                 change_entry = {
                     "iteration": iteration,
-                    "file": str(target_file),
+                    "file": target_file.relative_to(self.project_path).as_posix(),
                     "error_fixed": result.error_summary[:150] if result.error_summary else "Execution error",
                 }
                 changes_log.append(change_entry)
@@ -146,9 +181,9 @@ class AutonomousFixer:
         # If loop exhausts without success
         fail_msg = f"Failed to resolve errors after {max_iterations} iterations."
         self.memory.log_task(
-            title=f"Autonomous Fix: {self.project_path.name}",
+            title=f"Autonomous Fix: {owner_path.name}",
             status="FAILED",
-            project_path=str(self.project_path),
+            project_path=str(owner_path),
             log=fail_msg,
         )
         return {
