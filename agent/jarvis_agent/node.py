@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 
 from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
+from agent.jarvis_agent.core.ledger import TaskLedger
 from mesh import Discovery, MeshError, PeerNode
 from mesh import protocol as P
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
@@ -61,7 +62,7 @@ class JarvisNode:
         self.name = name or os.getenv("JARVIS_DEVICE_NAME") or f"{socket.gethostname()} ({platform.system()})"
         self.identity = DeviceIdentity.load_or_create(self.data_dir / "keys", self.name)
         self.trust = TrustStore(self.data_dir / "trust.db")
-        self.executor = TaskExecutor(work_dir=work_dir or Path.home())
+        self.executor = TaskExecutor(work_dir=work_dir or Path.home(), ledger=TaskLedger(self.data_dir / "tasks.db"))
         self._runtime = runtime
         self.discovery_enabled = discovery
         self.discovery_port = discovery_port
@@ -69,7 +70,8 @@ class JarvisNode:
         self.challenges: Dict[str, Dict[str, Any]] = {}  # approval_id -> challenge (+ future)
         self.mesh = PeerNode(self.identity, self.trust, host=host, port=port, executor=self.executor,
                              chat_handler=self._peer_chat, capabilities={},
-                             memory_export=self._memory_export, memory_apply=self._memory_apply)
+                             memory_export=self._memory_export, memory_apply=self._memory_apply,
+                             live_status=self.live_status, estop_path=self.data_dir / "estop.json")
         self.mesh.approval_handler = self._on_challenge
         self.control_token = self._load_token()
         # Optional hub compatibility: on when asked, or when a hub is configured in the environment.
@@ -111,9 +113,17 @@ class JarvisNode:
             })
         return caps
 
+    def live_status(self) -> Dict[str, Any]:
+        from intelligence.hardware import detect
+
+        hw = detect()
+        return {"ram_available_mb": hw.ram_available_mb, "battery_percent": hw.battery_percent,
+                "on_ac_power": hw.on_ac_power, "max_temp_c": hw.max_temp_c,
+                "running_tasks": len(self.executor.running_tasks)}
+
     # --- memory sync (shared records only; scopes enforced by the mesh) ---------------------------
     def _memory_export(self, peer_id: str, since: float) -> List[Dict[str, Any]]:
-        return self.runtime.memory.export_changes(since)
+        return self.runtime.memory.export_changes(since, to_device=peer_id)
 
     def _memory_apply(self, peer_id: str, records: List[Dict[str, Any]]) -> Dict[str, int]:
         from intelligence.learning import screen_synced
@@ -122,7 +132,7 @@ class JarvisNode:
         stats = self.runtime.memory.apply_changes(keep, from_device=peer_id)
         return {**stats, "rejected": dropped}
 
-    def _sync_state(self) -> Dict[str, float]:
+    def _sync_state(self) -> Dict[str, Any]:
         try:
             return json.loads((self.data_dir / "memory_sync.json").read_text())
         except (OSError, ValueError):
@@ -131,17 +141,22 @@ class JarvisNode:
     async def sync_memory(self, peer_id: str) -> Dict[str, Any]:
         """Two-way sync of shared memory with one peer: pull their changes since last time, push ours."""
         state = self._sync_state()
-        last = float(state.get(peer_id, 0.0))
-        started = time.time()
-        pulled = await self.mesh.pull_memory(peer_id, since=last)
+        seen = state.get(peer_id)
+        seen = dict(seen) if isinstance(seen, dict) else {}  # {"pulled": their clock, "pushed": our clock}
+        pulled, cursor = await self.mesh.pull_memory_page(peer_id, since=float(seen.get("pulled", 0.0)))
         applied = await asyncio.to_thread(self._memory_apply, peer_id, pulled)
-        ours = [r for r in await asyncio.to_thread(self.runtime.memory.export_changes, last)
-                if r.get("origin_device") != peer_id]  # don't echo the peer's own records back
+        if cursor is not None:
+            seen["pulled"] = cursor
+        started = time.time()
+        ours = await asyncio.to_thread(self._memory_export, peer_id, float(seen.get("pushed", 0.0)))
+        pushed: Dict[str, Any] = {}
         try:
-            pushed = await self.mesh.push_memory(peer_id, ours) if ours else {}
+            for i in range(0, len(ours), P.MAX_SYNC_RECORDS):
+                pushed = await self.mesh.push_memory(peer_id, ours[i:i + P.MAX_SYNC_RECORDS])
+            seen["pushed"] = started
         except (MeshError, asyncio.TimeoutError) as exc:
             pushed = {"error": str(exc)}  # e.g. the peer did not grant us memory_write; the pull still counts
-        state[peer_id] = started
+        state[peer_id] = seen
         (self.data_dir / "memory_sync.json").write_text(json.dumps(state))
         return {"pulled": len(pulled), "applied": applied, "pushed": len(ours), "peer_stats": pushed}
 
@@ -297,7 +312,7 @@ class Ask(BaseModel):
     device: Optional[str] = None  # None = this device's own model
 
 class Delegate(BaseModel):
-    device: str
+    device: Optional[str] = None  # None = the most suitable connected device
     tool: str
     arguments: Dict[str, Any]
     timeout_seconds: int = 600
@@ -390,6 +405,8 @@ def build_control_app(node: JarvisNode):
     @app.post("/delegate")
     async def delegate(req: Delegate):
         try:
+            if req.device is None:
+                return await node.mesh.delegate_best(req.tool, req.arguments, timeout_seconds=req.timeout_seconds)
             return await node.mesh.delegate(req.device, req.tool, req.arguments, timeout_seconds=req.timeout_seconds)
         except MeshError as exc:
             raise HTTPException(409, str(exc)) from exc

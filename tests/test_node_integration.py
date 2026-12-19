@@ -145,3 +145,26 @@ def test_two_nodes_without_hub(cluster):
     wait_for(lambda: not gpu.get("/status").json()["estop"]["active"], what="resume")
     assert gpu.post(f"/peers/{phone_id}/revoke").json()["revoked"]
     wait_for(lambda: phone_id not in gpu.get("/status").json()["peers_connected"], what="revoked link cut")
+
+
+def test_power_cut_during_a_task_is_reported_and_the_task_is_not_run_twice(cluster):
+    """Two real processes; the worker is killed with SIGKILL while a task is running."""
+    import concurrent.futures as cf
+
+    gpu, phone = cluster("gpu"), cluster("phone")
+    gpu_id = gpu.get("/status").json()["device_id"]
+    code = gpu.post("/pair/offer", {"scopes": ["status", "delegate", "shell", "approve"]}).json()["code"]
+    phone.post("/pair/join", {"address": f"127.0.0.1:{gpu.port}", "code": code})
+    wait_for(lambda: gpu_id in phone.get("/status").json()["peers_connected"], what="link up")
+    runs = gpu.dir.parent / "runs.txt"
+    with cf.ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(phone.post, "/delegate", {"device": gpu_id, "tool": "run_shell_command",
+                                                    "arguments": {"command": f"echo x >> {runs}; sleep 3"}}, 60)
+        wait_for(lambda: phone.get("/approvals").json(), what="approval challenge")
+        phone.post(f"/approvals/{phone.get('/approvals').json()[0]['approval_id']}", {"approved": True})
+        wait_for(runs.exists, what="task running")
+        gpu.kill()
+        gpu.start()
+        result = fut.result(timeout=50).json()
+    assert not result["success"] and "interrupted" in result["error"]
+    assert runs.read_text() == "x\n"

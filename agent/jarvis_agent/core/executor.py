@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from typing import Any, Dict, Optional, Protocol
 
 from websockets.exceptions import ConnectionClosed
 
+from agent.jarvis_agent.core.ledger import TaskLedger
 from shared.constants import ActionType
 from shared.safety import RiskLevel, SafetyManager
 
@@ -38,6 +40,8 @@ MAX_TASK_SECONDS = 3600
 APPROVAL_TIMEOUT_SECONDS = 300
 MAX_OUTPUT_CHUNK = 16_000
 REMEMBERED_COMPLETIONS = 256
+CLOCK_SKEW_SECONDS = 60
+INTERRUPTED = "interrupted: this device restarted while the task was running; it was not run again"
 
 
 class Channel(Protocol):
@@ -79,8 +83,17 @@ def validate_dispatch(tool_name: Optional[str], args: Any) -> Optional[str]:
     return None
 
 
+def _expired(data: Dict[str, Any]) -> bool:
+    """The requester stopped waiting for this task (it was queued while we were offline)."""
+    try:
+        return float(data["expires_at"]) + CLOCK_SKEW_SECONDS < time.time()
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 class TaskExecutor:
-    def __init__(self, work_dir: Optional[Path] = None, safety: Optional[SafetyManager] = None):
+    def __init__(self, work_dir: Optional[Path] = None, safety: Optional[SafetyManager] = None,
+                 ledger: Optional[TaskLedger] = None):
         self.work_dir = Path(work_dir) if work_dir else Path.home()
         self.safety = safety or SafetyManager(mode="standard")
         self.emergency_stopped = False
@@ -89,6 +102,7 @@ class TaskExecutor:
         # task_id -> completion message, so a retried dispatch of a finished task
         # gets its original result instead of running again.
         self.completed: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self.ledger = ledger  # the same knowledge across restarts
         self._slots: Optional[asyncio.Semaphore] = None
 
     @property
@@ -107,6 +121,19 @@ class TaskExecutor:
             if task_id in self.completed:
                 await self._send(channel, self.completed[task_id])
                 return
+            if self.ledger is not None:
+                state, completion = self.ledger.get(task_id)
+                if state == "completed" and completion:
+                    await self._send(channel, completion)
+                    return
+                if state == "executing":
+                    await self._complete(channel, task_id, False, error=INTERRUPTED)
+                    return
+            if _expired(data):
+                await self._complete(channel, task_id, False, error="expired before it could start")
+                return
+            if self.ledger is not None:
+                self.ledger.mark(task_id, "accepted")
             task = asyncio.create_task(self._run_task(channel, data))
             self.running_tasks[task_id] = task
             task.add_done_callback(lambda _t, tid=task_id: self.running_tasks.pop(tid, None))
@@ -165,6 +192,8 @@ class TaskExecutor:
         message = {"type": "task.completed", "task_id": task_id, "success": success,
                    "result": result or {}, "error": error}
         self.completed[task_id] = message
+        if self.ledger is not None:
+            self.ledger.mark(task_id, "completed", message)
         while len(self.completed) > REMEMBERED_COMPLETIONS:
             self.completed.popitem(last=False)
         if not await self._send(channel, message):
@@ -205,7 +234,12 @@ class TaskExecutor:
             if not await self._request_approval(channel, task_id, tool_name, args, reason, risk):
                 await self._complete(channel, task_id, False, error="Declined, rejected by policy, or timed out.")
                 return
+            if _expired(data):
+                await self._complete(channel, task_id, False, error="expired before it was approved")
+                return
 
+        if self.ledger is not None:
+            self.ledger.mark(task_id, "executing")
         if tool_name == "run_and_fix_project":
             from agent.jarvis_agent.coding.fixer import AutonomousFixer
 

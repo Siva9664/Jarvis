@@ -30,10 +30,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Set
 
 from websockets.asyncio.client import connect as ws_connect
@@ -41,6 +43,7 @@ from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from mesh import protocol as P
+from mesh.selection import Need, Offer, rank
 from security.envelope import EnvelopeError, ReplayGuard, open_envelope, seal
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
 from security.pairing import PairingError, PairingManager, short_auth_string
@@ -77,6 +80,10 @@ class DelegatedTask:
     on_output: Optional[Callable[[str, str], None]] = None
 
 
+def _is_expired(message: Dict[str, Any]) -> bool:
+    return float(message.get("expires_at") or float("inf")) < time.time()
+
+
 class _PeerChannel:
     """Executor channel that seals messages to one peer and maps task ids back."""
 
@@ -109,6 +116,8 @@ class PeerNode:
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
         memory_export: Optional[Callable[[str, float], List[Dict[str, Any]]]] = None,
         memory_apply: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, int]]] = None,
+        live_status: Optional[Callable[[], Dict[str, Any]]] = None,
+        estop_path: Optional[Path] = None,
     ):
         self.identity = identity
         self.trust = trust
@@ -130,6 +139,9 @@ class PeerNode:
         self.approval_handler: Optional[ApprovalHandler] = None
         self.estop_state: Dict[str, Any] = {"active": False, "id": None, "ts": 0.0, "by": None}
         self._seen_estops: Set[str] = set()
+        self.live_status = live_status
+        self.estop_path = Path(estop_path) if estop_path else None
+        self._load_estop()
         self._dialers: Dict[str, asyncio.Task] = {}
         self._server = None
         self._connected_events: Dict[str, asyncio.Event] = {}
@@ -139,6 +151,26 @@ class PeerNode:
     @property
     def device_id(self) -> str:
         return self.identity.device_id
+
+    def _load_estop(self) -> None:
+        """A stop outlives a restart of this device, even when no other device is reachable to repeat it."""
+        if self.estop_path is None or not self.estop_path.exists():
+            return
+        try:
+            state = json.loads(self.estop_path.read_text())
+            self.estop_state = {"active": bool(state["active"]), "id": str(state["id"]), "ts": float(state["ts"]),
+                                "by": state.get("by")}
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.error("Unreadable emergency-stop state; staying stopped until the owner resumes")
+            self.estop_state = {"active": True, "id": "unreadable", "ts": 0.0, "by": self.device_id}
+        if self.estop_state["active"] and self.executor is not None:
+            self.executor.emergency_stop()
+
+    def _save_estop(self) -> None:
+        if self.estop_path is not None:
+            tmp = self.estop_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.estop_state))
+            os.replace(tmp, self.estop_path)
 
     async def start(self) -> None:
         self.running = True
@@ -388,16 +420,22 @@ class PeerNode:
         box = self.outbox.get(peer_id)
         while box:
             msg_type, body = box.popleft()
+            if msg_type == P.TASK_DISPATCH and _is_expired(body):
+                continue  # the requester gave up long ago
             if not await self.send(peer_id, msg_type, body, queue_if_offline=True):
                 return
         for task in list(self.delegated.values()):
-            if task.peer_id == peer_id and not task.future.done():
+            if task.peer_id == peer_id and not task.future.done() and not _is_expired(task.message):
                 await self.send(peer_id, P.TASK_DISPATCH, task.message, queue_if_offline=True)
 
     async def _dispatch(self, peer: TrustedPeer, msg_type: str, body: Dict[str, Any]) -> None:
         pid = peer.device_id
         if msg_type == P.PING:
-            await self.send(pid, P.PONG, {"rid": body.get("rid"), "ts": time.time()})
+            live = {}
+            if self.live_status is not None and peer.has_scope(Scope.STATUS):
+                live = await asyncio.to_thread(self.live_status)
+            live["estop"] = bool(self.estop_state.get("active"))
+            await self.send(pid, P.PONG, {"rid": body.get("rid"), "ts": time.time(), "live": live})
         elif msg_type == P.HELLO:
             await self._on_hello(peer, body, None)
         elif msg_type == P.CHAT:
@@ -483,9 +521,10 @@ class PeerNode:
             since = float(body.get("since") or 0.0)
         except (TypeError, ValueError):
             since = 0.0
+        cursor = time.time()  # our clock: the peer hands it back next time, so clocks are never compared
         records = await asyncio.to_thread(self.memory_export, peer.device_id, since)
         await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "records": records[:P.MAX_SYNC_RECORDS],
-                                                           "more": len(records) > P.MAX_SYNC_RECORDS})
+                                                           "cursor": cursor, "more": len(records) > P.MAX_SYNC_RECORDS})
 
     async def _handle_memory_push(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         rid = body.get("rid")
@@ -508,9 +547,15 @@ class PeerNode:
 
     async def pull_memory(self, peer_id: str, since: float = 0.0, timeout: float = 60.0) -> List[Dict[str, Any]]:
         """A peer's shared memory changes (needs MEMORY_READ on that peer)."""
+        return (await self.pull_memory_page(peer_id, since, timeout))[0]
+
+    async def pull_memory_page(self, peer_id: str, since: float = 0.0,
+                               timeout: float = 60.0) -> tuple[List[Dict[str, Any]], Optional[float]]:
+        """(changes, cursor for the next pull). No cursor when the peer had more than fits in one reply."""
         body = await self._request(peer_id, P.MEMORY_PULL, {"since": since}, timeout)
-        records = body.get("records")
-        return records if isinstance(records, list) else []
+        records, cursor = body.get("records"), body.get("cursor")
+        usable = isinstance(cursor, (int, float)) and not body.get("more")
+        return (records if isinstance(records, list) else []), (float(cursor) if usable else None)
 
     async def push_memory(self, peer_id: str, records: List[Dict[str, Any]], timeout: float = 60.0) -> Dict[str, int]:
         """Offer our shared changes to a peer (needs MEMORY_WRITE on that peer)."""
@@ -560,6 +605,7 @@ class PeerNode:
             return False  # refuse far-future timestamps that would pin the state forever
         self._seen_estops.add(estop_id)
         self.estop_state = {"active": active, "id": estop_id, "ts": ts, "by": state.get("by") or from_peer}
+        self._save_estop()
         if self.executor is not None:
             self.executor.emergency_stop() if active else self.executor.resume()
         if active:
@@ -582,27 +628,54 @@ class PeerNode:
 
     # --- client API -----------------------------------------------------------
     async def ping(self, peer_id: str, timeout: float = 10.0) -> float:
-        rid = uuid.uuid4().hex
-        fut = asyncio.get_running_loop().create_future()
-        self.pending[rid] = fut
+        started = time.monotonic()
+        await self._request(peer_id, P.PING, {}, timeout)
+        return time.monotonic() - started
+
+    async def probe(self, peer_id: str, timeout: float = 5.0) -> Optional[Offer]:
+        """What a peer can do and how busy it is right now; None if it does not answer."""
         started = time.monotonic()
         try:
-            await self.send(peer_id, P.PING, {"rid": rid})
-            await asyncio.wait_for(fut, timeout)
-        finally:
-            self.pending.pop(rid, None)
-        return time.monotonic() - started
+            body = await self._request(peer_id, P.PING, {}, timeout)
+        except (MeshError, asyncio.TimeoutError):
+            return None
+        live = body.get("live")
+        return Offer(peer_id, self.remote_capabilities.get(peer_id, {}), live if isinstance(live, dict) else {},
+                     time.monotonic() - started)
+
+    async def select_devices(self, need: Need, timeout: float = 5.0) -> tuple[List[Offer], Dict[str, str]]:
+        """Connected, trusted devices able to do the work, best first, and why the others cannot."""
+        ids = self.connected_peers()
+        answers = await asyncio.gather(*(self.probe(pid, timeout) for pid in ids))
+        ranked, refused = rank([a for a in answers if a is not None], need)
+        refused.update({pid: "no answer" for pid, a in zip(ids, answers, strict=True) if a is None})
+        return ranked, refused
+
+    async def ask_best(self, message: str, *, min_ram_mb: int = 0, timeout: float = 300.0) -> Dict[str, Any]:
+        """Ask the most capable device's model. A question has no side effects, so when a device fails the next
+        one is asked. Raises PeerUnavailable when none could answer (the caller then uses its own model)."""
+        ranked, problems = await self.select_devices(Need(chat=True, min_ram_mb=min_ram_mb))
+        for offer in ranked:
+            try:
+                return {"reply": await self.ask(offer.device_id, message, timeout), "device": offer.device_id,
+                        "skipped": problems}
+            except (MeshError, asyncio.TimeoutError) as exc:
+                problems[offer.device_id] = str(exc) or "timed out"
+        raise PeerUnavailable(f"no device could answer: {problems or 'none connected'}")
+
+    async def delegate_best(self, tool_name: str, arguments: Dict[str, Any], *, min_ram_mb: int = 0,
+                            **kwargs: Any) -> Dict[str, Any]:
+        """Run a task on the most suitable device. It is never moved to a second device once sent: the first
+        one may already have started it."""
+        ranked, problems = await self.select_devices(Need(tool=tool_name, min_ram_mb=min_ram_mb))
+        if not ranked:
+            raise PeerUnavailable(f"no suitable device: {problems or 'none connected'}")
+        result = await self.delegate(ranked[0].device_id, tool_name, arguments, **kwargs)
+        return dict(result, device=ranked[0].device_id)
 
     async def ask(self, peer_id: str, message: str, timeout: float = 300.0) -> str:
         """Ask a peer's model (needs CHAT scope on that peer)."""
-        rid = uuid.uuid4().hex
-        fut = asyncio.get_running_loop().create_future()
-        self.pending[rid] = fut
-        try:
-            await self.send(peer_id, P.CHAT, {"rid": rid, "message": message})
-            body = await asyncio.wait_for(fut, timeout)
-        finally:
-            self.pending.pop(rid, None)
+        body = await self._request(peer_id, P.CHAT, {"message": message}, timeout)
         return str(body.get("reply", ""))
 
     async def delegate(self, peer_id: str, tool_name: str, arguments: Dict[str, Any], *,
@@ -618,20 +691,34 @@ class PeerNode:
         if self.trust.get(peer_id) is None:
             raise MeshError(f"{peer_id} is not a trusted peer")
         task_id = task_id or f"t-{uuid.uuid4().hex}"
+        wait = wait_timeout or timeout_seconds + 600
+        # After this moment nobody is waiting for the result, so a device that was offline must not start it.
         message = {"task_id": task_id, "tool_name": tool_name, "arguments": arguments,
-                   "timeout_seconds": timeout_seconds}
+                   "timeout_seconds": timeout_seconds, "expires_at": time.time() + wait}
         fut = asyncio.get_running_loop().create_future()
         self.delegated[task_id] = DelegatedTask(peer_id, message, fut, on_output)
         try:
             await self.send(peer_id, P.TASK_DISPATCH, message, queue_if_offline=True)
-            return await asyncio.wait_for(fut, wait_timeout or timeout_seconds + 600)
+            return await asyncio.wait_for(fut, wait)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            await self.cancel_delegated(task_id)
+            raise
         finally:
             self.delegated.pop(task_id, None)
 
     async def cancel_delegated(self, task_id: str) -> None:
         task = self.delegated.get(task_id)
-        if task:
-            await self.send(task.peer_id, P.TASK_CANCEL, {"task_id": task_id}, queue_if_offline=True)
+        if task is None:
+            return
+        box = self.outbox.get(task.peer_id) or deque()
+        unsent = [m for m in box if m[0] == P.TASK_DISPATCH and m[1].get("task_id") == task_id]
+        if unsent and not self.is_connected(task.peer_id):  # it never left this device: just forget it
+            for m in unsent:
+                box.remove(m)
+            if not task.future.done():
+                task.future.set_result({"task_id": task_id, "success": False, "result": {}, "error": "cancelled"})
+            return
+        await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task_id})
 
     async def resolve_approval(self, executor_id: str, approval_id: str, approved: bool) -> None:
         await self.send(executor_id, P.APPROVAL_RESOLVED, {"approval_id": approval_id, "approved": approved},
