@@ -490,7 +490,14 @@ class TaskExecutor:
                 await asyncio.wait([finished], timeout=started_after)
                 if not finished.done():
                     self.apps[task_id] = proc
-                    finished.add_done_callback(lambda f: (self.apps.pop(task_id, None), f.cancelled() or f.exception()))
+                    space = self.workspaces.started(Path(cwd)) if cwd else None
+
+                    def ended(f: asyncio.Future) -> None:
+                        self.apps.pop(task_id, None)
+                        _ = f.cancelled() or f.exception()
+                        if space:  # the copy of the fix branch it ran in is no longer needed
+                            asyncio.get_running_loop().run_in_executor(None, self.workspaces.ended, space)
+                    finished.add_done_callback(ended)
                     return {"success": True, "running": True, "pid": proc.pid, "exit_code": None,
                             "stdout": "".join(tails["stdout"]), "stderr": "".join(tails["stderr"])}
             await asyncio.wait_for(finished, timeout=timeout)

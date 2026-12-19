@@ -4,6 +4,7 @@ A workspace is a git worktree outside the project, on a new branch `jarvis/fix-.
 
     keep      the tests passed after the last change: commit the changed files, leave the branch for the owner to
               review, remove the worktree. Nothing is merged and the owner's checked-out branch does not move.
+              With `stay` the worktree remains until it is released, so that the fixed version can be run.
     discard   remove the worktree and the branch. The repository has the same branches as before.
 
 Uncommitted work is only included when the owner approved that. It is then recorded as its own first commit on the fix
@@ -87,6 +88,8 @@ class Workspace:
     included: List[str] = field(default_factory=list)  # uncommitted files the owner allowed us to include
     changed: List[str] = field(default_factory=list)  # files patched here, relative to the project
     verified: bool = False  # the tests passed after the last change
+    kept: bool = False  # committed: from now on only the worktree may be removed, never the branch
+    in_use: bool = False  # a program that was started here is still running
     used_at: float = field(default_factory=time.time)
 
 
@@ -182,10 +185,12 @@ class Workspaces:
         if found is not None:
             found.verified = passed
 
-    def keep(self, ident: str) -> Dict[str, Any]:
-        """Commit the patched files on the fix branch and remove the worktree."""
+    def keep(self, ident: str, stay: bool = False) -> Dict[str, Any]:
+        """Commit the patched files on the fix branch and remove the worktree, or with `stay` leave it for now."""
         with self._lock:
             found = self.get(ident)
+            if found.kept:
+                return self.release(ident)
             if not found.changed:
                 raise WorkspaceError("nothing was changed, so there is no branch to keep")
             if not found.verified:
@@ -196,13 +201,43 @@ class Workspaces:
                 "Not reviewed yet.", "--", *found.changed)
             commit = git(tree, "rev-parse", "HEAD").strip()
             stat = git(tree, "diff", "--stat", found.base, commit).strip()
-            self._remove_tree(found)
+            found.kept = True
+            if stay:
+                self._note(found)
+            else:
+                self._remove_tree(found)
             return {"branch": found.branch, "commit": commit, "diff_stat": stat, "changed": found.changed,
                     "included": found.included, "unchanged": self._unchanged(found)}
+
+    def release(self, ident: str) -> Dict[str, Any]:
+        """Remove the worktree of a kept branch, unless a program still runs in it."""
+        with self._lock:
+            found = self.get(ident)
+            if not found.in_use:
+                self._remove_tree(found)
+            return {"branch": found.branch, "unchanged": self._unchanged(found)}
+
+    def started(self, path: Path) -> Optional[str]:
+        """A program keeps running in this folder. Returns the workspace to give to `ended` afterwards."""
+        found = self.at(path)
+        if found is not None:
+            found.in_use = True
+        return found.id if found else None
+
+    def ended(self, ident: str) -> None:
+        with self._lock:
+            found = self._open.get(ident)
+            if found is not None:
+                found.in_use = False
+                if found.kept:
+                    self._remove_tree(found)
 
     def discard(self, ident: str) -> Dict[str, Any]:
         with self._lock:
             found = self.get(ident)
+            if found.kept:
+                self._remove_tree(found)
+                return {"branch_removed": False, "unchanged": self._unchanged(found)}
             self._remove_tree(found)
             git(Path(found.repo), "branch", "-D", "-q", found.branch, check=False)
             left = git(Path(found.repo), "for-each-ref", f"refs/heads/{found.branch}", check=False).strip()
@@ -228,7 +263,7 @@ class Workspaces:
 
     def expire(self) -> None:
         for found in list(self._open.values()):
-            if time.time() - found.used_at > IDLE_SECONDS:
+            if not found.in_use and time.time() - found.used_at > IDLE_SECONDS:
                 self.discard(found.id)
 
     def recover(self) -> int:

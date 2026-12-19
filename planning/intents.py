@@ -32,6 +32,7 @@ class TaskType(str, Enum):
 
 
 NEEDS_PROJECT = {TaskType.PROJECT_ANALYSIS, TaskType.RUN_TESTS, TaskType.FIX_ERRORS, TaskType.RUN_APP}
+ACTIONS = set(TaskType) - {TaskType.CHAT}
 
 
 @dataclass
@@ -54,7 +55,7 @@ class Intent:
     question: Optional[str] = None  # what must be asked before anything can be planned
 
 
-_HOW_TO = re.compile(r"^\s*(?:how|why|what(?:'s| is| are| does)? (?!.*\b(?:battery|status|remember)\b)|explain|teach|"
+HOW_TO = re.compile(r"^\s*(?:how|why|what(?:'s| is| are| does)? (?!.*\b(?:battery|status|remember)\b)|explain|teach|"
                      r"write|should|is it|epdi|eppadi|yen|எப்படி|ஏன்)\b", re.I)
 _NEGATED = re.compile(r"\b(?:don'?t|do not|never|stop|cancel|venda|vendam|vendaam|pannadha|pannatha|pannaadha)\b|"
                       r"வேண்டாம்|பண்ணாதே|செய்யாதே", re.I)
@@ -68,7 +69,7 @@ _RULES: List[Tuple[TaskType, "re.Pattern[str]"]] = [(t, re.compile(p, re.I)) for
                             r"\b(?:nyabagam|gnabagam) (?:vechuko|vachuko|vaichuko|vechukko)\b|"
                             r"ஞாபகம் (?:வெச்சுக்கோ|வைத்துக்கொள்)|நினைவில் (?:வை|வைத்துக்கொள்)"),
     (TaskType.FIX_ERRORS, r"\b(?:fix|repair|debug|resolve)\b.*\b(?:errors?|tests?|bugs?|fail\w*|build|crash\w*|project|it)\b|"
-                          r"\b(?:errors?|bugs?|tests?)\b.*\b(?:fix|sari)\b|^\s*(?:please\s+)?(?:fix|debug|repair)\s+\S+|"
+                          r"\b(?:errors?|bugs?|tests?)\b.*\b(?:fix|sari)\b|^\s*(?:please\s+)?(?:fix|debug|repair)(?:\s+\S+|\s*$)|"
                           r"(?:எர்ரர்|பிழை|error).*சரி"),
     (TaskType.RUN_TESTS, r"\b(?:run|execute|start|check)\b.*\btests?\b|\btests?\b.*\b(?:run|ottu|" + _GO[3:-1] + r")|"
                          r"^\s*(?:please\s+)?test\s+\S+|(?:டெஸ்ட்|சோதனை).*(?:ஓட்டு|" + _GO[3:-1] + r")"),
@@ -87,9 +88,9 @@ _APP = re.compile(r"\b(?:open|launch|start)\s+(?:the\s+|my\s+)?(?P<a>[a-z][\w.+-
                   r"(?P<b>[a-z][\w.+-]{1,39})\s+(?:app\s+)?(?:(?:ah?|ai)\s+)?(?:open\b|திற)|(?P<c>[a-z][\w.+-]{1,39})\S*\s+திற", re.I)
 _NAMED = re.compile(r"\b(?:for|in|of|project|fix|test|analy[sz]e|run|start|review|summari[sz]e)\s+(?:the\s+|my\s+)?"
                     r"(?:project\s+)?(?P<n>[A-Za-z][\w.-]*)", re.I)
-_NOT_A_NAME = {"test", "tests", "error", "errors", "bug", "bugs", "it", "them", "this", "that", "project", "app", "all",
+GENERIC_WORDS = {"test", "tests", "error", "errors", "bug", "bugs", "it", "them", "this", "that", "project", "app", "all",
                "failing", "failed", "build", "code", "on", "in", "for", "the", "my", "and", "please", "pannu", "here",
-               "python", "unit", "crash", "everything", "now", "again"}
+               "python", "unit", "crash", "everything", "now", "again", "application", "program", "server"}
 _STORE_WORDS = re.compile(r"^\s*(?:please\s+)?(?:remember|note|keep in mind)(?:\s+(?:that|this))?\s*[:,]?\s*|"
                           r"\s*\b(?:nyabagam|gnabagam) \w+\s*$|\s*ஞாபகம் \S+\s*$|\s*நினைவில் \S+\s*$", re.I)
 _QUERY_WORDS = re.compile(r"\b(?:what do you (?:remember|know) about|what did i (?:tell|say to) you(?: about)?|"
@@ -100,13 +101,28 @@ def _words(name: str) -> str:
     return re.sub(r"[\s_.-]+", " ", name).strip().lower()
 
 
+def name_pattern(name: str) -> "re.Pattern[str]":
+    """The name as whole words, however its words are joined: app-a, app_a, "App A"."""
+    return re.compile(r"(?<![\w])" + r"[\s_.-]+".join(map(re.escape, _words(name).split())) + r"(?![\w])", re.I)
+
+
+def find_all(text: str, names: Dict[str, str]) -> List[str]:
+    """Keys whose name occurs in the text, in the order of the text. A longer name hides a shorter one inside it."""
+    found: List[Tuple[int, int, str]] = []
+    for key, name in sorted(names.items(), key=lambda kv: -len(kv[1])):
+        for match in name_pattern(name).finditer(text) if _words(name) else ():
+            if not any(a < match.end() and match.start() < b for a, b, _ in found):
+                found.append((*match.span(), key))
+    return list(dict.fromkeys(key for _, _, key in sorted(found)))
+
+
 def _find(text: str, names: Dict[str, str]) -> Optional[str]:
     """The key whose name occurs in the text as whole words. The longest name wins."""
-    plain = " " + _words(re.sub(r"[^\w\s.-]+", " ", text)) + " "
-    for key, name in sorted(names.items(), key=lambda kv: -len(kv[1])):
-        if _words(name) and f" {_words(name)} " in plain:
-            return key
-    return None
+    return max(find_all(text, names), key=lambda key: len(names[key]), default=None)
+
+
+def negated(text: str) -> bool:
+    return _NEGATED.search(text) is not None
 
 
 def _find_device(text: str, vocabulary: Vocabulary) -> Optional[str]:
@@ -122,13 +138,23 @@ class IntentRouter:
         """`classify(text)` returns one task type name, or anything else if unsure. Only a label is ever used."""
         self.classify = classify
 
-    def recognize(self, text: str, vocabulary: Vocabulary) -> Intent:
+    @staticmethod
+    def is_action(text: str) -> bool:
+        """Whether the rules see a request in this, without asking a model."""
+        return not HOW_TO.search(text) and any(pattern.search(text) for _, pattern in _RULES)
+
+    @staticmethod
+    def maybe_command(text: str) -> bool:
+        return _MAYBE_COMMAND.search(text) is not None
+
+    def recognize(self, text: str, vocabulary: Vocabulary, about: Optional[Intent] = None) -> Intent:
+        """`about` is an earlier part of the same message: "... and fix it" means its project."""
         text = text.strip()
-        if len(text) > MAX_COMMAND_CHARS or _HOW_TO.search(text) or _NEGATED.search(text):
+        if len(text) > MAX_COMMAND_CHARS or HOW_TO.search(text) or _NEGATED.search(text):
             return Intent(TaskType.CHAT, text, decided_by="rule")
         for task_type, pattern in _RULES:
             if pattern.search(text):
-                return self._fill(task_type, text, vocabulary, "rule")
+                return self._fill(task_type, text, vocabulary, "rule", about)
         if self.classify is not None and _MAYBE_COMMAND.search(text):
             try:
                 label = TaskType(str(self.classify(text) or "").strip().lower())
@@ -141,17 +167,20 @@ class IntentRouter:
                 return intent
         return Intent(TaskType.CHAT, text, decided_by="default")
 
-    def _fill(self, task_type: TaskType, text: str, vocabulary: Vocabulary, by: str) -> Intent:
+    def _fill(self, task_type: TaskType, text: str, vocabulary: Vocabulary, by: str,
+              about: Optional[Intent] = None) -> Intent:
         intent = Intent(task_type, text, decided_by=by, device=_find_device(text, vocabulary))
         project = _find(text, {p: p for p in vocabulary.projects})
+        if project is None and about is not None and about.project and not self._other_names(intent, vocabulary):
+            project, intent.device = about.project, intent.device or about.device
         if task_type in (TaskType.RUN_APP, TaskType.OPEN_APP):
             # "start app-a" runs a project, "start firefox" opens an app
             intent.task_type = TaskType.RUN_APP if project else TaskType.OPEN_APP
             if project is None:
                 match = _APP.search(text)
                 name = next((g for g in match.groups() if g), "").lower() if match else ""
-                if not name or name in _NOT_A_NAME:
-                    intent.question = "Which app or project should I start?"
+                if not name or name in GENERIC_WORDS:
+                    intent.question, name = "Which app or project should I start?", ""
                 intent.app = name or None
                 return intent
         if intent.task_type in NEEDS_PROJECT:
@@ -167,11 +196,18 @@ class IntentRouter:
         return intent
 
     @staticmethod
-    def _ask_project(intent: Intent, vocabulary: Vocabulary) -> None:
-        known = ", ".join(vocabulary.projects) or "none yet"
+    def _other_names(intent: Intent, vocabulary: Vocabulary) -> List[str]:
+        """What the message names that is no known project."""
         device = _words(re.sub(r"\(.*?\)", "", vocabulary.devices.get(intent.device or "", "")))
-        named = [n for n in (m.group("n").rstrip(".") for m in _NAMED.finditer(intent.text))
-                 if n.lower() not in _NOT_A_NAME and _words(n) not in device]
+        found = [m.group("n").rstrip(".") for m in _NAMED.finditer(intent.text)]
+        found += [next(g for g in m.groups() if g) for m in _APP.finditer(intent.text)
+                  if intent.task_type in (TaskType.RUN_APP, TaskType.OPEN_APP)]
+        return [n for n in found if n.lower() not in GENERIC_WORDS and _words(n) not in device]
+
+    @classmethod
+    def _ask_project(cls, intent: Intent, vocabulary: Vocabulary) -> None:
+        known = ", ".join(vocabulary.projects) or "none yet"
+        named = cls._other_names(intent, vocabulary)
         if named:
             intent.question = f"I don't know a project called '{named[-1]}'. Known projects: {known}."
         elif len(vocabulary.projects) == 1:

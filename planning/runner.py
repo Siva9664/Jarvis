@@ -7,6 +7,7 @@ A model's text is only ever shown as an answer, a summary or a proposed change.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 import uuid
@@ -23,13 +24,21 @@ from agent.jarvis_agent.coding.patching import (
 )
 from intelligence.memory.scrub import contains_secret
 from mesh.selection import Offer
-from planning.intents import Intent, IntentRouter, Vocabulary
+from planning.intents import Intent, IntentRouter, TaskType, Vocabulary
 from planning.models import ModelChoice, ModelOption, choose_model
 from planning.plans import Plan, Step, make_plan
+from planning.requests import Part, Request, understand
 from planning.scheduler import QUEUE, REFUSE, Schedule, choose_device
 
+logger = logging.getLogger("jarvis.planning")
 READ_ONLY = {"inspect_project", "read_project_file"}  # safe to ask for again when the connection drops
 READ_TRIES = 3
+PENDING = "not started"
+OUTCOME = {"done": "done.", "failed": "failed.", "queued": "waiting, not done yet.", "skipped": "not done.",
+           "unsupported": "not done."}
+NOTHING_DONE = "(Note: this was only an answer. Nothing was carried out.)"
+# After a fix these use its branch: the owner's folder still has the old code until they merge.
+ON_THE_BRANCH = {TaskType.RUN_APP, TaskType.RUN_TESTS}
 
 
 class Unreachable(RuntimeError):
@@ -57,10 +66,11 @@ class World(Protocol):
 class Run:
     text: str
     id: str = field(default_factory=lambda: f"run-{uuid.uuid4().hex[:12]}")
-    # planning, running, then one of: done, failed, queued, needs_input, cancelled
+    # planning, running, then one of: done, partial, failed, queued, needs_input, cancelled
     state: str = "planning"
     reply: str = ""
-    intent: Optional[Dict[str, Any]] = None
+    intent: Optional[Dict[str, Any]] = None  # of the first part
+    parts: List[Dict[str, Any]] = field(default_factory=list)  # each request in the message and how it ended
     plan: List[str] = field(default_factory=list)
     schedule: Optional[Dict[str, Any]] = None
     models: List[Dict[str, Any]] = field(default_factory=list)
@@ -68,6 +78,8 @@ class Run:
     calls: int = 0
     queued_task: Optional[str] = None
     branch: Optional[str] = None  # fix branch left for the owner's review
+    reuse: bool = False  # a later part needs the fixed version
+    fixed: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # project -> device, workspace, branch until then
     app_task: Optional[str] = None  # cancel this task to stop the app that was started
     started_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
@@ -122,35 +134,114 @@ class PlanRunner:
             vocabulary = Vocabulary(
                 projects=sorted({p for o in offers for p in o.capabilities.get("projects") or []}),
                 devices={o.device_id: o.name or o.device_id for o in offers}, this_device=self.world.device_id)
-            intent = await asyncio.to_thread(self.router.recognize, text, vocabulary)
-            run.intent = {"task_type": intent.task_type.value, "project": intent.project, "app": intent.app,
-                          "device": intent.device, "decided_by": intent.decided_by}
-            if intent.question:
-                raise _Stop(intent.question, "needs_input")
-            plan = make_plan(intent)
-            run.plan, run.state = plan.describe(), "running"
-            self.world.log("plan", run.id, {"intent": run.intent, "steps": run.plan})
-            run.reply = await getattr(self, f"_{intent.task_type.value}")(run, intent, plan, offers)
-            run.state = "queued" if run.queued_task else "done"
+            request = await asyncio.to_thread(understand, self.router, text, vocabulary)
+            run.parts = [{"text": p.text, "task_type": p.intent.task_type.value if p.intent else None,
+                          "status": PENDING if p.intent else "unsupported",
+                          "reply": "" if p.intent else "I can't do this, or did not understand it."}
+                         for p in request.parts]
+            first = next((p.intent for p in request.parts if p.intent), None)
+            if first:
+                run.intent = {"task_type": first.task_type.value, "project": first.project, "app": first.app,
+                              "device": first.device, "decided_by": first.decided_by}
+            if request.question:
+                nothing = " I have not started anything." if len(request.parts) != 1 else ""
+                raise _Stop(request.question + nothing, "needs_input")
+            plans = [make_plan(p.intent) if p.intent else None for p in request.parts]
+            run.plan, run.state = [s for p in plans if p for s in p.describe()], "running"
+            self.world.log("plan", run.id, {"intent": run.intent, "steps": run.plan, "parts": [
+                p["task_type"] or "unsupported" for p in run.parts]})
+            for i, (part, plan) in enumerate(zip(request.parts, plans, strict=True)):
+                if part.intent is not None:
+                    await self._part(run, i, part.intent, plan, request.parts, offers if i == 0 else None)
+            run.state, run.reply = self._summary(run, request)
         except _Stop as stop:
             run.state, run.reply = stop.state, str(stop)
         except asyncio.CancelledError:
             run.state, run.reply = "cancelled", self._cancelled(run)
             raise
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the owner gets an honest answer
-            run.state, run.reply = "failed", f"Something went wrong and I stopped: {exc}"
+            run.state, run.reply = "failed", f"Something went wrong and I stopped: {exc}{self._left(run)}"
         finally:
+            if run.fixed:  # the copies of fix branches that a later part ran in
+                await asyncio.shield(asyncio.ensure_future(self._release(run)))
             run.finished_at = time.time()
             # Never the reply itself: it can hold private text, and the log cannot be erased.
-            self.world.log("plan_result", run.id, {"state": run.state, "steps": [
-                f"{s['name']}: {s['status']}" for s in run.steps]})
+            self.world.log("plan_result", run.id, {"state": run.state, "parts": [p["status"] for p in run.parts],
+                                                   "steps": [f"{s['name']}: {s['status']}" for s in run.steps]})
             self.on_change(run)
         return run
+
+    # --- several requests in one message ----------------------------------------------------------
+    async def _part(self, run: Run, number: int, intent: Intent, plan: Plan, parts: List[Part],
+                    offers: Optional[List[Offer]]) -> None:
+        """Carry out one part and record how it ended. Only a cancelled run leaves a part unrecorded."""
+        record = run.parts[number]
+        blocked = self._blocked(run, number, parts)
+        if blocked:
+            record.update(status="skipped", reply=blocked)
+            return
+        queued = run.queued_task
+        run.reuse = any(p.intent and p.intent.project == intent.project and p.intent.task_type in ON_THE_BRANCH
+                        for p in parts[number + 1:])
+        try:
+            reply = await getattr(self, f"_{intent.task_type.value}")(run, intent, plan,
+                                                                      offers or await self.world.offers())
+            record.update(status="queued" if run.queued_task != queued else "done", reply=reply)
+        except _Stop as stop:
+            record.update(status="failed", reply=str(stop))
+        except Exception as exc:  # noqa: BLE001 - the other parts still get their turn
+            record.update(status="failed", reply=f"Something went wrong: {exc}")
+        self.on_change(run)
+
+    @staticmethod
+    def _blocked(run: Run, number: int, parts: List[Part]) -> str:
+        """Why this part must not start after what happened to the earlier ones for the same project."""
+        intent = parts[number].intent
+        for part, record in zip(parts[:number], run.parts, strict=False):
+            if part.intent is None or intent.project is None or part.intent.project != intent.project:
+                continue
+            before, status = part.intent.task_type, record["status"]
+            if status == "queued" and intent.task_type in ON_THE_BRANCH | {TaskType.FIX_ERRORS}:
+                return f"“{record['text']}” has not run yet. Ask me again when it is finished."
+            if intent.task_type == TaskType.RUN_APP and before in (TaskType.FIX_ERRORS, TaskType.RUN_TESTS) \
+                    and status in ("failed", "skipped") and not any(
+                        later["status"] == "done" and p.intent and p.intent.task_type == TaskType.FIX_ERRORS
+                        and p.intent.project == intent.project
+                        for p, later in zip(parts[:number], run.parts, strict=False)):
+                return f"“{record['text']}” did not succeed, so I did not start {intent.project}."
+        return ""
+
+    @staticmethod
+    def _summary(run: Run, request: Request) -> Tuple[str, str]:
+        """(state, reply), built from the list of parts, so that every one of them is in the reply."""
+        unclear = [(p, r) for p, r in zip(request.parts, run.parts, strict=True) if p.unclear]
+        notes = [f"I took “{r['text']}” as one request ({str(r['task_type']).replace('_', ' ')}). If “{p.unclear}” was "
+                 "meant as another one, I did not do that: please send it separately." for p, r in unclear]
+        if len(run.parts) == 1:
+            (only,) = run.parts
+            reply = only["reply"]
+            if only["task_type"] == TaskType.CHAT.value and only["status"] == "done" and NOTHING_DONE not in reply \
+                    and request.ignored_command:
+                reply += f"\n{NOTHING_DONE}"
+            return ("partial" if notes and only["status"] == "done" else only["status"]), "\n".join([reply, *notes])
+        lines = [f"{i}. “{p['text']}”: {OUTCOME[p['status']]}\n{p['reply']}" for i, p in enumerate(run.parts, 1)]
+        missing = [p for p in run.parts if p["status"] != "done"]
+        if missing:
+            lines.append("Not done: " + ", ".join(f"“{p['text']}”" for p in missing) + ".")
+        states = {p["status"] for p in run.parts}
+        state = "done" if states == {"done"} and not notes else "partial" if "done" in states else \
+            "queued" if "queued" in states else "failed"
+        return state, "\n\n".join(lines + notes)
+
+    @staticmethod
+    def _left(run: Run) -> str:
+        left = [p["text"] for p in run.parts if p["status"] not in ("done", "queued")]
+        return f" Not done: {', '.join(f'“{t}”' for t in left)}." if left and len(run.parts) > 1 else ""
 
     @staticmethod
     def _cancelled(run: Run) -> str:
         done = [s["name"] for s in run.steps if s["status"] == "done"]
-        return f"Cancelled. Finished before that: {', '.join(done) or 'nothing'}."
+        return f"Cancelled. Finished before that: {', '.join(done) or 'nothing'}.{PlanRunner._left(run)}"
 
     # --- building blocks --------------------------------------------------------------------------
     def _note(self, run: Run, name: str, status: str, detail: str = "", **extra: Any) -> None:
@@ -247,7 +338,33 @@ class PlanRunner:
         unsure = "" if res.get("verified") else " I can't check from here whether its window opened."
         return f"{res['message']}{unsure}"
 
+    def _on_branch(self, run: Run, intent: Intent, offers: List[Offer]) -> Optional[Dict[str, Any]]:
+        """The fixed version, when an earlier part of this message fixed the project."""
+        fixed = run.fixed.get(intent.project or "")
+        if fixed and intent.device not in (None, fixed["device"]):
+            name = {o.device_id: o.name or o.device_id for o in offers}
+            raise _Stop(f"The fix is on branch {fixed['branch']} on {name[fixed['device']]}, and "
+                        f"{name[intent.device]} does not have it.")
+        return fixed
+
+    async def _release(self, run: Run) -> None:
+        fixed, run.fixed = run.fixed, {}
+        finish = next(s for s in make_plan(Intent(TaskType.FIX_ERRORS, "")).steps if s.tool == "finish_fix")
+        for project, copy in fixed.items():
+            try:
+                await self._tool(run, finish, copy["device"], Intent(TaskType.FIX_ERRORS, "", project=project),
+                                 {"workspace": copy["workspace"], "keep": True})
+            except Exception:  # noqa: BLE001 - only a copy; the device removes it itself later
+                logger.info("copy of branch %s is removed later", copy["branch"])
+
     async def _run_tests(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
+        fixed = self._on_branch(run, intent, offers)
+        if fixed:
+            passed, evidence, _ = await self._test(run, plan.steps[1], fixed["device"], intent,
+                                                   {"workspace": fixed["workspace"]})
+            if not passed:
+                raise _Stop(f"The tests of {intent.project} do not pass on branch {fixed['branch']}: {evidence}.")
+            return f"The tests of {intent.project} pass on branch {fixed['branch']} ({evidence})."
         choice = self._schedule(run, intent, plan, offers)
         if choice.action == QUEUE:
             return await self._queue(run, intent, plan, choice)
@@ -266,23 +383,28 @@ class PlanRunner:
         return passed, evidence, res
 
     async def _run_app(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
-        choice = self._schedule(run, intent, plan, offers)
-        if choice.action == QUEUE:
-            return await self._queue(run, intent, plan, choice)
-        step = plan.steps[1]
-        res = await self._tool(run, step, choice.device_id, intent, step.arguments)
+        step, fixed = plan.steps[1], self._on_branch(run, intent, offers)
+        if fixed:
+            device, where = fixed["device"], {"workspace": fixed["workspace"]}
+            reason = f"This is the fixed version from branch {fixed['branch']}, not your own folder."
+        else:
+            choice = self._schedule(run, intent, plan, offers)
+            if choice.action == QUEUE:
+                return await self._queue(run, intent, plan, choice)
+            device, where, reason = choice.device_id, {}, choice.reason
+        res = await self._tool(run, step, device, intent, {**step.arguments, **where})
         command = res.get("command")
         if res.get("running"):
             run.app_task = res["task_id"]
-            self._note(run, step.name, "done", f"running as process {res.get('pid')}", device=choice.device_id)
-            return f"{intent.project} is running (`{command}`, process {res.get('pid')}). {choice.reason}"
+            self._note(run, step.name, "done", f"running as process {res.get('pid')}", device=device)
+            return f"{intent.project} is running (`{command}`, process {res.get('pid')}). {reason}"
         self._note(run, step.name, "done" if res["success"] else "failed", f"exit code {res.get('exit_code')}",
-                   device=choice.device_id)
+                   device=device)
         output = (res.get("stdout") if res["success"] else res.get("stderr") or res.get("stdout")) or ""
         tail = f"\n{output.strip()[-1200:]}" if output.strip() else ""
         if not res["success"]:
             raise _Stop(f"{intent.project} stopped with exit code {res.get('exit_code')} (`{command}`).{tail}")
-        return f"{intent.project} ran and finished with exit code 0 (`{command}`).{tail}"
+        return f"{intent.project} ran and finished with exit code 0 (`{command}`).{f' {reason}' if fixed else ''}{tail}"
 
     async def _project_analysis(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
         choice = self._schedule(run, intent, plan, offers)
@@ -334,8 +456,10 @@ class PlanRunner:
             if not changed:
                 return f"The tests of {project} already pass ({evidence}). I changed nothing."
             result = await self._tool(run, steps["keep_or_remove_branch"], device, intent,
-                                      {"workspace": space["workspace"], "keep": True})
+                                      {"workspace": space["workspace"], "keep": True, "stay": run.reuse})
             kept = True
+            if run.reuse:
+                run.fixed[project] = {"device": device, "workspace": space["workspace"], "branch": run.branch}
             self._note(run, "keep_or_remove_branch", "done", result["diff_stat"], device=device)
             own = ("Your own files were not touched." if result.get("unchanged") else
                    "Your own folder changed while I worked, but not by me.")
@@ -468,4 +592,4 @@ class PlanRunner:
             self._note(run, "answer", "failed", str(exc))
             raise _Stop(f"The model could not answer: {exc}") from exc
         self._note(run, "answer", "done", model.reason)
-        return f"{text}\n(Note: this was only an answer. Nothing was carried out.)" if claims_action(text) else text
+        return f"{text}\n{NOTHING_DONE}" if claims_action(text) else text

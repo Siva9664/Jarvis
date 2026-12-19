@@ -16,7 +16,7 @@ Nothing has been tested between two physical machines.
 | 1 Overall system | Partial | No home devices; results are not written back to memory |
 | 2 Nodes | Laptop and PC work | No Android node |
 | 3 Inside a device | Partial | No browser or API tools; learning is not fed by results |
-| 4 Request flow | Partial | One request does one thing: "fix it **and run it**" only fixes |
+| 4 Request flow | Works | Several requests in one message run in order; unsupported ones are named (`planning/requests.py`) |
 | 5 Device communication | Works on one computer | Never tried on real networks |
 | 6 Models | Partial | No small model for simple questions; no fine-tuned model in use |
 | 7 Models working together | Works, different shape | The asking device runs the plan, not the laptop |
@@ -35,7 +35,7 @@ Found by giving the target document's own examples to the current code.
 
 | # | Example from the document | What happens now | Target |
 |---|---|---|---|
-| 1 | "…check for errors, fix them **and run the application**" | Only `fix_errors` is planned. The reply does not say that the application was not started. | Steps 10–14: fix, test, then start |
+| 1 | "…check for errors, fix them **and run the application**" | **Fixed:** fix, test, then start from the fix branch. Before, the application was silently not started. | Steps 10–14: fix, test, then start |
 | 2 | "Analyze my Python project … run the tests and report errors" | Only `run_tests`; the analysis is dropped without a word | Both |
 | 3 | "Open VS Code" | Looks for an app called `vs` | Opens `code` |
 | 4 | "**Hey Jarvis,** open my timetable scheduler and run the backend" | Treated as chat. Rules that expect the verb first do not allow for the name. | Starts the project |

@@ -24,6 +24,23 @@ the message is treated as chat.
 - "How do I run the tests?" and "don't run the tests" are chat.
 - Messages over 300 characters are chat, so pasted text cannot start anything.
 
+## Several requests in one message
+
+`planning/requests.py` cuts the message at words such as "and", "then", "apram" or "panni" and at sentence ends. The
+parts are carried out in order: "fix them and run the application" is `fix_errors`, then `run_app`.
+
+- Every part has an entry in `run.parts` with its outcome, and the reply is built from that list. Parts that failed,
+  were skipped, are waiting or cannot be done are quoted and listed again under "Not done:". The run is then `partial`
+  or `failed`, never `done`.
+- A part without a project name uses the one from the part before it. A name that is unknown is asked about.
+- After a fix, "run the tests" and "run the application" use the fix branch, because the owner's folder still has the
+  old code. The copy of the branch is removed when the app stops. The branch stays.
+- An app is not started when the fix or the tests before it failed. Independent parts still run.
+- Nothing starts when the message is unclear: "don't ... and ...", "remember ... and run ...", more than 6 requests, or
+  a question to clear up in any part.
+- A second verb without a joining word ("fix app-a run the app") is not carried out, and the reply says so. Chat answers
+  to messages that contain a command end with "Nothing was carried out".
+
 ## Plans
 
 | Request | Steps |

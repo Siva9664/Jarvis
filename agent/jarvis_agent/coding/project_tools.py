@@ -20,7 +20,7 @@ from agent.jarvis_agent.coding.workspace import Workspaces
 # tool -> the arguments a requester may give
 PROJECT_TOOLS: Dict[str, frozenset] = {
     "start_fix": frozenset(),
-    "finish_fix": frozenset({"workspace", "keep"}),
+    "finish_fix": frozenset({"workspace", "keep", "stay"}),
     "run_project_command": frozenset({"purpose", "workspace"}),
     "inspect_project": frozenset(),
     "read_project_file": frozenset({"path", "workspace"}),
@@ -66,7 +66,7 @@ def complete_arguments(tool: str, args: Dict[str, Any], root: Path, workspaces: 
     if tool == "finish_fix":
         found = workspaces.get(args.get("workspace"), root)
         return {"project_path": str(root), "workspace": found.id, "branch": found.branch,
-                "keep": args.get("keep") is True}
+                "keep": args.get("keep") is True, "stay": args.get("stay") is True}
     if "workspace" in args:
         root = Path(workspaces.get(args["workspace"], root).path).resolve()
     elif tool == "write_project_file":
@@ -99,7 +99,9 @@ def run(tool: str, args: Dict[str, Any], workspaces: Workspaces) -> Dict[str, An
         made = workspaces.create(Path(args["project_path"]), approved=args["uncommitted"])
         return {"success": True, "workspace": made.id, "branch": made.branch, "included": made.included}
     if tool == "finish_fix":
-        return {"success": True, **(workspaces.keep if args["keep"] else workspaces.discard)(args["workspace"])}
+        if args["keep"]:
+            return {"success": True, **workspaces.keep(args["workspace"], stay=args["stay"])}
+        return {"success": True, **workspaces.discard(args["workspace"])}
     if tool == "inspect_project":
         return inspect(Path(args["directory_path"]))
     path = Path(args["file_path"])
