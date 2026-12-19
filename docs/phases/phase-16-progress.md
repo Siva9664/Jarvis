@@ -1,6 +1,6 @@
 # Phase 16 — progress report
 
-Last updated: 2026-12-18. Branch `phase-16-decentralized-foundation`. Plan and requirement status are in
+Last updated: 2026-12-19. Branch `main` (`phase-16-decentralized-foundation` is an archive). Plan and requirement status are in
 [phase-16.md](phase-16.md).
 
 No training or benchmark result in this report is simulated. Where a number is missing, the run has not happened yet,
@@ -30,12 +30,12 @@ and the reason is given.
 | Dataset v3 | **5,454 validated examples** (see below). |
 | App integration | The device page manages its own node: models (install, upgrade, rollback, inventory), resources (RAM, temperature, battery, disk), training progress (step, loss curve, validation loss), memory with a "share with my devices" switch, conflicts to resolve, approvals, peers with per-device memory sync, e-stop. Builds with `tsc` + Vite. |
 
-### Running (background, not duplicated)
+### Started, not finished
 
 | Job | State |
 |---|---|
 | qwen3:4b baseline benchmark (v1 test split, 40 items, 2,048-token budget, thinking-model fix) | **Stopped by the battery guard at 8% (13:54)** before finishing; no partial result is reported. Re-run on AC (pending item 4). |
-| Training chain (`model_lab/train_chain.sh`) | Waits up to 12 h for AC power and an idle CPU, runs the SmolLM2-135M smoke run, checks it (completed, checkpoint verified, loss falling), then runs Qwen3-0.6B LoRA on v3; logs RAM, temperature, power and disk every minute. |
+| Training chain (`model_lab/train_chain.sh`) | SmolLM2-135M smoke run **passed** (19 Dec). Qwen3-0.6B LoRA on v3 **did not finish**: stopped at step 43 of 240, see [below](#qwen3-06b-lora-on-v3). Nothing is running now. |
 
 ### Blocked
 
@@ -50,7 +50,7 @@ and the reason is given.
 
 ### Pending (next, in order)
 
-1. On AC: SmolLM2-135M smoke run (losses, checkpoints, resume, inference) → Qwen3-0.6B LoRA on v3.
+1. **Waiting for the owner's go-ahead:** continue Qwen3-0.6B LoRA on v3 from step 40, on AC, with the settings [below](#settings-to-continue-within-16-gb).
 2. Base-vs-fine-tuned comparison on the same benchmark id; export the fine-tune to Q4/Q5/Q8; measure each quant;
    register; upgrade through the health-checked path.
 3. Benchmark SmolLM2-135M/360M, Qwen3-0.6B, Qwen3-1.7B, Qwen3.5-0.8B and qwen3:4b on the v3 test split with one
@@ -85,7 +85,54 @@ grouped split, so near-duplicates cannot straddle train and test.
 | SmolLM2-135M GGUF export (real) | F16 → Q4_K_M 105.5 MB, Q5_K_M 112.1 MB, Q8_0 144.8 MB in 16 s on CPU; checksums in manifest |
 | Quantized inference through JARVIS (real) | Q4_K_M install verified; health check 0.35 s; "What is the capital of France?" → "The capital of France is Paris." |
 | qwen3:4b, v1 test, before the thinking fix (unfair, superseded) | pass 0.435, tool name 0.375, math 0.50, refusal 1.00, language 0.857, median 40.6 s, 9.2 tok/s |
-| Fine-tuning losses | none yet (blocked on AC) |
+| SmolLM2-135M smoke run on v3 | killed on purpose at step 11, continued from step 10; validation loss 1.619 → 1.088; 4 of 4 answers without an error |
+| Qwen3-0.6B LoRA on v3 | unfinished, 43 of 240 steps; validation loss 2.234 → 0.509 at step 40 (next section) |
+
+### Qwen3-0.6B LoRA on v3
+
+Checked on 19 Dec 2026. **The run is not complete, so there is no final loss and no fine-tuned model to use.**
+
+| What | Value |
+|---|---|
+| Steps | 43 of 240 (18%), 76 minutes of training, about 100 s per step on the CPU |
+| Why it stopped | At 11:06 the computer ran out of memory (15.6 GB, no swap) and Linux ended the training process, which held 3.8 GB. Parallel test runs and Docker containers were using memory at the same time. |
+| Training loss | 1.768 at step 1; mean of steps 1–10: 1.526; mean of steps 31–40: 0.390; last recorded (step 43): 0.246. Single steps vary a lot (batch of 1 × 8). |
+| Validation loss | 2.234 before training, 0.509 at step 40, on the same examples (at most 64). Nothing was measured after step 40. |
+| Checkpoints | `~/.local/share/jarvis/model_lab/runs/qwen3-0.6b-v3/checkpoints/step-000020` and `step-000040`; `best/` is the same adapter as step 40. Steps 41–43 are lost. |
+| Does it load? | Yes. All checksums of step 40 match its manifest; base model plus adapter (392 LoRA tensors) load on the CPU. |
+| Does it answer? | Yes, 81 tokens in 13.9 s, but **the answer was wrong**. Asked why `mean(values)` raises `ZeroDivisionError`, it noticed that the list is empty, then proposed a "fix" that does not handle an empty list. The base model, asked the same, suggested checking for an empty list. One prompt is not a benchmark, but nothing here suggests the adapter is better than the base model. |
+
+It is not exported, registered or active. `pipeline/phase16.json` still says `running`, because the pipeline was ended
+together with the training.
+
+### Settings to continue within 16 GB
+
+**Not started. Training stays off on this laptop until the owner says go.**
+
+| Setting | Stopped run | To continue | Why |
+|---|---|---|---|
+| `batch_size` × `grad_accum` | 1 × 8 | 1 × 8 | Already the smallest batch. Must not change, or the checkpoint is refused. |
+| `gradient_checkpointing` | true | true | Already on. |
+| `seq_len` | 768 | 512 | Less memory per step. **The trainer refuses this today, see below.** |
+| `early_stop_patience` | 3 | 2 | Stop after two validations without a gain of 0.002. |
+| `eval_every` | 40 | 20 | Notice overfitting sooner, and have a validated step after every checkpoint. |
+| `save_every` | 20 | 10 | Lose at most 10 steps (about 17 minutes). |
+| `min_ram_mb` | 1000 | 3000 | Pause before memory is tight. It is only checked every 10 steps, so it does not replace the next line. |
+| Other programs | Docker, tests, editors | Docker containers and Ollama stopped, no test suites | The trainer used 3.8 GB. What ran out was the memory of the whole computer, and there is no swap. |
+| Start from | – | `checkpoints/step-000040` | Found automatically, its checksums are verified first. |
+
+**The shorter sequence length does not fit the step-40 checkpoint as the code stands.** `seq_len` is one of the settings
+that identify an experiment (`IDENTITY_FIELDS` in `model_lab/train/lora.py`), so the trainer stops with "holds
+checkpoints of a different experiment". The adapter itself does not depend on the length. There are two ways:
+
+1. Keep `seq_len` 768 and continue in the same folder. Works today and stays one comparable experiment. The other
+   settings in the table can all be changed.
+2. Use `seq_len` 512 in a new output folder that starts from the step-40 adapter. This needs a small addition to the
+   trainer (start from an adapter). Longer examples would be cut at 512 tokens, and validation losses could not be
+   compared with the 0.509 above.
+
+After the go-ahead, on AC: put the settings in `model_lab/configs/qwen3-0.6b-v3.json`, then run
+`model_lab/train_chain.sh --max-wait-hours 12`
 
 ## Tests
 
