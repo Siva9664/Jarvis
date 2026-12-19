@@ -414,6 +414,12 @@ class FakeWorld:
     async def past(self, when, now):
         return Past(True)
 
+    async def links(self):
+        return getattr(self, "known_links", {})
+
+    async def link(self, project, device_id, service):
+        self.known_links = {project: {service: device_id}}
+
     def log(self, event, run_id, detail):
         self.logged.append((event, detail))
 

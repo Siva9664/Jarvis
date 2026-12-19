@@ -26,7 +26,16 @@ from agent.jarvis_agent.coding.patching import (
 from intelligence.memory.scrub import contains_secret
 from mesh.selection import Offer
 from planning.history import AGAIN, PLACE, Past, find_reference
-from planning.intents import MAX_COMMAND_CHARS, Intent, IntentRouter, TaskType, Vocabulary, negated
+from planning.intents import (
+    MAX_COMMAND_CHARS,
+    NEEDS_PROJECT,
+    Intent,
+    IntentRouter,
+    TaskType,
+    Vocabulary,
+    linked_device,
+    negated,
+)
 from planning.models import NEEDS, ModelChoice, ModelOption, choose_model
 from planning.plans import Plan, Step, make_plan
 from planning.requests import Part, Request, understand
@@ -63,6 +72,8 @@ class World(Protocol):
     async def remember(self, text: str) -> str: ...
     async def recall(self, query: str) -> List[str]: ...
     async def past(self, when: Optional[str], now: float) -> Past: ...
+    async def links(self) -> Dict[str, Dict[str, str]]: ...
+    async def link(self, project: str, device_id: str, service: str) -> None: ...
     def log(self, event: str, run_id: str, detail: Dict[str, Any]) -> None: ...
 
 
@@ -151,6 +162,8 @@ class PlanRunner:
             vocabulary = Vocabulary(
                 projects=sorted({p for o in offers for p in o.capabilities.get("projects") or []}),
                 devices={o.device_id: o.name or o.device_id for o in offers}, this_device=self.world.device_id,
+                systems={o.device_id: str(o.capabilities.get("os_name") or "") for o in offers},
+                links=await self.world.links(),
                 chosen=run.chosen)
             text, last = await self._earlier_work(run, text, vocabulary)
             request = await asyncio.to_thread(understand, self.router, text, vocabulary)
@@ -159,6 +172,10 @@ class PlanRunner:
                         and any(o.device_id == last["device_id"] and last["project"] in (
                             o.capabilities.get("projects") or []) for o in offers):
                     part.intent.device, part.intent.device_why = last["device_id"], "you worked on it there"
+                elif part.intent and part.intent.device is None and part.intent.task_type in NEEDS_PROJECT:
+                    linked = linked_device(vocabulary.links, part.intent.project, part.text)
+                    if linked in vocabulary.devices:
+                        part.intent.device, part.intent.device_why = linked, f"you told me {part.intent.project} is there"
             run.parts = [{"text": p.text, "task_type": p.intent.task_type.value if p.intent else None,
                           "project": p.intent.project if p.intent else None, "device_id": None,
                           "status": PENDING if p.intent else "unsupported",
@@ -683,6 +700,16 @@ class PlanRunner:
         else:
             why = f"{why}; I stopped after {plan.max_attempts} attempts"
         raise _Stop(f"I could not fix {project}: {why}.")
+
+    async def _link_project(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
+        await self.world.link(intent.project, intent.device, intent.content)
+        offer = next(o for o in offers if o.device_id == intent.device)
+        name, part = offer.name or offer.device_id, f"the {intent.content} of " if intent.content else ""
+        self._note(run, "link_project", "done", f"{intent.project} -> {name}", device=intent.device)
+        missing = "" if intent.project in (offer.capabilities.get("projects") or []) else (
+            f" I can't work with it yet: {name} has not shared a project called {intent.project}. Add its folder there "
+            "under Projects.")
+        return f"Saved: {part}{intent.project} is on {name}. I will use that device for it.{missing}"
 
     async def _memory_store(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
         try:

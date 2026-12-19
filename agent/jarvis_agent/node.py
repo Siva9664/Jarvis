@@ -234,7 +234,7 @@ class JarvisNode:
         hw = detect()
         models = self._runtime.usable_models() if self._runtime is not None else {}
         return {
-            "name": self.name, "os": hw.os, "tools": sorted(DISPATCHABLE_TOOLS), "projects": list(self.projects()),
+            "name": self.name, "os": hw.os, "os_name": hw.os_name, "tools": sorted(DISPATCHABLE_TOOLS), "projects": list(self.projects()),
             "available_models": list(models), "model_stats": models,
             "cpu": {"arch": hw.arch, "cores": hw.cpu_cores, "percent": psutil.cpu_percent()},
             "ram": {"total_mb": hw.ram_total_mb, "available_mb": hw.ram_available_mb},

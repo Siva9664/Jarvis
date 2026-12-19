@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("jarvis.assistant")
 KEEP_RUNS = 50
+LINK = "project_link"  # source of the memories that say where a project is
 HISTORY = "task_history"  # source of the memories that hold finished tasks
 ANSWER_SECONDS = 600  # an answer to "which project?" counts for this long
 PROBE_SECONDS = 5
@@ -294,6 +295,27 @@ class Assistant:
         hits = await asyncio.to_thread(self.node.runtime.memory.search, query, 10)
         wanted = _stems(query)
         return [h.content for h in hits if wanted & _stems(h.content)][:5]
+
+    # --- where projects are, as told by the owner -------------------------------------------------------
+    async def links(self) -> Dict[str, Dict[str, str]]:
+        """{project: {part of it, or "": device id}}"""
+        found: Dict[str, Dict[str, str]] = {}
+        for r in await asyncio.to_thread(self.node.runtime.memory.list, "project", 1000):
+            link = r.provenance.get("link")
+            if r.source == LINK and isinstance(link, dict):
+                found.setdefault(link["project"], {})[link["service"]] = link["device_id"]
+        return found
+
+    async def link(self, project: str, device_id: str, service: str) -> None:
+        def save() -> None:
+            memory, key = self.node.runtime.memory, f"project_link.{project}.{service}"
+            part = f"The {service} of {project}" if service else f"Project {project}"
+            old = memory.get_by_key(key)
+            if old is not None:
+                memory.delete(old.id)
+            memory.add(f"{part} is on {self.name_of(device_id)}.", kind="project", source=LINK, key=key,
+                       provenance={"link": {"project": project, "device_id": device_id, "service": service}})
+        await asyncio.to_thread(save)
 
     # --- task history (only when the owner switched it on) ---------------------------------------------
     def zone(self) -> Optional[tzinfo]:
