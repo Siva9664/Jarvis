@@ -29,6 +29,7 @@ from security import auto_approval
 from security.auto_approval import AutoApprovalRefused, AutoApprover
 from security.pin import HashedPinVerifier, PinHashError, check_pin_hash, hash_pin
 from security.ratelimit import MAX_NAMES, AttemptLimiter
+from tests.pins import shows_pin
 
 ROOT = Path(__file__).resolve().parent.parent
 PIN = "2468"
@@ -258,7 +259,7 @@ def test_wrong_pins_lock_the_hub_for_every_client_name_and_are_audited():
     assert answer("another-name", PIN) == 403
     assert db.get_approval("appr-lock")["status"] == "PENDING"
     entries = audit("pin_lockout")
-    assert len(entries) == before + 1 and "60 s" in entries[0]["details"] and PIN not in json.dumps(entries)
+    assert len(entries) == before + 1 and "60 s" in entries[0]["details"] and not shows_pin(entries, PIN)
 
 
 def test_wrong_pins_on_a_device_lock_it_and_are_audited(tmp_path):
@@ -269,7 +270,7 @@ def test_wrong_pins_on_a_device_lock_it_and_are_audited(tmp_path):
     entries = node.gate.audit.entries(50)
     assert [e["outcome"] for e in entries if e["event"] == "lockout"] == ["too many wrong PINs, locked for 60 s"]
     assert len([e for e in entries if "refused" in (e["outcome"] or "")]) == 7
-    assert PIN not in json.dumps(entries) and "wrong1" not in json.dumps(entries)
+    assert not shows_pin(entries, PIN) and "wrong1" not in json.dumps(entries)
 
 
 def test_wrong_cluster_secrets_lock_login_and_registration_together():
@@ -350,3 +351,8 @@ def test_the_e2e_script_itself_still_works(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     runs = json.loads((tmp_path / "trace.json").read_text())["runs"]
     assert runs and all(r["approvals"] and all(a["approved"] for a in r["approvals"]) for r in runs)
+
+
+def test_a_logged_pin_is_found_but_a_time_or_hash_is_not_mistaken_for_one():
+    assert shows_pin([{"detail": {"pin": "2468"}}], "2468") and shows_pin({"error": "wrong PIN 2468."}, "2468")
+    assert not shows_pin([{"ts": 1797682468.33, "action_hash": "099f2468ab", "seq": 24680}], "2468")

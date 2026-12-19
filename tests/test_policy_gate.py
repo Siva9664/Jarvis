@@ -25,6 +25,7 @@ from security.pin import HashedPinVerifier, hash_pin
 from security.policy import Action, Origin, PolicyEngine, PolicyError
 from security.scopes import Scope
 from shared.constants import RiskLevel
+from tests.pins import shows_pin
 from tests.test_intelligence import FakeBackend, _router
 from tests.test_mesh import Mesh, approve_all, run
 from tests.test_mesh_resilience import until
@@ -605,7 +606,7 @@ def test_node_control_api(tmp_path, monkeypatch):
     assert api.post("/policy/projects", json=project).json()["projects"] == [str(tmp_path / "proj")]
     assert api.get("/policy").json()["pin_set"]
     audit = api.get("/audit").json()
-    assert audit["first_bad_entry"] is None and PIN not in json.dumps(audit)
+    assert audit["first_bad_entry"] is None and not shows_pin(audit, PIN)
     for method in ("put", "patch", "delete"):
         assert getattr(api, method)("/audit").status_code == 405
     # A node's own keys, policy and log are out of reach of every tool.
