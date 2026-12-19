@@ -28,6 +28,8 @@ class ModelNeed:
     privacy: Privacy
     output_tokens: int
     max_seconds: float
+    think: Optional[bool] = None  # let a reasoning model think first; None leaves it to the model's backend
+    think_on_retry: Optional[bool] = None  # the same, once a first try for the same file did not work
     light: bool = False  # prefer the quickest model instead of the most capable
 
 
@@ -35,7 +37,7 @@ NEEDS: Dict[str, ModelNeed] = {
     "classify": ModelNeed("classify", 0.0, Privacy.PERSONAL, 8, 15, light=True),
     "chat": ModelNeed("chat", SMALL_MODEL_B, Privacy.PERSONAL, 300, 180),
     "summarize": ModelNeed("summarize", SMALL_MODEL_B, Privacy.PROJECT, 300, 240),
-    "propose_patch": ModelNeed("propose_patch", 4.0, Privacy.PROJECT, 1500, 900),
+    "propose_patch": ModelNeed("propose_patch", 4.0, Privacy.PROJECT, 1500, 900, think_on_retry=True),
 }
 
 

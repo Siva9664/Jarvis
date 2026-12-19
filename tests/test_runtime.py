@@ -184,3 +184,43 @@ def test_thinking_only_models_get_think_true_so_answers_stay_clean(monkeypatch):
     assert b._payload([], "thinker", None, None, True)["think"] is True
     assert b._payload([], "hybrid", None, None, True)["think"] is False
     assert b._payload([], "plain", None, None, True)["think"] is False
+
+    def asked(model, think):
+        return b._payload([{"role": "user", "content": "x"}], model, None, {"think": think, "num_ctx": 9}, True)
+
+    off = asked("thinker", False)  # "think": false would put the thoughts into the answer
+    assert off["think"] is True and off["messages"][-1] == mod.NO_THOUGHT and off["options"] == {"num_ctx": 9}
+    assert asked("thinker", True)["think"] is True and len(asked("thinker", True)["messages"]) == 1
+    assert asked("hybrid", True)["think"] is True and asked("hybrid", False)["think"] is False
+    assert "think" not in asked("plain", True) and asked("plain", False)["think"] is False
+
+
+def test_llama_server_gets_the_thinking_setting_of_a_request(monkeypatch):
+    from intelligence.inference import openai_compat as mod
+
+    sent = []
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    monkeypatch.setattr(mod.requests, "post", lambda url, json, **kw: sent.append(json) or Resp())
+    b = mod.OpenAICompatBackend("http://x", template_kwargs={"enable_thinking": False})
+    for options in ({"think": True}, {"think": False}, {}):
+        b.chat([], "m", options=options)
+    assert [s["chat_template_kwargs"]["enable_thinking"] for s in sent] == [True, False, False]
+    mod.OpenAICompatBackend("http://x").chat([], "m", options={"think": True})
+    assert "chat_template_kwargs" not in sent[-1]  # another server may not know it
+
+
+@pytest.mark.parametrize("thinking, content, reason", [
+    ("long thoughts " * 50, "", "while thinking"), ("", "def add(a, b):\n" * 50, "file is too long")])
+def test_a_cut_off_answer_says_what_used_the_space(tmp_path, monkeypatch, thinking, content, reason):
+    runtime = IntelligenceRuntime(tmp_path, backends={})
+    monkeypatch.setattr(runtime.router, "chat", lambda *a, **k: ChatResult(content, thinking=thinking,
+                                                                           finish_reason="length"))
+    with pytest.raises(InferenceError, match=reason):
+        runtime.generate([{"role": "user", "content": "fix it"}])
