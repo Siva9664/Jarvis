@@ -51,6 +51,7 @@ class ModelOption:
     ram_mb: Optional[int] = None  # needed by the model, if known
     tokens_per_second: Optional[float] = None  # measured on that device
     idle_seconds: Optional[float] = None  # since it was last used there
+    loaded: Optional[bool] = None  # in memory there now; None when the device does not say
     latency_s: float = 0.0
     device_name: str = ""
 
@@ -100,7 +101,9 @@ def _unsuitable(o: ModelOption, need: ModelNeed, project_device: Optional[str]) 
         return "its size is unknown"
     if size is not None and size < need.min_params_b:
         return f"{size:g}B is too small for this ({need.min_params_b:g}B needed)"
-    loaded = o.idle_seconds is not None and o.idle_seconds < LOADED_SECONDS
+    loaded = o.loaded  # then the free memory no longer includes what it takes, and it needs no more
+    if loaded is None:
+        loaded = o.idle_seconds is not None and o.idle_seconds < LOADED_SECONDS
     room = max(o.free_ram_mb, o.gpu_mb)
     if not loaded and room < o.needs_mb:
         return f"needs about {o.needs_mb} MB, {room} MB free"

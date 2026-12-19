@@ -104,6 +104,11 @@ class IntelligenceRuntime:
         except Exception:  # noqa: BLE001 - an offline backend just contributes nothing
             return []
 
+    def loaded_models(self) -> Dict[str, List[str]]:
+        """{backend: models in its memory now}. A backend that cannot tell is left out."""
+        found = {name: b.loaded_models() for name, b in self.backends.items()}
+        return {name: models for name, models in found.items() if models is not None}
+
     def chat_targets(self) -> List[ModelTarget]:
         targets: List[ModelTarget] = []
         pinned = os.getenv("JARVIS_MODEL")
@@ -114,7 +119,8 @@ class IntelligenceRuntime:
             targets.append(ModelTarget("ollama", pinned))
         installed = set(self._installed("ollama"))
         budget = memory_budget_mb(self.hardware, self.profile)
-        ladder = [tag for tag, mb in MODEL_LADDER[self.profile] if mb <= max(budget, 1)]
+        loaded = self.loaded_models().get("ollama", [])  # these already have their memory
+        ladder = [tag for tag, mb in MODEL_LADDER[self.profile] if mb <= max(budget, 1) or tag in loaded]
         ladder += [tag for p in (Profile.MOBILE, Profile.NANO) for tag, _ in MODEL_LADDER[p] if tag not in ladder]
         for tag in ladder:
             if tag in installed or not installed:  # unknown inventory (offline Ollama): keep the plan

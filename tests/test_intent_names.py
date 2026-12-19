@@ -11,6 +11,7 @@ from planning.names import match_partial
 from tests.test_assistant import FIXED, node, project
 from tests.test_assistant import ask as ask_node
 from tests.test_mesh import run as run_async
+from tests.test_mesh_resilience import until
 
 T = TaskType
 DEVICES = {"me": "phone", "lap": "laptop", "gpu": "GPU-PC (Linux)"}
@@ -149,7 +150,9 @@ def test_names_remembered_from_an_offline_device_are_matched_too(tmp_path):
         await phone.start()
         await gpu.start()
         await pair(phone, gpu)
-        phone._remember_projects(gpu.identity.device_id, ["AI_CLUB_WEBSITE"])
+        gpu_id = gpu.identity.device_id
+        phone._on_advert(gpu_id, {"projects": ["AI_CLUB_WEBSITE"]})
+        await until(lambda: phone.remembered_capabilities(gpu_id)["projects"])
         await gpu.stop()
         try:
             while phone.mesh.is_connected(gpu.identity.device_id):

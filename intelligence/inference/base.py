@@ -91,6 +91,10 @@ class InferenceBackend(ABC):
     def list_models(self) -> List[str]:
         ...
 
+    def loaded_models(self) -> Optional[List[str]]:
+        """Models in memory right now, whoever loaded them. None when this backend cannot tell."""
+        return None
+
     @abstractmethod
     def chat(
         self,
