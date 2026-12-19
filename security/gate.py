@@ -85,6 +85,10 @@ class PolicyGate:
             pin_verifier = HashedPinVerifier(os.getenv("JARVIS_OWNER_PIN_HASH") or None)
         self.engine = engine or PolicyEngine()
         self.audit = audit
+        limiter = getattr(pin_verifier, "limiter", None)
+        if limiter is not None and limiter.on_lockout is None:
+            limiter.on_lockout = lambda who, seconds: audit.record(
+                "lockout", tool="pin", requester=who, outcome=f"too many wrong PINs, locked for {seconds:.0f} s")
         self.pin_verifier = pin_verifier
         self.device_id = device_id
         self.approval_ttl = approval_ttl

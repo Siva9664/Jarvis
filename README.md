@@ -67,10 +67,13 @@ export JARVIS_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsa
 export JARVIS_ALLOWED_ORIGINS="http://localhost:3000"   # the dashboard dev server
 
 python -m backend.app.main        # or: jarvis-brain
-# or with reload: uvicorn backend.app.main:app --reload
+# or with reload: uvicorn backend.app.main:app --reload   (leave --host at 127.0.0.1)
 ```
 
-The hub listens on `127.0.0.1:8000` by default (`GET /health` to check). API docs: <http://127.0.0.1:8000/docs>.
+The hub listens on `127.0.0.1:8000` by default (`GET /health` to check). To reach it from other devices, start it with
+`JARVIS_HOST=tailscale`. It refuses every other address, such as `0.0.0.0`, unless you add `--unsafe-bind`; it then
+logs a warning, because it speaks plain HTTP and takes the cluster secret and the PIN.
+API docs: <http://127.0.0.1:8000/docs>.
 
 ### 3. Agent
 
@@ -123,8 +126,9 @@ On deployed machines these live in `/etc/jarvis/jarvis.env` (mode 600). Never co
 | `JARVIS_CLUSTER_SECRET` | **yes** (≥ 32 chars) | — | Shared secret agents present when they register. |
 | `JARVIS_JWT_SECRET` | **yes** (≥ 32 chars) | — | Signs device tokens. |
 | `JARVIS_ALLOWED_ORIGINS` | no | *(none)* | Comma-separated browser origins allowed by CORS. `*` is rejected. |
-| `JARVIS_HOST` | no | `127.0.0.1` | Bind address. On machines, set it to the Tailscale IPv4. |
+| `JARVIS_HOST` | no | `127.0.0.1` | `127.0.0.1`, `tailscale` (this computer's Tailscale address) or that address itself. Anything else needs `--unsafe-bind`. |
 | `JARVIS_PORT` | no | `8000` | Bind port. |
+| `JARVIS_OWNER_PIN_HASH` | for PIN approvals | *(none)* | Argon2id hash of the owner PIN, in single quotes. Make it with `python -m security.pin`. |
 | `JARVIS_DATA_DIR` | no | `~/.jarvis_central` | SQLite database location. |
 | `OLLAMA_BASE_URL` | no | `http://localhost:11434` | Ollama endpoint. |
 | `JARVIS_MODEL` | no | `qwen3:4b` | Default chat model. |

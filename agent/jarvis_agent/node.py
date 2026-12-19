@@ -39,10 +39,11 @@ from mesh import Discovery, MeshError, PeerNode, sign_approval
 from mesh import protocol as P
 from mesh.node import QUEUE_SECONDS
 from security.audit import AuditLog
+from security.auto_approval import AutoApprovalRefused, refuse_if_configured
 from security.gate import PolicyGate
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
 from security.pairing import PairingError, short_auth_string
-from security.pin import HashedPinVerifier, hash_pin
+from security.pin import HashedPinVerifier, PinHashError, hash_pin, require_pin_hash
 from security.policy import LOCAL_FILE_NAME, PolicyEngine, PolicyError
 from security.scopes import Scope, parse_scopes
 from security.trust import TrustStore
@@ -66,6 +67,7 @@ class JarvisNode:
         import socket
 
         self.data_dir = Path(data_dir or default_data_dir())
+        refuse_if_configured(self.data_dir / LOCAL_FILE_NAME, self.data_dir / "config.json")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.data_dir, 0o700)
         self.name = name or os.getenv("JARVIS_DEVICE_NAME") or f"{socket.gethostname()} ({platform.system()})"
@@ -131,13 +133,17 @@ class JarvisNode:
     # --- owner PIN --------------------------------------------------------------
     def _load_pin_hash(self) -> Optional[str]:
         path = self.data_dir / "pin.hash"
-        return os.getenv("JARVIS_OWNER_PIN_HASH") or (path.read_text().strip() if path.exists() else None)
+        if os.getenv("JARVIS_OWNER_PIN_HASH"):
+            return require_pin_hash(os.environ["JARVIS_OWNER_PIN_HASH"], "JARVIS_OWNER_PIN_HASH")
+        return require_pin_hash(path.read_text().strip(), str(path)) if path.exists() else None
 
     def set_pin(self, new: str, current: str = "") -> bool:
         """Set the owner PIN for actions on this device. Changing it needs the current one."""
         if os.getenv("JARVIS_OWNER_PIN_HASH"):
             raise ValueError("the PIN is set by JARVIS_OWNER_PIN_HASH on this device")
         if self.pin_verifier.pin_hash and not self.pin_verifier.verify("local", current):
+            self.gate.audit.record("settings", tool="set_pin", requester="this device",
+                                   outcome="refused: current PIN missing, wrong or locked")
             return False
         encoded = hash_pin(new)
         tmp = self.data_dir / "pin.hash.tmp"
@@ -804,8 +810,11 @@ def main(argv=None) -> None:
     if args.command in ("stop-all", "resume-all"):
         raise SystemExit(stop_all(args.data_dir or default_data_dir(), args.command == "stop-all"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
-                      discovery=not args.no_discovery, hub=args.hub)
+    try:
+        node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
+                          discovery=not args.no_discovery, hub=args.hub)
+    except (AutoApprovalRefused, PinHashError) as exc:
+        raise SystemExit(str(exc)) from None
     if args.command == "id":
         print(f"{node.identity.device_id}  {node.name}  fingerprint {fingerprint(node.identity.signing_key)}")
         return

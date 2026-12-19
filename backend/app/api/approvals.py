@@ -3,12 +3,13 @@ Interactive approval challenges REST API.
 
 Approvals are bound to the exact operation (operation_hash) by the policy
 engine. CONFIRM_PIN approvals additionally require the owner's PIN, checked by
-a rate-limited scrypt verifier. Expired approvals cannot be resolved.
+a rate-limited Argon2id check. Expired approvals cannot be resolved.
 
 The hub signs the answer, and the device checks it (signature, action, expiry,
 PIN) with its own policy gate: the hub can pass on a "yes", not decide one.
 """
 
+import asyncio
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -45,7 +46,7 @@ async def resolve_approval(
 
     actor = client.get("sub", "client")
     if resolution.approved and appr.get("risk_level") == RiskLevel.CONFIRM_PIN.value:
-        if not verify_pin(actor, resolution.pin or ""):
+        if not await asyncio.to_thread(verify_pin, resolution.pin or ""):  # slow on purpose
             db.record_audit(actor=actor, action="approval_resolve", risk_level=RiskLevel.CONFIRM_PIN.value,
                             result="pin_rejected", device_id=appr.get("device_id"),
                             details=f"approval_id={approval_id}")

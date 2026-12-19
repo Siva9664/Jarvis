@@ -35,7 +35,13 @@ model are treated the same way. Tasks from a paired device without the `approve`
 - Shown on every online paired device with the `approve` scope and on the device that runs the task.
 - Show the exact command or diff, expire after 120 seconds and work once.
 - Signed with the answering device's key and bound to the task and a hash of the action.
-- The PIN is typed, never spoken, and is not logged. Five wrong tries lock it for a minute, then longer each time.
+- The PIN is typed, never spoken, and is not logged. Hub and devices store only its Argon2id hash and refuse to start
+  with anything else in its place, including the scrypt hashes of earlier versions. Then set the PIN again: delete
+  `pin.hash`, or make a new value with `python -m security.pin`.
+- Five wrong PINs lock it for a minute, then twice as long each time, and the lock is written to the audit log. The hub
+  counts for all clients together, a device for each approving device.
+- Nothing is approved automatically. A hub, node or agent does not start when its environment or `policy.local.json`
+  asks for that. Only `scripts/e2e_real_model.py` can, for its own throwaway nodes, and never a CONFIRM_PIN action.
 - With no PIN set, CONFIRM_PIN actions are refused.
 
 Approving `run_and_fix_project` covers rerunning its one test command. Each code change needs its own approval.
@@ -43,7 +49,8 @@ Approving `run_and_fix_project` covers rerunning its one test command. Each code
 ### On the hub dashboard
 
 The page "Hub approvals" shows the action, the device, the diff with its line counts and the time left. Log in with
-the cluster secret; the dashboard keeps only a token that expires, for that browser tab.
+the cluster secret; the dashboard keeps only a token that expires, for that browser tab. Five wrong secrets lock login
+and device registration for that address for 5 minutes, then twice as long each time. This is audited too.
 
 The answer goes through the same check as one from a phone: the hub signs it with its own key, and the device
 verifies signature, action, expiry and PIN in its policy gate. The device then tells the hub whether it accepted.
@@ -80,5 +87,9 @@ itself: `POST /pin`, `POST /policy/projects`, `GET /policy`, `GET /audit`.
 - The hub can only answer for tasks it sent. Approvals for tasks between devices appear on the node page.
 - The PIN typed on the hub dashboard goes through the hub to the device. Use the hub only over Tailscale, which
   encrypts both links; the hub itself speaks plain HTTP.
+- The hub listens only on 127.0.0.1 or its Tailscale address (`JARVIS_HOST=tailscale`). `--unsafe-bind` lifts that.
+  The nodes' own port for device-to-device links still listens on every network; it only accepts paired devices
+  (mutual TLS) and pairing with a code.
+- Lockouts are kept in memory: restarting the hub or a node ends them.
 - A device remembers the hub's key on first contact. It cannot tell a false hub at that very first contact.
 - The Android app has no approval screen yet.

@@ -3,7 +3,7 @@
     python scripts/e2e_real_model.py --out trace.json [--after-training] [--repeat 2]
 
 Two complete nodes on this computer (mutual TLS, policy gate, signed approvals). The phone has no model. The owner is
-simulated: every approval is granted, and recorded. `--scripted` replaces the model with fixed answers, to try out this
+simulated (security/auto_approval.py, which only works for this script): every CONFIRM is granted, and recorded. `--scripted` replaces the model with fixed answers, to try out this
 script itself; such a trace says so and is not a result.
 
 Takes the machine-wide lab lock, so it never runs beside training or a benchmark. It starts no training.
@@ -32,6 +32,7 @@ from intelligence.inference.base import ChatResult  # noqa: E402
 from intelligence.inference.ollama import OllamaBackend  # noqa: E402
 from intelligence.runtime import IntelligenceRuntime  # noqa: E402
 from model_lab import lab_dir  # noqa: E402
+from security.auto_approval import AutoApprover  # noqa: E402
 from security.scopes import Scope  # noqa: E402
 
 MODEL = "qwen3:4b"
@@ -107,6 +108,7 @@ async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any
         gpu.live_status = gpu.mesh.live_status = lambda: {"ram_available_mb": 12000, "running_tasks": 0}
     for n in (phone, gpu):
         await n.start()
+    owner = AutoApprover(phone)
     approvals: List[Dict[str, Any]] = []
     try:
         gpu.add_project(str(folder))
@@ -120,11 +122,10 @@ async def one_run(root: Path, scenario: str, backend: Recorder) -> Dict[str, Any
         calls_before = len(backend.calls)
         work = phone.assistant.start(f"fix the failing tests in {folder.name}")
         while not work.finished_at:
-            for pending in phone.pending_approvals():
-                if pending["approval_id"] not in [a["approval_id"] for a in approvals]:
-                    approvals.append({k: pending.get(k) for k in ("approval_id", "tool_name", "risk_level", "origin",
-                                                                  "payload")} | {"at": time.time(), "approved": True})
-                    phone.decide(pending["approval_id"], True)
+            answered = owner.answer()
+            if answered:
+                approvals.append({k: answered.get(k) for k in ("approval_id", "tool_name", "risk_level", "origin",
+                                                               "payload", "approved")} | {"at": time.time()})
             await asyncio.sleep(0.05)
         previous, steps = work.started_at, []
         for step in work.steps:

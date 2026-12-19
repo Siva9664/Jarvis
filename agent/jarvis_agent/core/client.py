@@ -36,6 +36,7 @@ from agent.jarvis_agent.core.executor import (  # noqa: F401 - re-exported for c
     TaskExecutor,
     validate_dispatch,
 )
+from security.auto_approval import refuse_if_configured
 from security.identity import DeviceIdentity, PublicIdentity, fingerprint
 from shared.protocols import registration_message
 
@@ -60,6 +61,7 @@ def _local_ip() -> str:
 class DeviceAgentDaemon:
     def __init__(self, config: Optional[AgentConfig] = None, identity: Optional[DeviceIdentity] = None,
                  executor: Optional[TaskExecutor] = None, hub_keys: Optional[Path] = None):
+        refuse_if_configured()
         self.config = config or get_agent_config()
         self.adapter: BaseOSAdapter = self._detect_adapter()
         key_dir = Path(os.getenv("JARVIS_KEY_DIR", Path.home() / ".config" / "jarvis" / "keys"))

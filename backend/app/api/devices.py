@@ -8,12 +8,12 @@ cannot register or reconnect.
 
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
+from backend.app.api.auth import check_login
 from backend.app.core.auth import (
     create_device_token,
     require_client,
-    verify_cluster_secret,
     verify_registration_signature,
 )
 from backend.app.core.identity import hub_identity
@@ -29,9 +29,8 @@ REVOKED = "revoked"
 
 
 @router.post("/register", response_model=DeviceRegistrationResponse)
-def register_device(req: DeviceRegistrationRequest):
-    if not verify_cluster_secret(req.cluster_secret):
-        raise HTTPException(status_code=401, detail="Invalid cluster secret.")
+def register_device(req: DeviceRegistrationRequest, request: Request):
+    check_login(req.cluster_secret, request, f"agent:{req.device_id}", "device_register")
 
     existing = db.get_device(req.device_id)
     if existing and existing.get("status") == REVOKED:

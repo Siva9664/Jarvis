@@ -21,6 +21,8 @@ dependencies = [
     "psutil>=5.9",
     # Device identity and certificates (security/)
     "cryptography>=43",
+    # Owner PIN, stored only as an Argon2id hash (security/pin.py)
+    "argon2-cffi>=23.1",
     # Pairing by short code: password-authenticated key exchange (security/pairing.py)
     "spake2>=0.9",
     # Finding devices on the local network (mesh/discovery.py)

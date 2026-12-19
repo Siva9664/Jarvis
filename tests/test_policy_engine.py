@@ -53,8 +53,8 @@ def test_unknown_operation_raises():
 
 
 def test_pin_fails_closed_without_configured_hash():
-    assert pin.verify_pin("user1", "1234") is False
-    assert pin.verify_pin("user1", "") is False
+    assert pin.verify_pin("1234") is False
+    assert pin.verify_pin("") is False
 
 
 def test_home_lock_and_camera_require_pin():
@@ -71,7 +71,7 @@ def test_pin_verifier_is_pluggable():
     original = pin.get_pin_verifier()
     pin.set_pin_verifier(Fixed())
     try:
-        assert pin.verify_pin("user1", "4321") is True
-        assert pin.verify_pin("user1", "0000") is False
+        assert pin.verify_pin("4321") is True
+        assert pin.verify_pin("0000") is False
     finally:
         pin.set_pin_verifier(original)

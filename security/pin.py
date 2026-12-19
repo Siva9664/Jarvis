@@ -1,82 +1,79 @@
-"""Owner PIN hashing and verification with rate limiting and lockout.
+"""The owner's PIN: stored only as an Argon2id hash, checked with rate limiting and lockout.
 
-Hash format: ``scrypt$<n>$<r>$<p>$<salt b64>$<hash b64>``. Generate one with
+    python -m security.pin            # asks for the PIN, prints the hash
 
-    python -m security.pin            # prompts for the PIN, prints the hash
-
-and put it in ``JARVIS_OWNER_PIN_HASH`` (env / /etc/jarvis/jarvis.env).
+Put the hash into ``JARVIS_OWNER_PIN_HASH`` (env / /etc/jarvis/jarvis.env), in single quotes because it contains ``$``.
+A device can also be given its PIN on the node page. Anything that is not an Argon2id hash is refused at start, so that
+neither a PIN in plain text nor the scrypt hashes of earlier versions can be in use.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import os
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Callable, Optional
 
-from security.identity import b64d, b64e
+from argon2 import PasswordHasher, Type, extract_parameters, profiles
+from argon2.exceptions import Argon2Error, InvalidHashError
 
-_N, _R, _P = 2**14, 8, 1
-MAX_FAILURES = 5
+from security.ratelimit import AttemptLimiter
+
 BASE_LOCKOUT_SECONDS = 60
+_HASHER = PasswordHasher.from_parameters(profiles.RFC_9106_LOW_MEMORY)
 
 
-def hash_pin(pin: str, salt: Optional[bytes] = None) -> str:
+class PinHashError(ValueError):
+    """What is stored as the PIN is not an Argon2id hash."""
+
+
+def hash_pin(pin: str) -> str:
     if not pin or len(pin) < 4:
         raise ValueError("PIN must be at least 4 characters")
-    salt = salt or os.urandom(16)
-    digest = hashlib.scrypt(pin.encode(), salt=salt, n=_N, r=_R, p=_P, dklen=32)
-    return f"scrypt${_N}${_R}${_P}${b64e(salt)}${b64e(digest)}"
+    return _HASHER.hash(pin)
+
+
+def require_pin_hash(encoded: Optional[str], where: str) -> Optional[str]:
+    """The stored hash, if it is one. Never repeats the value: it could be the PIN itself."""
+    if not encoded:
+        return None
+    try:
+        if extract_parameters(encoded).type is Type.ID:
+            return encoded
+    except InvalidHashError:
+        pass
+    raise PinHashError(f"{where} does not hold an Argon2id hash. Make one with: python -m security.pin")
 
 
 def check_pin_hash(pin: str, encoded: str) -> bool:
     try:
-        algo, n, r, p, salt, digest = encoded.split("$")
-        if algo != "scrypt":
-            return False
-        calc = hashlib.scrypt(pin.encode(), salt=b64d(salt), n=int(n), r=int(r), p=int(p), dklen=32)
-        return hmac.compare_digest(calc, b64d(digest))
-    except Exception:  # noqa: BLE001 - malformed hash never verifies
+        require_pin_hash(encoded, "the PIN hash")
+        return _HASHER.verify(encoded, pin)
+    except (Argon2Error, InvalidHashError, PinHashError):
         return False
 
 
 class HashedPinVerifier:
-    """Checks a PIN against a stored scrypt hash, locking out after repeated failures.
+    """Checks a PIN against a stored hash. After 5 wrong ones the name is locked: 60 s, 120 s, 240 s, ..."""
 
-    Lockout doubles each time it triggers (60 s, 120 s, 240 s, ...) and resets
-    after a correct PIN.
-    """
-
-    def __init__(self, pin_hash: Optional[str], clock=time.monotonic):
-        self.pin_hash = pin_hash
-        self._clock = clock
-        self._state: Dict[str, Tuple[int, float, int]] = {}  # user -> (failures, locked_until, lockouts)
-        self._lock = threading.Lock()
+    def __init__(self, pin_hash: Optional[str], clock=time.monotonic,
+                 on_lockout: Optional[Callable[[str, float], None]] = None):
+        self.pin_hash = require_pin_hash(pin_hash, "the configured PIN")
+        self.limiter = AttemptLimiter(BASE_LOCKOUT_SECONDS, clock=clock, on_lockout=on_lockout)
+        self._one_at_a_time = threading.Lock()  # or many guesses at once would all start before the first is counted
 
     def locked_for(self, user_id: str) -> float:
-        with self._lock:
-            _, until, _ = self._state.get(user_id, (0, 0.0, 0))
-            return max(0.0, until - self._clock())
+        return self.limiter.locked_for(user_id)
 
     def verify(self, user_id: str, pin: str) -> bool:
         if not self.pin_hash or not pin:
             return False
-        if self.locked_for(user_id) > 0:
-            return False
-        ok = check_pin_hash(pin, self.pin_hash)
-        with self._lock:
-            failures, until, lockouts = self._state.get(user_id, (0, 0.0, 0))
-            if ok:
-                self._state.pop(user_id, None)
+        with self._one_at_a_time:
+            if self.locked_for(user_id) > 0:
+                return False
+            if check_pin_hash(pin, self.pin_hash):
+                self.limiter.succeeded(user_id)
                 return True
-            failures += 1
-            if failures >= MAX_FAILURES:
-                lockouts += 1
-                until = self._clock() + BASE_LOCKOUT_SECONDS * (2 ** (lockouts - 1))
-                failures = 0
-            self._state[user_id] = (failures, until, lockouts)
+            self.limiter.failed(user_id)
             return False
 
 
