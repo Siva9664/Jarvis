@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from shared.constants import ActionType, TaskStatus
+from shared.constants import APPROVAL_TTL_SECONDS, ActionType, RiskLevel, TaskStatus
 
 
 # --- Device Registration & Telemetry ---
@@ -95,7 +95,43 @@ class ApprovalChallenge(BaseModel):
     description: str
     payload: Dict[str, Any]
     diff: Optional[str] = None
-    expires_in_seconds: int = 300
+    expires_in_seconds: int = APPROVAL_TTL_SECONDS
+
+class ApprovalRequest(BaseModel):
+    """A device asks the owner's devices to approve exactly one action."""
+    approval_id: str = Field(min_length=1, max_length=128)
+    task_id: str
+    tool_name: str
+    payload: Dict[str, Any]  # the tool arguments, shown in full on the owner's screen
+    action_hash: str  # security.policy.action_hash(tool_name, payload, task_id)
+    risk_level: RiskLevel
+    origin: str = "owner"  # "untrusted" when file, web, tool or peer content led to this request
+    description: str = ""
+    action_type: Optional[str] = None
+    executor: Optional[str] = None
+    requester: Optional[str] = None
+    expires_at: float
+    error: Optional[str] = None  # why an earlier answer was refused, e.g. a wrong PIN
+
+
+class ApprovalResponse(BaseModel):
+    """The owner's answer, signed with the key of the device it was given on.
+
+    The PIN is typed on a screen. It travels only inside the encrypted link, is not part of the signed text and is
+    never logged.
+    """
+    approval_id: str
+    task_id: str
+    action_hash: str
+    approved: bool
+    approver: str  # device id
+    signature: str = ""
+    pin: Optional[str] = Field(default=None, repr=False)
+
+    def signing_bytes(self) -> bytes:
+        return "|".join(["jarvis-approval-v1", self.approval_id, self.task_id, self.action_hash,
+                         "yes" if self.approved else "no", self.approver]).encode()
+
 
 class ApprovalResolution(BaseModel):
     approval_id: Optional[str] = None  # the URL path is authoritative
