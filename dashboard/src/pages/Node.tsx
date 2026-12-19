@@ -1,6 +1,6 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
-import { Approval, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
+import { Approval, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -33,6 +33,7 @@ export default function Node() {
   const [chat, setChat] = useState({ message: '', device: '', reply: '' })
   const [memory, setMemory] = useState({ fact: '', share: false, query: '', hits: [] as { id: string; content: string }[] })
   const [busy, setBusy] = useState(false)
+  const [tasks, setTasks] = useState<QueuedTask[]>([])
   const [pins, setPins] = useState<Record<string, string>>({})
   const [newPin, setNewPin] = useState({ current: '', pin: '' })
   const [pinSet, setPinSet] = useState(true)
@@ -41,8 +42,8 @@ export default function Node() {
   const refresh = useCallback(async () => {
     if (!nodeToken.get()) return
     try {
-      const [s, p, a, l] = await Promise.all([nodeApi.status(), nodeApi.peers(), nodeApi.approvals(), nodeApi.learning()])
-      setStatus(s); setPeers(p); setApprovals(a); setCandidates(l.pending); setError('')
+      const [s, p, a, l, t] = await Promise.all([nodeApi.status(), nodeApi.peers(), nodeApi.approvals(), nodeApi.learning(), nodeApi.tasks()])
+      setStatus(s); setPeers(p); setApprovals(a); setCandidates(l.pending); setTasks(t); setError('')
     } catch (e) {
       setError(e instanceof NodeError && e.status === 401 ? 'Wrong control token' : `Node unreachable: ${(e as Error).message}`)
     }
@@ -123,6 +124,21 @@ export default function Node() {
                   onClick={() => run(async () => { const pin = pins[a.approval_id]; setPins({}); await nodeApi.decide(a.approval_id, true, pin) })}>Approve</button>
                 <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.decide(a.approval_id, false))}>Decline</button>
               </div>
+            </div>
+          ))}
+        </Section>
+
+        <Section title="Tasks sent from this device">
+          {tasks.length === 0 && <p className="text-sm text-gray-500">None.</p>}
+          {tasks.map(t => (
+            <div key={t.task_id} className="flex justify-between items-center text-sm">
+              <div>
+                {t.steps.map(s => String(s.arguments.command ?? s.tool)).join(' → ')}
+                <span className="text-xs text-gray-500"> on {peers.find(p => p.device_id === t.device)?.name ?? t.device} · {
+                  t.state === 'waiting' ? `device offline, waiting until ${new Date(t.expires_at * 1000).toLocaleString()}`
+                    : t.state === 'sent' ? 'sent' : t.result?.success ? 'done' : t.result?.error || 'failed'}</span>
+              </div>
+              {t.state !== 'done' && <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.cancelTask(t.task_id))}>Cancel</button>}
             </div>
           ))}
         </Section>

@@ -71,6 +71,12 @@ export interface Approval {
 
 export interface AuditEntry { seq: number; ts: number; event: string; tool: string | null; risk: string | null; origin: string | null; requester: string | null; approver: string | null; outcome: string | null; detail: string | null }
 
+export interface QueuedTask {
+  task_id: string; device: string; state: 'waiting' | 'sent' | 'done'; project: string | null
+  steps: { tool: string; arguments: Record<string, unknown> }[]; expires_at: number
+  result: { success: boolean; error?: string | null } | null
+}
+
 export interface Candidate {
   id: string
   category: string
@@ -107,6 +113,8 @@ export const nodeApi = {
   audit: (limit = 30) => call<{ entries: AuditEntry[]; first_bad_entry: number | null }>(`/audit?limit=${limit}`),
   chat: (message: string, device?: string) => post<{ reply: string; ok?: boolean; error?: string; model?: string }>('/chat', { message, device }),
   delegate: (device: string, tool: string, args: Record<string, unknown>) => post('/delegate', { device, tool, arguments: args }),
+  tasks: () => call<QueuedTask[]>('/tasks?limit=20'),
+  cancelTask: (id: string) => post<{ cancelled: boolean }>(`/tasks/${id}/cancel`),
   models: () => call<{ profile: string; active_model: { name: string } | null; routes: Record<string, string[]>; backends: Record<string, boolean> }>('/models'),
   switchModel: (model: string) => post('/models/switch', { model }),
   rollback: () => post<{ name: string }>('/models/rollback'),
