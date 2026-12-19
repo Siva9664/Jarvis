@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS memories (
     updated_at REAL NOT NULL,
     deleted_at REAL,
     embedding BLOB,
-    embed_model TEXT
+    embed_model TEXT,
+    applied_at REAL,
+    applied_from TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mem_key ON memories(key) WHERE key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mem_updated ON memories(updated_at);
@@ -113,6 +115,10 @@ class HybridMemoryStore:
         self._lock = threading.RLock()
         with closing(self._conn()) as conn, conn:
             conn.executescript(_SCHEMA)
+            have = {r["name"] for r in conn.execute("PRAGMA table_info(memories)")}
+            for column, sql_type in (("applied_at", "REAL"), ("applied_from", "TEXT")):  # older databases
+                if column not in have:
+                    conn.execute(f"ALTER TABLE memories ADD COLUMN {column} {sql_type}")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -196,7 +202,7 @@ class HybridMemoryStore:
                 )
                 conn.execute(
                     """UPDATE memories SET content = ?, norm = ?, version = version + 1, updated_at = ?,
-                       embedding = ?, embed_model = ? WHERE id = ?""",
+                       embedding = ?, embed_model = ?, applied_from = NULL WHERE id = ?""",
                     (clean, normalise(clean), now, blob, model, mem_id),
                 )
                 conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
@@ -208,7 +214,7 @@ class HybridMemoryStore:
         with self._lock, closing(self._conn()) as conn, conn:
             cur = conn.execute(
                 """UPDATE memories SET content = '', norm = '', embedding = NULL, deleted_at = ?, updated_at = ?,
-                   version = version + 1 WHERE id = ? AND deleted_at IS NULL""",
+                   version = version + 1, applied_from = NULL WHERE id = ? AND deleted_at IS NULL""",
                 (time.time(), time.time(), mem_id),
             )
             conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
@@ -337,11 +343,15 @@ class HybridMemoryStore:
         return n
 
     # --- sync ---------------------------------------------------------------
-    def export_changes(self, since: float = 0.0) -> List[Dict[str, Any]]:
-        """Shared records (and their tombstones) changed after `since`. Private records never leave."""
+    def export_changes(self, since: float = 0.0, to_device: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Shared records (and their tombstones) changed or received after `since`. Private records never leave.
+
+        Received counts too: a record that reached us late from device B must still go on to device C.
+        What `to_device` itself sent us, unchanged since, is not echoed back to it."""
         with closing(self._conn()) as conn:
             rows = conn.execute(
-                "SELECT * FROM memories WHERE sync_scope = 'shared' AND updated_at > ? ORDER BY updated_at", (since,)
+                "SELECT * FROM memories WHERE sync_scope = 'shared' AND MAX(updated_at, COALESCE(applied_at, 0)) > ? "
+                "AND (applied_from IS NULL OR applied_from != ?) ORDER BY updated_at", (since, to_device or "")
             ).fetchall()
         return [self._record(r).to_sync_dict() for r in rows]
 
@@ -360,7 +370,9 @@ class HybridMemoryStore:
                 stats["skipped"] += 1
                 continue
             local = self.get(mem_id, include_deleted=True)
-            if local and (local.updated_at, local.version) >= (incoming_ts, incoming_version):
+            # Content is the last tie-breaker, so two devices always settle on the same winner.
+            if local and (local.updated_at, local.version, local.content) >= (
+                    incoming_ts, incoming_version, str(rec.get("content") or "")):
                 stats["skipped"] += 1
                 continue
             with self._lock:
@@ -370,13 +382,14 @@ class HybridMemoryStore:
                     with closing(self._conn()) as conn, conn:
                         conn.execute(
                             """INSERT INTO memories (id, kind, content, norm, source, sync_scope, origin_device,
-                               version, created_at, updated_at, deleted_at)
-                               VALUES (?, ?, '', '', ?, 'shared', ?, ?, ?, ?, ?)
+                               version, created_at, updated_at, deleted_at, applied_at, applied_from)
+                               VALUES (?, ?, '', '', ?, 'shared', ?, ?, ?, ?, ?, ?, ?)
                                ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at,
-                               updated_at = excluded.updated_at, version = excluded.version""",
+                               updated_at = excluded.updated_at, version = excluded.version,
+                               applied_at = excluded.applied_at, applied_from = excluded.applied_from""",
                             (mem_id, rec.get("kind", "semantic"), rec.get("source", "sync"), from_device,
                              incoming_version, float(rec.get("created_at", incoming_ts)), incoming_ts,
-                             float(rec["deleted_at"])),
+                             float(rec["deleted_at"]), time.time(), from_device),
                         )
                     stats["deleted"] += 1
                     continue
@@ -391,17 +404,23 @@ class HybridMemoryStore:
                 blob, model = self._embed(clean)
                 prov = dict(rec.get("provenance") or {}, synced_from=from_device)
                 with closing(self._conn()) as conn, conn:
+                    if local and not local.deleted_at and local.content != clean:
+                        conn.execute("INSERT INTO memory_history VALUES (?, ?, ?, ?)",
+                                     (mem_id, local.content, f"replaced by a newer edit on {from_device}", time.time()))
                     conn.execute(
                         """INSERT INTO memories (id, kind, key, content, norm, source, provenance, confidence,
-                           sync_scope, origin_device, version, created_at, updated_at, embedding, embed_model)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?)
+                           sync_scope, origin_device, version, created_at, updated_at, embedding, embed_model, applied_at,
+                           applied_from)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(id) DO UPDATE SET content = excluded.content, norm = excluded.norm,
                            key = excluded.key, provenance = excluded.provenance, confidence = excluded.confidence,
                            version = excluded.version, updated_at = excluded.updated_at,
-                           embedding = excluded.embedding, embed_model = excluded.embed_model, deleted_at = NULL""",
+                           embedding = excluded.embedding, embed_model = excluded.embed_model, deleted_at = NULL,
+                           applied_at = excluded.applied_at, applied_from = excluded.applied_from""",
                         (mem_id, kind, rec.get("key"), clean, normalise(clean), rec.get("source", "sync"),
                          json.dumps(prov), float(rec.get("confidence", 1.0)), rec.get("origin_device") or from_device,
-                         incoming_version, float(rec.get("created_at", incoming_ts)), incoming_ts, blob, model),
+                         incoming_version, float(rec.get("created_at", incoming_ts)), incoming_ts, blob, model,
+                         time.time(), from_device),
                     )
                     conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
                     conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (mem_id, clean))
