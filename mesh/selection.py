@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 LOW_BATTERY = 20
 
@@ -14,6 +14,9 @@ class Need:
     chat: bool = False  # must have a local model
     min_ram_mb: int = 0  # free right now
     gpu: bool = False
+    tools: Tuple[str, ...] = ()  # all of these must be dispatchable there
+    project: Optional[str] = None  # must be on that device
+    allow_low_battery: bool = False  # the owner named this device
 
 
 @dataclass
@@ -24,14 +27,23 @@ class Offer:
     capabilities: Dict[str, Any] = field(default_factory=dict)
     live: Dict[str, Any] = field(default_factory=dict)
     latency_s: float = 0.0
+    name: str = ""
+    online: bool = True
 
 
 def unsuitable(offer: Offer, need: Need) -> Optional[str]:
     caps, live = offer.capabilities, offer.live
-    if live.get("estop"):
+    if need.project and need.project not in (caps.get("projects") or []):
+        return f"does not have {need.project}"
+    if not offer.online:
+        return "is offline"
+    if live.get("estop") or caps.get("online_status") == "stopped":
         return "emergency stop is active there"
     if need.tool and need.tool not in (caps.get("tools") or []):
         return f"cannot run {need.tool}"
+    missing = [t for t in need.tools if t not in (caps.get("tools") or [])]
+    if missing:
+        return f"cannot run {', '.join(missing)}"
     if need.chat and not caps.get("available_models"):
         return "has no model"
     if need.gpu and not (caps.get("gpu") or {}).get("memory_mb"):
@@ -40,7 +52,7 @@ def unsuitable(offer: Offer, need: Need) -> Optional[str]:
     if need.min_ram_mb and (ram is None or ram < need.min_ram_mb):
         return f"has {ram} MB free, needs {need.min_ram_mb}"
     battery = live.get("battery_percent")
-    if battery is not None and battery < LOW_BATTERY and live.get("on_ac_power") is False:
+    if not need.allow_low_battery and battery is not None and battery < LOW_BATTERY and live.get("on_ac_power") is False:
         return f"battery at {battery:.0f}%"
     return None
 

@@ -3,6 +3,7 @@ Project runner and error diagnostics detector for Jarvis.
 Identifies project type, runs commands/tests, and isolates errors & tracebacks.
 """
 
+import json
 import re
 import subprocess
 import threading
@@ -57,6 +58,31 @@ class ProjectRunner:
             return {"type": "python", "runner": "python", "default_command": f"python3 {py_files[0].name}"}
 
         return {"type": "generic", "runner": "sh", "default_command": None}
+
+    def command_for(self, purpose: str) -> Optional[str]:
+        """The command that tests or starts this project, or None. Never a guess that would do something else."""
+        root = self.project_path
+        try:
+            scripts = json.loads((root / "package.json").read_text()).get("scripts") or {}
+        except (OSError, ValueError, AttributeError):
+            scripts = {}
+        if purpose == "test":
+            if any(root.glob("tests/test_*.py")) and not any(root.glob("test_*.py")):
+                return "python3 -m pytest"
+            meta = self.detect_project_type()
+            if meta.get("runner") in ("pytest", "unittest", "cargo", "go") or "test" in scripts:
+                return meta.get("default_command")
+            return None
+        if purpose != "run":
+            return None
+        if "start" in scripts:
+            return "npm start"
+        if (root / "manage.py").exists():
+            return "python3 manage.py runserver"
+        for name in ("main.py", "app.py", "run.py"):
+            if (root / name).exists():
+                return f"python3 {name}"
+        return "cargo run" if (root / "Cargo.toml").exists() else "go run ." if (root / "go.mod").exists() else None
 
     def run(self, command: Optional[str] = None, timeout: int = 120,
             stop: Optional[threading.Event] = None) -> ExecutionResult:

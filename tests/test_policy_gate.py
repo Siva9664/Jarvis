@@ -165,7 +165,7 @@ _MODULES = {"subprocess", "os", "asyncio", "shutil"}
 
 def test_programs_are_only_started_in_known_places():
     found = set()
-    for folder in ("agent", "mesh", "intelligence", "security", "shared"):
+    for folder in ("agent", "mesh", "intelligence", "security", "shared", "planning"):
         for path in (ROOT / folder).rglob("*.py"):
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _STARTS \
@@ -179,16 +179,17 @@ def test_programs_are_only_started_in_known_places():
 
 def test_primitives_are_only_used_by_gated_code():
     users = {"coding.process": set(), "wayland_control": set(), "browser_control": set(), "tools.system_tools": set(),
-             "tools.gui_tools": set()}
-    for folder in ("agent", "mesh", "intelligence", "backend", "model_lab", "main.py"):
+             "tools.gui_tools": set(), "coding.project_tools": set()}
+    for folder in ("agent", "mesh", "intelligence", "planning", "backend", "model_lab", "main.py"):
         for path in ([ROOT / folder] if folder.endswith(".py") else (ROOT / folder).rglob("*.py")):
             text = path.read_text()
             for module in users:
                 if f"{module} import" in text or f"import agent.jarvis_agent.{module}" in text:
                     users[module].add(path.name)
     assert users == {"coding.process": {"runner.py", "multi_runner.py", "system_tools.py", "executor.py"},
-                     "wayland_control": set(), "browser_control": set(), "tools.system_tools": {"local_agent.py"},
-                     "tools.gui_tools": {"local_agent.py"}}
+                     "wayland_control": set(), "browser_control": set(),
+                     "tools.system_tools": {"local_agent.py", "executor.py"},
+                     "tools.gui_tools": {"local_agent.py"}, "coding.project_tools": {"executor.py"}}
 
 
 # --- instructions hidden in content ----------------------------------------------------------------------

@@ -43,6 +43,7 @@ class InferenceRouter:
         self._health: Dict[str, Tuple[float, bool, List[str]]] = {}
         self._lock = threading.Lock()
         self.last_target: Optional[ModelTarget] = None
+        self.measured: Dict[str, Dict[str, float]] = {}  # target -> tokens_per_second (moving average), used_at
 
     # --- health -------------------------------------------------------------
     def _backend_state(self, name: str) -> Tuple[bool, List[str]]:
@@ -95,10 +96,14 @@ class InferenceRouter:
         tools: Optional[List[Dict[str, Any]]] = None,
         options: Optional[Dict[str, Any]] = None,
         cancel: Optional[CancelToken] = None,
+        only: Optional[str] = None,
     ) -> ChatResult:
+        """`only` ("backend:model") restricts the request to one of the route's models."""
         errors = []
         known = {t["function"]["name"] for t in tools or [] if "function" in t}
         for target in self.candidates(task):
+            if only is not None and str(target) != only:
+                continue
             if cancel is not None:
                 cancel.raise_if_cancelled()
             try:
@@ -116,8 +121,17 @@ class InferenceRouter:
                 if calls:
                     result.tool_calls, result.content = calls, rest
             self.last_target = target
+            self._measure(target, result)
             return result
         raise NoModelAvailable("no model available for task '%s'%s" % (task, f" ({'; '.join(errors)})" if errors else ""))
+
+    def _measure(self, target: ModelTarget, result: ChatResult) -> None:
+        speed = result.tokens_per_second if result.completion_tokens >= 8 else 0.0  # shorter answers say little
+        with self._lock:
+            known = self.measured.setdefault(str(target), {})
+            known["used_at"] = time.time()
+            if speed:
+                known["tokens_per_second"] = round(0.7 * known.get("tokens_per_second", speed) + 0.3 * speed, 2)
 
     def stream(self, messages, task="chat", options=None, cancel=None) -> Iterator[str]:
         errors = []

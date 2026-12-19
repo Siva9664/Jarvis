@@ -5,13 +5,13 @@ patches the code, and re-verifies until tests pass.
 """
 
 import difflib
-import re
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from rich.console import Console
 
+from agent.jarvis_agent.coding.patching import PATCH_SYSTEM, extract_code, failure_files, patch_problem, patch_prompt
 from agent.jarvis_agent.coding.runner import ExecutionResult, ProjectRunner
 from agent.jarvis_agent.memory.sqlite_memory import SQLiteMemory
 from agent.jarvis_agent.tools.registry import register_tool
@@ -32,29 +32,9 @@ class AutonomousFixer:
         self.memory = SQLiteMemory()
 
     def _find_referenced_files(self, error_trace: str) -> List[Path]:
-        """Finds files located inside the project that appear in the error traceback."""
-        found = []
-        # Pattern for Python tracebacks: File "...", line X
-        matches = re.findall(r'File\s+"([^"]+)"', error_trace)
-        for filepath in matches:
-            p = Path(filepath)
-            if not p.is_absolute():
-                p = (self.project_path / p).resolve()
-            if p.exists() and p.is_file():
-                try:
-                    # Only touch files within the project directory
-                    p.relative_to(self.project_path)
-                    if p not in found:
-                        found.append(p)
-                except ValueError:
-                    pass
-
-        # If no file identified via traceback, check all python files in project
-        if not found:
-            py_files = list(self.project_path.glob("*.py"))
-            found = py_files[:3]
-
-        return found
+        """Project files behind the failure. Without any hint: the first files of the project."""
+        found = [self.project_path / f for f in failure_files(self.project_path, error_trace)]
+        return found or list(self.project_path.glob("*.py"))[:3]
 
     def fix_and_verify(
         self,
@@ -122,28 +102,12 @@ class AutonomousFixer:
             with open(target_file, "r", encoding="utf-8", errors="replace") as f:
                 original_code = f.read()
 
-            prompt = f"""You are Jarvis, an expert software debugging agent.
-The project failed with the following error:
---- ERROR OUTPUT ---
-{result.error_summary or result.stderr or result.stdout}
---------------------
-
-Here is the current content of '{target_file.name}':
-```python
-{original_code}
-```
-
-TASK:
-Analyze the error carefully and produce the complete, corrected code for '{target_file.name}'.
-Rules:
-1. Return ONLY the complete corrected file content wrapped inside a single ```python ... ``` code block.
-2. Do not include markdown conversational text or explanations outside the code block.
-3. Fix the specific error without breaking existing functionality.
-"""
+            prompt = patch_prompt(target_file.name, original_code,
+                                  result.error_summary or result.stderr or result.stdout)
 
             response = self.client.chat(
                 messages=[
-                    {"role": "system", "content": "You are an autonomous code repair agent. Always return code in ```python ... ``` fences."},
+                    {"role": "system", "content": PATCH_SYSTEM},
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.1,
@@ -151,14 +115,9 @@ Rules:
 
             assistant_msg = response.get("message", {}).get("content", "")
 
-            # Extract code block
-            code_match = re.search(r"```(?:python)?\s*([\s\S]*?)```", assistant_msg)
-            if code_match:
-                new_code = code_match.group(1).rstrip() + "\n"
-            else:
-                new_code = assistant_msg.strip() + "\n"
-
-            if new_code.strip() and new_code.strip() != original_code.strip():
+            new_code = extract_code(assistant_msg)
+            problem = patch_problem(target_file.name, original_code, new_code)
+            if problem is None:
                 diff = "".join(difflib.unified_diff(original_code.splitlines(True), new_code.splitlines(True),
                                                     target_file.name, target_file.name))
 
@@ -182,7 +141,7 @@ Rules:
                     console.print(f"[green]Applied patch to {target_file.name}[/]. Re-running verification...")
             else:
                 if verbose:
-                    console.print("[yellow]Model proposed no functional changes. Retrying...[/]")
+                    console.print(f"[yellow]No usable change: {problem}. Retrying...[/]")
 
         # If loop exhausts without success
         fail_msg = f"Failed to resolve errors after {max_iterations} iterations."

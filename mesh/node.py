@@ -93,6 +93,7 @@ class FrameError(MeshError):
 
 
 CLOCK_SKEW_SECONDS = 120
+MAX_GENERATE_CHARS = 60_000
 QUEUE_SECONDS = 6 * 3600  # how long a submitted task waits for an offline device unless told otherwise
 
 
@@ -163,6 +164,30 @@ class _PeerChannel:
         await self.node.send(self.peer_id, msg_type, body, queue_if_offline=True)
 
 
+class _LocalChannel:
+    """Executor channel for a task this device gives itself: the same allowlist, policy gate and approvals."""
+
+    owner_device = True
+
+    def __init__(self, node: "PeerNode", on_output: Optional[Callable[[str, str], None]]):
+        self.node = node
+        self.peer_id = node.device_id
+        self.prefix = f"{node.device_id}/"
+        self.on_output = on_output
+        self.result: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def send(self, raw: str) -> None:
+        msg = json.loads(raw)
+        msg["task_id"] = str(msg.get("task_id")).removeprefix(self.prefix)
+        kind = msg.pop("type")
+        if kind == "task.output_stream" and self.on_output:
+            self.on_output(msg["stream"], msg["content"])
+        elif kind == "task.completed" and not self.result.done():
+            self.result.set_result(dict(msg, device_id=self.node.device_id))
+        elif kind == P.APPROVAL_CHALLENGE:  # also on the owner's other devices; this screen already shows it
+            await self.node._broadcast_challenge(self.peer_id, msg)
+
+
 class PeerNode:
     def __init__(
         self,
@@ -173,6 +198,8 @@ class PeerNode:
         port: int = P.DEFAULT_MESH_PORT,
         executor=None,
         chat_handler: Optional[ChatHandler] = None,
+        generate_handler: Optional[Callable[[str, List[Dict[str, str]], Optional[str]], str]] = None,
+        on_advert: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         capabilities: Any = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
         memory_export: Optional[Callable[[str, float], List[Dict[str, Any]]]] = None,
@@ -188,6 +215,8 @@ class PeerNode:
         self.port = port
         self.executor = executor
         self.chat_handler = chat_handler
+        self.generate_handler = generate_handler  # (peer_id, messages, model) -> text; no memory, no tools
+        self.on_advert = on_advert
         self.capabilities = capabilities or {}  # CapabilityAdvert fields, or a function that returns them
         self.advert_interval = advert_interval
         self.queue = TaskQueue(queue_path)
@@ -200,6 +229,7 @@ class PeerNode:
         self.remote_capabilities: Dict[str, Dict[str, Any]] = {}
         self.delegated: Dict[str, DelegatedTask] = {}
         self.pending: Dict[str, asyncio.Future] = {}
+        self.apps: Dict[str, str] = {}  # task id -> device, for projects we started that keep running
         self.approval_handler: Optional[ApprovalHandler] = None
         self.estop_state: Dict[str, Any] = {"active": False, "id": None, "ts": 0.0, "by": None}
         self._seen_estops: Set[str] = set()
@@ -308,6 +338,8 @@ class PeerNode:
             logger.warning("Ignoring malformed capabilities from %s: %s", peer_id, exc)
             return
         self.remote_capabilities[peer_id] = advert.model_dump()
+        if self.on_advert is not None:
+            self.on_advert(peer_id, self.remote_capabilities[peer_id])
 
     def is_connected(self, peer_id: str) -> bool:
         return bool(self.links.get(peer_id))
@@ -664,6 +696,8 @@ class PeerNode:
 
     async def _handle_chat(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         rid = body.get("rid")
+        if "messages" in body:
+            return await self._handle_generate(peer, body)
         if self.chat_handler is None:
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no model here"})
             return
@@ -672,6 +706,30 @@ class PeerNode:
             await self.send(peer.device_id, P.CHAT_REPLY, {"rid": rid, "reply": reply, "by": self.device_id})
         except Exception as exc:  # noqa: BLE001
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "chat_failed", "message": str(exc)})
+
+    async def _handle_generate(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
+        """Text for one step of a plan that runs elsewhere. It only ever returns text."""
+        rid, messages = body.get("rid"), body.get("messages")
+
+        async def refuse(code: str, message: str) -> None:
+            await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": code, "message": message})
+
+        if self.generate_handler is None:
+            return await refuse("unsupported", "no model here")
+        if not peer.has_scope(Scope.DELEGATE):
+            return await refuse("forbidden", "peer lacks scope 'delegate'")
+        valid = isinstance(messages, list) and 0 < len(messages) <= 4 and all(
+            isinstance(m, dict) and set(m) == {"role", "content"} and m["role"] in ("system", "user")
+            and isinstance(m["content"], str) for m in messages)
+        if not valid or sum(len(m["content"]) for m in messages) > MAX_GENERATE_CHARS:
+            return await refuse("invalid", "malformed or too long")
+        model = body.get("model")
+        try:
+            text = await asyncio.to_thread(self.generate_handler, peer.device_id, messages,
+                                           model if isinstance(model, str) else None)
+            await self.send(peer.device_id, P.CHAT_REPLY, {"rid": rid, "reply": text, "by": self.device_id})
+        except Exception as exc:  # noqa: BLE001
+            await refuse("generate_failed", str(exc)[:500])
 
     async def _handle_memory_pull(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         rid = body.get("rid")
@@ -879,6 +937,30 @@ class PeerNode:
         body = await self._request(peer_id, P.CHAT, {"message": message}, timeout)
         return str(body.get("reply", ""))
 
+    async def generate(self, peer_id: str, messages: List[Dict[str, str]], model: Optional[str] = None,
+                       timeout: float = 900.0) -> str:
+        """Have a peer's model write text, without its memory or chat history."""
+        body = await self._request(peer_id, P.CHAT, {"messages": messages, "model": model}, timeout)
+        return str(body.get("reply", ""))
+
+    async def run_local(self, tool: str, arguments: Dict[str, Any], *, project: Optional[str] = None,
+                        origin: str = "owner", timeout_seconds: int = 600, task_id: Optional[str] = None,
+                        on_output: Optional[Callable[[str, str], None]] = None) -> Dict[str, Any]:
+        """Run one tool on this device, exactly as a request from a peer would run."""
+        if self.executor is None:
+            raise MeshError("this device does not run tasks")
+        channel = _LocalChannel(self, on_output)
+        full_id = f"{channel.prefix}{task_id or f't-{uuid.uuid4().hex}'}"
+        permission = default_engine().tools.get(tool, "unknown")
+        await self.executor.handle(channel, {
+            "type": "task.dispatch", "task_id": full_id, "steps": [{"tool": tool, "arguments": arguments}],
+            "project": project, "permissions": [permission], "timeout_seconds": timeout_seconds, "origin": origin})
+        try:
+            return await channel.result
+        except asyncio.CancelledError:
+            self.executor.cancel(full_id)
+            raise
+
     def build_request(self, peer_id: str, steps: List[TaskStep], *, lifetime: float, task_id: Optional[str] = None,
                       task_type: str = "command", project: Optional[str] = None, timeout_seconds: int = 600,
                       origin: str = "owner") -> TaskRequest:
@@ -905,11 +987,11 @@ class PeerNode:
     async def delegate(self, peer_id: str, tool_name: str, arguments: Dict[str, Any], *,
                        timeout_seconds: int = 600, on_output: Optional[Callable[[str, str], None]] = None,
                        wait_timeout: Optional[float] = None, task_id: Optional[str] = None,
-                       project: Optional[str] = None) -> Dict[str, Any]:
+                       project: Optional[str] = None, **fields: Any) -> Dict[str, Any]:
         """Run one tool on a peer and wait for the result."""
         return await self.run_steps(peer_id, [TaskStep(tool=tool_name, arguments=arguments)], on_output=on_output,
                                     wait_timeout=wait_timeout, task_id=task_id, project=project,
-                                    timeout_seconds=timeout_seconds)
+                                    timeout_seconds=timeout_seconds, **fields)
 
     async def run_steps(self, peer_id: str, steps: List[TaskStep], *,
                         on_output: Optional[Callable[[str, str], None]] = None, wait_timeout: Optional[float] = None,
@@ -952,11 +1034,21 @@ class PeerNode:
     async def cancel_delegated(self, task_id: str) -> bool:
         task = self.delegated.get(task_id)
         if task is None:
-            return False
+            return await self._stop_app(task_id)
         if not task.sent:  # it never left this device: just forget it
             self._finish(task, _failed(task_id, "cancelled"))
         else:
             await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task_id})
+        return True
+
+    async def _stop_app(self, task_id: str) -> bool:
+        """End a project that was started by a finished task and is still running."""
+        device = self.apps.pop(task_id, None)
+        if device is None:
+            return False
+        if device == self.device_id:
+            return self.executor.cancel(f"{device}/{task_id}")
+        await self.send(device, P.TASK_CANCEL, {"task_id": task_id}, queue_if_offline=True)
         return True
 
     # --- pairing (joiner side) ------------------------------------------------

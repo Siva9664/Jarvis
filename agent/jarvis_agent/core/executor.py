@@ -29,7 +29,10 @@ from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 from websockets.exceptions import ConnectionClosed
 
 from agent.jarvis_agent.coding.process import child_env, kill_tree
+from agent.jarvis_agent.coding.project_tools import PROJECT_TOOLS, START_SECONDS, complete_arguments, explain_failure
+from agent.jarvis_agent.coding.project_tools import run as run_project_tool
 from agent.jarvis_agent.core.ledger import TaskLedger
+from agent.jarvis_agent.tools.system_tools import launch
 from security.gate import Grant, PolicyDenied, PolicyGate
 from security.identity import PublicIdentity
 from security.policy import Action, Origin
@@ -70,7 +73,15 @@ class ToolSpec:
 DISPATCHABLE_TOOLS: Dict[str, ToolSpec] = {
     "run_shell_command": ToolSpec(ActionType.SHELL_COMMAND, ("command",)),
     "run_and_fix_project": ToolSpec(ActionType.PROJECT_RUN, ("project_path",)),
+    "run_project_command": ToolSpec(ActionType.PROJECT_RUN, ("command", "cwd")),
+    "inspect_project": ToolSpec(ActionType.FILE_READ, ("directory_path",)),
+    "read_project_file": ToolSpec(ActionType.FILE_READ, ("file_path",)),
+    "write_project_file": ToolSpec(ActionType.FILE_WRITE, ("file_path", "diff")),
+    "open_application": ToolSpec(ActionType.GUI_ACTION, ("app_or_path",)),
 }
+
+
+FILE_TOOLS = {"inspect_project", "read_project_file", "write_project_file"}
 
 
 def validate_dispatch(tool_name: Optional[str], args: Any) -> Optional[str]:
@@ -107,6 +118,7 @@ class TaskExecutor:
         self.pending_approvals: Dict[str, asyncio.Future] = {}
         self._requests: Dict[str, ApprovalRequest] = {}
         self.running_tasks: Dict[str, asyncio.Task] = {}
+        self.apps: Dict[str, Any] = {}  # task_id -> process of a project that was started and is still running
         # task_id -> completion message, so a retried dispatch of a finished task
         # gets its original result instead of running again.
         self.completed: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -190,6 +202,10 @@ class TaskExecutor:
         if task:
             task.cancel()
             return True
+        app = self.apps.get(task_id)
+        if app is not None:
+            kill_tree(app.pid)
+            return True
         return False
 
     def emergency_stop(self) -> None:
@@ -197,6 +213,8 @@ class TaskExecutor:
         self.gate.stopped.set()  # also stops steps of a running tool
         for task in list(self.running_tasks.values()):
             task.cancel()
+        for app in list(self.apps.values()):
+            kill_tree(app.pid)
         for fut in self.pending_approvals.values():
             if not fut.done():
                 fut.set_result(False)
@@ -278,6 +296,11 @@ class TaskExecutor:
 
     def _in_project(self, project: Optional[str], tool: str, args: Any) -> Any:
         """Fill in where a named project lives on this device. The requester only knows its name."""
+        if tool in PROJECT_TOOLS:
+            root = (self.projects() if self.projects else {}).get(project or "")
+            if root is None:
+                raise ValueError(f"project '{project}' is not known on this device")
+            return complete_arguments(tool, args if isinstance(args, dict) else {}, root)
         if project is None or not isinstance(args, dict):
             return args
         path = (self.projects() if self.projects else {}).get(project)
@@ -308,9 +331,21 @@ class TaskExecutor:
                 await self._stream_output(channel, task_id, "stdout",
                                           f"Running autonomous debugger on {args['project_path']}\n")
                 res = await self._run_fixer(channel, task_id, grant)
+            elif tool_name in FILE_TOOLS:
+                try:
+                    res = await asyncio.to_thread(run_project_tool, tool_name, args)
+                except (OSError, ValueError) as exc:
+                    res = {"success": False, "error": str(exc)}
+            elif tool_name == "open_application":
+                res = await asyncio.to_thread(launch, args["app_or_path"])
             else:
                 timeout = int(min(float(data.get("timeout_seconds") or 600), MAX_TASK_SECONDS))
-                res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout)
+                starting = args.get("purpose") == "run" and tool_name == "run_project_command"
+                res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout,
+                                            START_SECONDS if starting else None)
+                if tool_name == "run_project_command":
+                    res["command"] = args["command"]
+                    res["failure"] = await asyncio.to_thread(explain_failure, args["cwd"], res)
             running.result(bool(res.get("success")), {k: res[k] for k in ("exit_code", "error") if res.get(k)})
         return res
 
@@ -392,7 +427,9 @@ class TaskExecutor:
             self._hub_approvals.discard(approval_id)
 
     async def _run_shell(self, channel: Channel, task_id: str, command: str, cwd: Optional[str],
-                         timeout: int) -> Dict[str, Any]:
+                         timeout: int, started_after: Optional[float] = None) -> Dict[str, Any]:
+        """`started_after`: a program still running after this many seconds is left running and reported as started.
+        It ends with `cancel(task_id)`, an emergency stop, or when this node stops."""
         await self._stream_output(channel, task_id, "stdout", f"$ {command}\n")
         proc = await asyncio.create_subprocess_shell(
             command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -410,11 +447,19 @@ class TaskExecutor:
                 tails[name] = (tails[name] + [text])[-200:]
                 await self._stream_output(channel, task_id, name, text)
 
+        finished = asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"), proc.wait())
         try:
-            await asyncio.wait_for(asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"),
-                                                  proc.wait()), timeout=timeout)
+            if started_after is not None:
+                await asyncio.wait([finished], timeout=started_after)
+                if not finished.done():
+                    self.apps[task_id] = proc
+                    finished.add_done_callback(lambda f: (self.apps.pop(task_id, None), f.cancelled() or f.exception()))
+                    return {"success": True, "running": True, "pid": proc.pid, "exit_code": None,
+                            "stdout": "".join(tails["stdout"]), "stderr": "".join(tails["stderr"])}
+            await asyncio.wait_for(finished, timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             kill_tree(proc.pid)
+            finished.cancel()
             await proc.wait()
             if isinstance(exc, asyncio.CancelledError):
                 raise

@@ -17,12 +17,13 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from intelligence.core import ConversationLog, EngineLimits, IntelligenceEngine
 from intelligence.hardware import HardwareProfile, detect
-from intelligence.inference.base import InferenceBackend
+from intelligence.inference.base import InferenceBackend, InferenceError
 from intelligence.inference.router import InferenceRouter, ModelTarget
 from intelligence.memory import HybridMemoryStore
 from intelligence.profiles import Profile, classify, memory_budget_mb
@@ -227,6 +228,27 @@ class IntelligenceRuntime:
         return {"ram_available_mb": hw.ram_available_mb, "ram_total_mb": hw.ram_total_mb,
                 "max_temp_c": hw.max_temp_c, "battery_percent": hw.battery_percent, "on_ac_power": hw.on_ac_power,
                 "disk_free_gb": hw.disk_free_gb, "memory_budget_mb": memory_budget_mb(hw, classify(hw))}
+
+    def usable_models(self) -> Dict[str, Dict[str, Any]]:
+        """Models that can answer now, in route order, with what is known about running them here."""
+        out = {}
+        for target in self.router.candidates("chat"):
+            entry = next((e for e in self.registry.list(self.role) if e.ref == target.model), None)
+            benchmark = entry.metrics if entry is not None else {}
+            seen = self.router.measured.get(str(target), {})
+            stats = {"ram_mb": benchmark.get("ram_mb") or ALL_SIZES.get(target.model),
+                     "tokens_per_second": seen.get("tokens_per_second") or benchmark.get("tokens_per_second"),
+                     "idle_seconds": round(time.time() - seen["used_at"], 1) if "used_at" in seen else None}
+            out[str(target)] = {k: v for k, v in stats.items() if v is not None}
+        return out
+
+    def generate(self, messages: List[Dict[str, str]], model: Optional[str] = None, **options: Any) -> str:
+        """Text for one step of a plan: no tools, no memory, no history."""
+        res = self.router.chat(messages, options={"temperature": 0.1, "num_ctx": 16384, "num_predict": 4096,
+                                                  **options}, only=model)
+        if res.finish_reason == "length":
+            raise InferenceError("the answer was cut off; the file is too long for this model")
+        return res.content
 
     # --- engine ---------------------------------------------------------------
     def engine(self, *, tools=None, authorize: Optional[Callable] = None, device_context: str = "",

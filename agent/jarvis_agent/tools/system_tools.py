@@ -4,6 +4,7 @@ Enables command execution, app launching, file manipulation, and memory manageme
 """
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -50,6 +51,29 @@ def system_status() -> Dict[str, Any]:
             "max_temp_c": hw.max_temp_c, "disk_free_gb": hw.disk_free_gb}
 
 
+def launch(app_or_path: str) -> Dict[str, Any]:
+    """Start an app and look whether it really runs. `verified` is False when that could not be seen."""
+    if app_or_path.startswith("-"):
+        return {"success": False, "verified": False, "message": "That is an option, not an app."}
+    program = shutil.which(app_or_path)
+    try:
+        proc = subprocess.Popen([program] if program else ["xdg-open", app_or_path], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            code = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            code = None
+    except OSError as e:
+        return {"success": False, "verified": False, "message": f"Failed to open {app_or_path}: {e}"}
+    if code:
+        return {"success": False, "verified": True, "exit_code": code,
+                "message": f"Failed to open {app_or_path} (exit code {code})."}
+    if program and code is None:
+        return {"success": True, "verified": True, "message": f"{app_or_path} is running."}
+    # Ended normally at once: it handed over to a running copy or to the desktop, which cannot be checked.
+    return {"success": True, "verified": False, "message": f"Asked the system to open {app_or_path}."}
+
+
 @register_tool(
     name="open_application",
     description="Open an application on the user's computer (e.g. 'code', 'firefox', 'vlc', or any file/url with system default handler).",
@@ -59,18 +83,7 @@ def open_application(app_or_path: str) -> str:
     """
     Opens an application or URL using xdg-open on Linux or direct binary.
     """
-    try:
-        # Check if direct executable exists in PATH
-        which_run = subprocess.run(["which", app_or_path], capture_output=True, text=True)
-        if which_run.returncode == 0:
-            subprocess.Popen([app_or_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return f"Successfully launched {app_or_path}"
-
-        # Fallback to xdg-open
-        subprocess.Popen(["xdg-open", app_or_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return f"Triggered open for '{app_or_path}' via system default handler."
-    except Exception as e:
-        return f"Failed to open {app_or_path}: {str(e)}"
+    return launch(app_or_path)["message"]
 
 
 @register_tool(
