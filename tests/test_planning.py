@@ -482,6 +482,21 @@ def test_passing_tests_mean_nothing_is_changed():
     assert "pass (1 passed, exit code 0)" in ask(world, "run the tests of app-a").reply
 
 
+def test_the_owner_is_told_when_a_command_ran_without_isolation():
+    world = FakeWorld()
+    world.code = FIXED
+    plain = world.execute
+
+    async def execute(*args, **kwargs):
+        done = await plain(*args, **kwargs)
+        done["result"]["isolation"] = {"mode": "restricted", "warning": "This ran without isolation."}
+        return done
+
+    world.execute = execute
+    run = ask(world, "run the tests of app-a")
+    assert run.reply.endswith("Warning: This ran without isolation.") and run.reply.count("Warning:") == 1
+
+
 def test_offline_device_gets_the_task_later_and_the_reply_says_nothing_ran():
     world = FakeWorld(online=False)
     run = ask(world, "run the tests of app-a")

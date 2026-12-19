@@ -122,6 +122,8 @@ export interface TrainingRun {
 export interface Conflict { record_id: string; memory_id: string; content: string; conflicts_with: { memory_id: string; content: string }[] }
 export interface UpgradeResult { status: 'upgraded' | 'rolled_back'; active: string | null; health: { ok: boolean; error?: string } }
 
+export interface ProjectRules { network_in_tests: boolean; memory_mb: number | null }
+
 export const nodeApi = {
   transcribe: (audio: ArrayBuffer) => call<{ text: string }>('/voice/transcribe', {
     method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: audio,
@@ -131,6 +133,11 @@ export const nodeApi = {
   setScopes: (id: string, scopes: string[]) =>
     post<{ updated: boolean }>(`/peers/${encodeURIComponent(id)}/scopes`, { scopes }),
   projects: () => call<Record<string, string>>('/projects'),
+  projectRules: () => call<{ isolated: boolean; why_not: string | null; projects: Record<string, ProjectRules> }>('/projects/rules'),
+  setProjectRules: (name: string, rules: ProjectRules, pin: string) =>
+    call<{ ok: boolean }>(`/projects/${encodeURIComponent(name)}/rules`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...rules, pin }),
+    }),
   addProject: (path: string) => post<{ name: string }>('/projects', { path }),
   allowProject: (path: string, pin: string) => post<{ projects: string[] }>('/policy/projects', { path, pin }),
   offer: (scopes: string[]) => post<{ code: string; expires_at: number; scopes: string[] }>('/pair/offer', { scopes }),

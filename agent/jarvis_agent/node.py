@@ -28,12 +28,14 @@ import secrets
 import signal
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
 from agent.jarvis_agent.assistant import Assistant
+from agent.jarvis_agent.coding.sandbox import Rules, bubblewrap
 from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
 from mesh import Discovery, MeshError, PeerNode, sign_approval
@@ -84,6 +86,7 @@ class JarvisNode:
         self.executor.on_challenge = self._on_local_challenge
         self.executor.on_challenge_closed = self._on_local_challenge_closed
         self.executor.projects = self.projects
+        self.executor.project_rules = self.project_rules
         self._runtime_lock = threading.Lock()
         self._projects_lock = threading.Lock()
         self._peer_projects: Dict[str, List[str]] = {}  # as last written to memory
@@ -163,6 +166,34 @@ class JarvisNode:
         self.gate.audit.record("settings", tool="allow_project", requester="this device", detail=path,
                                outcome="changed" if ok else "refused: PIN missing, wrong or locked")
         return projects
+
+    def _all_project_rules(self) -> Dict[str, Any]:
+        try:
+            saved = json.loads((self.data_dir / "project_rules.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    def project_rules(self, folder: Path) -> Rules:
+        """What the owner allows the commands of one project. Strict when nothing was set."""
+        return Rules.load(self._all_project_rules().get(str(Path(folder).resolve())))
+
+    def set_project_rules(self, name: str, pin: str, *, network_in_tests: bool, memory_mb: Optional[int]) -> bool:
+        """Needs the PIN, because it loosens the isolation of the project's commands. False if the PIN is wrong."""
+        folder = self.projects().get(name)
+        if folder is None:
+            raise ValueError(f"project '{name}' is not known on this device")
+        rules = {"network_in_tests": network_in_tests, "memory_mb": memory_mb}
+        if Rules.load(rules) != Rules(network_in_tests, memory_mb):
+            raise ValueError("memory_mb must be at least 128")
+        ok = self.pin_verifier.verify("local", pin)
+        if ok:
+            tmp = self.data_dir / "project_rules.json.tmp"
+            tmp.write_text(json.dumps({**self._all_project_rules(), str(folder.resolve()): rules}, indent=2))
+            os.replace(tmp, self.data_dir / "project_rules.json")
+        self.gate.audit.record("settings", tool="project_rules", requester="this device", detail={"project": name, **rules},
+                               outcome="changed" if ok else "refused: PIN missing, wrong or locked")
+        return ok
 
     # --- projects on this device ----------------------------------------------------
     def projects(self) -> Dict[str, Path]:
@@ -494,6 +525,11 @@ class NewPin(BaseModel):
 class KnownProject(BaseModel):
     path: str
 
+class ProjectRules(BaseModel):
+    network_in_tests: bool = False
+    memory_mb: Optional[int] = None  # None: half of this device's memory, at most 8 GB
+    pin: str = Field(repr=False)
+
 class AllowProject(BaseModel):
     path: str
     pin: str = Field(repr=False)
@@ -665,6 +701,23 @@ def build_control_app(node: JarvisNode):
             return {"name": node.add_project(req.path)}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/projects/rules")
+    def project_rules():
+        """How project commands are kept apart from the rest of this device."""
+        program, why = bubblewrap()
+        return {"isolated": program is not None, "why_not": why or None,
+                "projects": {name: asdict(node.project_rules(path)) for name, path in node.projects().items()}}
+
+    @app.put("/projects/{name}/rules")
+    def set_project_rules(name: str, req: ProjectRules):
+        try:
+            ok = node.set_project_rules(name, req.pin, network_in_tests=req.network_in_tests, memory_mb=req.memory_mb)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not ok:
+            raise HTTPException(403, "PIN missing, wrong or locked")
+        return {"ok": True}
 
     @app.post("/assist")
     async def assist(req: Assist):

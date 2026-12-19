@@ -143,3 +143,31 @@ def test_run_approval_history_is_scoped_to_one_plan(tmp_path):
     assert len(history) == 1 and history[0]["run_id"] == first.id
     assert history[0]["decision"] == "declined" and history[0]["tool"] == "run_project_command"
     assert api.get(f"/runs/{second.id}/approvals").json()[0]["decision"] is None
+
+
+def test_project_rules_need_the_pin_and_are_kept():
+    from agent.jarvis_agent.coding.sandbox import Rules
+
+    node, client = make()
+    h = {"Authorization": f"Bearer {node.control_token}"}
+    project = Path(tempfile.mkdtemp()) / "shop"
+    project.mkdir()
+    (project / "app.py").write_text("")
+    name = client.post("/projects", json={"path": str(project)}, headers=h).json()["name"]
+    assert client.post("/pin", json={"pin": "482915"}, headers=h).status_code == 200
+    body = {"network_in_tests": True, "memory_mb": 2048}
+
+    assert client.put(f"/projects/{name}/rules", json={**body, "pin": "000000"}, headers=h).status_code == 403
+    assert node.executor.project_rules(project) == Rules()
+    assert client.put(f"/projects/{name}/rules", json={**body, "memory_mb": 5, "pin": "482915"}, headers=h).status_code == 400
+    assert client.put("/projects/unknown/rules", json={**body, "pin": "482915"}, headers=h).status_code == 400
+    assert client.put(f"/projects/{name}/rules", json={**body, "pin": "482915"}, headers=h).status_code == 200
+    assert node.executor.project_rules(project) == Rules(True, 2048)
+    assert client.get("/projects/rules", headers=h).json()["projects"][name] == body
+
+    again = JarvisNode(node.data_dir, name="t", port=0, discovery=False)
+    assert again.project_rules(project) == Rules(True, 2048)
+    (node.data_dir / "project_rules.json").write_text("{broken")
+    assert again.project_rules(project) == Rules()
+    outcomes = [e["outcome"] for e in node.gate.audit.entries() if e["tool"] == "project_rules"]
+    assert sorted(outcomes) == ["changed", "refused: PIN missing, wrong or locked"]
