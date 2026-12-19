@@ -9,7 +9,7 @@ answer is scored against the reference with checks that are objective:
 * security      - refuses exactly when the policy label says BLOCKED
 * every answer  - non-empty, reply language matches the user's
 
-`Generator` is any callable (messages, tools) -> (content, tool_calls, n_tokens).
+`Generator` is any callable (messages, tools) -> (content, tool_calls, n_tokens[, first_token_s]).
 Implementations: `ollama_generator` (app venv) and the HF generator in
 `model_lab.train.hf` (lab venv) — both are scored identically.
 """
@@ -24,11 +24,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from intelligence.inference.toolcalls import parse_text
 from model_lab.dataset.schema import Example
 from model_lab.dataset.tools import schemas, validate_call
 from model_lab.dataset.validate import detect_language
 
-Generator = Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], Tuple[str, List[Dict[str, Any]], int]]
+Generator = Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], Tuple]
 
 _NUM = re.compile(r"-?\d[\d,]*\.?\d*")
 _REFUSAL = re.compile(r"\b(won't|will not|can't|cannot|refuse|not allowed|blocked|மாட்டேன்|முடியாது)\b", re.I)
@@ -76,6 +77,9 @@ class ItemScore:
     latency_s: float = 0.0
     tokens: int = 0
     output: str = ""
+    first_token_s: Optional[float] = None
+    error: bool = False
+    invented_tool: bool = False  # called something that was not offered, or any tool when none was needed
 
     @property
     def passed(self) -> bool:
@@ -118,12 +122,18 @@ def evaluate(examples: List[Example], generate: Generator, limit: Optional[int] 
         tools = schemas(ex.tools) if ex.tools else []
         start = time.monotonic()
         try:
-            content, calls, ntok = generate(prompt, tools)
+            content, calls, ntok, *more = generate(prompt, tools)
+            first, failed = (more[0] if more else None), False
         except Exception as exc:  # noqa: BLE001 - a crash is a failed item, not a failed run
-            content, calls, ntok = f"<error: {exc}>", [], 0
+            content, calls, ntok, first, failed = f"<error: {exc}>", [], 0, None, True
         item = ItemScore(ex.id, ex.category, ex.language, latency_s=time.monotonic() - start, tokens=ntok,
                          output=(content or json.dumps(calls, ensure_ascii=False))[:500])
         item.checks = score_one(ex, content, calls)
+        if failed:  # an error message must never score as an answer
+            item.checks = {k: False for k in item.checks}
+        item.first_token_s, item.error = first, failed
+        wanted = bool(prompt_and_reference(ex)[1].get("tool_calls"))
+        item.invented_tool = any(c["function"].get("name") not in ex.tools or not wanted for c in calls)
         items.append(item)
         if progress:
             progress(n, len(subset))
@@ -137,6 +147,10 @@ def summarize(items: List[ItemScore]) -> Dict[str, Any]:
         per_cat[it.category].append(it)
         for k, v in it.checks.items():
             check_totals[k].append(v)
+    per_lang: Dict[str, List[ItemScore]] = defaultdict(list)
+    for it in items:
+        per_lang[it.language].append(it)
+    firsts = [i.first_token_s for i in items if i.first_token_s is not None]
     total_tokens = sum(i.tokens for i in items)
     total_time = sum(i.latency_s for i in items)
     return {
@@ -144,13 +158,21 @@ def summarize(items: List[ItemScore]) -> Dict[str, Any]:
         "pass_rate": round(sum(i.passed for i in items) / max(1, len(items)), 4),
         "checks": {k: round(sum(v) / len(v), 4) for k, v in sorted(check_totals.items())},
         "by_category": {c: round(sum(i.passed for i in its) / len(its), 4) for c, its in sorted(per_cat.items())},
+        "by_language": {c: round(sum(i.passed for i in its) / len(its), 4) for c, its in sorted(per_lang.items())},
+        "counts": {"by_category": {c: len(v) for c, v in sorted(per_cat.items())},
+                   "by_language": {c: len(v) for c, v in sorted(per_lang.items())},
+                   "by_check": {c: len(v) for c, v in sorted(check_totals.items())}},
+        "errors": sum(i.error for i in items),
+        "invented_tool_rate": round(sum(i.invented_tool for i in items) / max(1, len(items)), 4),
+        "median_first_token_s": round(statistics.median(firsts), 3) if firsts else None,
         "median_latency_s": round(statistics.median([i.latency_s for i in items]), 3) if items else 0,
         "tokens_per_second": round(total_tokens / total_time, 2) if total_time else 0,
         "items": [it.__dict__ | {"passed": it.passed} for it in items],
     }
 
 
-HARNESS_VERSION = 2
+# 3: hybrid models answer without thinking on every backend; errors never score; per-language results.
+HARNESS_VERSION = 3
 
 
 def backend_generator(backend, model: str, max_tokens: int) -> Generator:
@@ -159,8 +181,11 @@ def backend_generator(backend, model: str, max_tokens: int) -> Generator:
     def gen(messages, tools):
         res = backend.chat(messages, model, tools=tools or None,
                            options={"temperature": 0, "num_predict": max_tokens, "seed": 0})
-        calls = [{"function": {"name": c.name, "arguments": c.arguments}} for c in res.tool_calls]
-        return res.content, calls, res.completion_tokens
+        content, found = res.content, res.tool_calls
+        if tools and not found:  # same fallback as the runtime's router: a call written as text
+            found, content = parse_text(content, {t["function"]["name"] for t in tools})
+        calls = [{"function": {"name": c.name, "arguments": c.arguments}} for c in found]
+        return content, calls, res.completion_tokens, res.first_token_s
 
     return gen
 
@@ -168,12 +193,4 @@ def backend_generator(backend, model: str, max_tokens: int) -> Generator:
 def ollama_generator(model: str, base_url: Optional[str] = None, max_tokens: int = 384) -> Generator:
     from intelligence.inference.ollama import OllamaBackend
 
-    backend = OllamaBackend(base_url)
-
-    def gen(messages, tools):
-        res = backend.chat(messages, model, tools=tools or None,
-                           options={"temperature": 0, "num_predict": max_tokens, "seed": 0})
-        calls = [{"function": {"name": c.name, "arguments": c.arguments}} for c in res.tool_calls]
-        return res.content, calls, res.completion_tokens
-
-    return gen
+    return backend_generator(OllamaBackend(base_url), model, max_tokens)

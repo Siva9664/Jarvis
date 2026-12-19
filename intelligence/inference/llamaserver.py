@@ -7,7 +7,9 @@ handles tool calls. Switching models stops the old server first, so memory use
 stays at one model. Requests go through `OpenAICompatBackend`.
 
 Binary lookup: `$JARVIS_LLAMA_SERVER`, then `$JARVIS_LLAMACPP_DIR/build/bin/llama-server`,
-then `llama-server` on PATH.
+then `llama-server` on PATH, then the newest build under `~/.local/share/jarvis/toolchain/`.
+
+Hybrid reasoning models answer without visible thinking, like the Ollama backend.
 """
 
 from __future__ import annotations
@@ -17,10 +19,11 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import IO, Iterator, List, Optional
 
 import requests
 
@@ -37,7 +40,12 @@ def find_llama_server() -> Optional[str]:
         candidate = Path(llama_dir) / "build" / "bin" / "llama-server"
         if candidate.is_file():
             return str(candidate)
-    return shutil.which("llama-server")
+    on_path = shutil.which("llama-server")
+    if on_path:
+        return on_path
+    built = sorted((Path.home() / ".local" / "share" / "jarvis" / "toolchain").glob(
+        "llama.cpp-*/build/bin/llama-server"))
+    return str(built[-1]) if built else None
 
 
 def _free_port() -> int:
@@ -50,13 +58,16 @@ class LlamaServerBackend(InferenceBackend):
     name = "gguf"
 
     def __init__(self, model_dir: Optional[Path] = None, n_ctx: int = 4096, threads: Optional[int] = None,
-                 binary: Optional[str] = None, startup_timeout: float = 120.0, request_timeout: float = 300.0):
+                 binary: Optional[str] = None, startup_timeout: float = 120.0, request_timeout: float = 300.0,
+                 think: bool = False):
         self.model_dir = Path(model_dir) if model_dir else None
         self.n_ctx = n_ctx
         self.threads = threads
         self.binary = binary
         self.startup_timeout = startup_timeout
         self.request_timeout = request_timeout
+        self.think = think
+        self._log: Optional[IO[bytes]] = None
         self._proc: Optional[subprocess.Popen] = None
         self._model: Optional[str] = None
         self._client: Optional[OpenAICompatBackend] = None
@@ -96,14 +107,16 @@ class LlamaServerBackend(InferenceBackend):
                    "--jinja", "--no-webui"]
             if self.threads:
                 cmd += ["-t", str(self.threads)]
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                          start_new_session=True)
+            # A file, not a pipe: nobody reads the log while the server runs, and a full pipe would block it.
+            self._log = tempfile.TemporaryFile()  # noqa: SIM115 - closed in _stop_locked
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self._log, start_new_session=True)
             url = f"http://127.0.0.1:{port}"
             deadline = time.monotonic() + self.startup_timeout
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None:
-                    err = (self._proc.stderr.read() if self._proc.stderr else b"").decode(errors="replace")
-                    self._proc = None
+                    self._log.seek(0)
+                    err = self._log.read().decode(errors="replace")
+                    self._stop_locked()
                     raise InferenceError(f"llama-server exited while loading {path.name}: {err[-600:]}")
                 try:
                     if requests.get(f"{url}/health", timeout=2).status_code == 200:
@@ -115,7 +128,8 @@ class LlamaServerBackend(InferenceBackend):
                 self._stop_locked()
                 raise InferenceError(f"llama-server did not become ready for {path.name}")
             self._model = model
-            self._client = OpenAICompatBackend(url, timeout=self.request_timeout, name=self.name)
+            self._client = OpenAICompatBackend(url, timeout=self.request_timeout, name=self.name,
+                                               template_kwargs={"enable_thinking": self.think})
             return self._client
 
     def chat(self, messages, model, tools=None, options=None, cancel: Optional[CancelToken] = None) -> ChatResult:
@@ -131,6 +145,9 @@ class LlamaServerBackend(InferenceBackend):
 
     def _stop_locked(self) -> None:
         proc, self._proc, self._model, self._client = self._proc, None, None, None
+        if self._log is not None:
+            self._log.close()
+            self._log = None
         if proc is None or proc.poll() is not None:
             return
         proc.terminate()

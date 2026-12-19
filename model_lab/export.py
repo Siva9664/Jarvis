@@ -113,6 +113,19 @@ def write_manifest(pkg: Path, name: str, meta: Dict[str, Any]) -> Dict[str, Any]
     return manifest
 
 
+def record_metrics(pkg: Path, quant: str, metrics: Dict[str, Any]) -> None:
+    """Store measured scores with the exact file they were measured on."""
+    path = Path(pkg) / "manifest.json"
+    manifest = json.loads(path.read_text())
+    match = [f for f in manifest["files"] if f["quant"] == quant]
+    if not match:
+        raise ValueError(f"{pkg} has no {quant} file")
+    match[0]["metrics"] = metrics
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2))
+    os.replace(tmp, path)
+
+
 def package(hf_dir: Path, pkg: Path, name: str, meta: Dict[str, Any], quants: Iterable[str] = DEFAULT_QUANTS,
             keep_f16: bool = False) -> Dict[str, Any]:
     pkg.mkdir(parents=True, exist_ok=True)
@@ -124,7 +137,15 @@ def package(hf_dir: Path, pkg: Path, name: str, meta: Dict[str, Any], quants: It
     report["quantize"] = {}
     for q in quants:
         report["quantize"][q] = quantize(f16, pkg / f"{name}-{q}.gguf", q)
-    if not keep_f16 and any(r.get("ok") for r in report["quantize"].values()):
+    failed = [q for q, r in report["quantize"].items() if not r.get("ok")]
+    report["ok"] = not failed
+    if failed:
+        report["failed_quants"] = failed
+    if keep_f16:  # the unquantized reference for quality comparisons; never part of the package
+        f16_dir = pkg.parent.parent / "f16"
+        f16_dir.mkdir(exist_ok=True)
+        report["f16"] = str(shutil.move(str(f16), f16_dir / f16.name))
+    elif any(r.get("ok") for r in report["quantize"].values()):
         f16.unlink()
     meta = {**meta, "llama_cpp_commit": report["llama_cpp"].get("commit")}
     report["manifest"] = write_manifest(pkg, name, meta)
@@ -132,11 +153,14 @@ def package(hf_dir: Path, pkg: Path, name: str, meta: Dict[str, Any], quants: It
 
 
 def export_run(run_dir: Path, quants: Iterable[str] = DEFAULT_QUANTS, name: Optional[str] = None,
-               out_root: Optional[Path] = None, ollama_quant: Optional[str] = None) -> Dict[str, Any]:
+               out_root: Optional[Path] = None, ollama_quant: Optional[str] = None,
+               keep_f16: bool = False) -> Dict[str, Any]:
     """Fine-tuned run -> merged model -> quantized GGUF package (+ optional Ollama model)."""
     run_dir = Path(run_dir)
     cfg = json.loads((run_dir / "config.json").read_text())
     result = json.loads((run_dir / "result.json").read_text()) if (run_dir / "result.json").exists() else {}
+    if result.get("status") != "completed":
+        raise RuntimeError(f"{run_dir.name} has no completed training result (status: {result.get('status')})")
     name = name or f"jarvis-{run_dir.name}".lower()
     merged = merge(run_dir)
     from model_lab import lab_dir
@@ -145,7 +169,7 @@ def export_run(run_dir: Path, quants: Iterable[str] = DEFAULT_QUANTS, name: Opti
     meta = {"kind": "fine_tuned", "base_model": cfg["base_model"], "adapter_run": str(run_dir),
             "dataset": cfg["dataset_dir"], "train_steps": result.get("steps"),
             "val_loss_before": result.get("val_loss_before"), "val_loss_after": result.get("val_loss_after")}
-    report = package(merged, pkg, name, meta, quants)
+    report = package(merged, pkg, name, meta, quants, keep_f16=keep_f16)
     report["merged"] = {"ok": True, "path": str(merged)}
     if ollama_quant and report.get("manifest"):
         gguf = pkg / f"{name}-{ollama_quant}.gguf"
@@ -156,12 +180,12 @@ def export_run(run_dir: Path, quants: Iterable[str] = DEFAULT_QUANTS, name: Opti
 
 
 def export_base(hf_dir: Path, name: str, quants: Iterable[str] = DEFAULT_QUANTS,
-                out_root: Optional[Path] = None) -> Dict[str, Any]:
+                out_root: Optional[Path] = None, keep_f16: bool = False) -> Dict[str, Any]:
     """An unmodified base model -> quantized GGUF package (the baseline a fine-tune is compared with)."""
     from model_lab import lab_dir
 
     pkg = Path(out_root or lab_dir() / "packages") / name
-    return package(Path(hf_dir), pkg, name, {"kind": "base", "base_model": str(hf_dir)}, quants)
+    return package(Path(hf_dir), pkg, name, {"kind": "base", "base_model": str(hf_dir)}, quants, keep_f16=keep_f16)
 
 
 def to_ollama(gguf: Path, name: str, quantize: Optional[str], system_prompt: Optional[str] = None) -> Dict[str, Any]:

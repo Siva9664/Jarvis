@@ -9,7 +9,12 @@
   train CONFIG.json               LoRA fine-tune, resumable                    [lab venv]
   export RUN_DIR [--quants Q4_K_M,Q5_K_M,Q8_0]  merge adapter -> GGUF package with manifest [lab venv]
   export-base HF_DIR NAME         unmodified base model -> GGUF package (baseline) [lab venv]
+  smoke CONFIG.json               train, SIGKILL, resume, verify               [lab venv]
+  gate PACKAGE --base A.json --candidate B.json   regression gate; registers a candidate or rejects it
+  pipeline [--max-wait-hours H]   the whole experiment, resumable              [lab venv]
   registry list|register|promote|rollback ...
+
+Commands that were asked to do something exit non-zero when it did not happen.
 """
 
 from __future__ import annotations
@@ -67,6 +72,35 @@ def _load_split(dataset: str, split: str):
 DEFAULT_EVAL_TOKENS = 2048
 
 
+def _save_as(args, data) -> None:
+    if getattr(args, "save_as", None):
+        path = Path(args.save_as)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+
+
+def _heavy():
+    """The machine-wide lock for training and benchmarks; exits with EXIT_BUSY when another one is running."""
+    import contextlib
+
+    from model_lab.pipeline import EXIT_BUSY, heavy_lock
+    from model_lab.runlock import AlreadyRunning
+
+    @contextlib.contextmanager
+    def guard():
+        lock = heavy_lock()
+        try:
+            lock.__enter__()
+        except AlreadyRunning as exc:
+            print(f"another heavy lab job is running: {exc}", file=sys.stderr)
+            raise SystemExit(EXIT_BUSY) from exc
+        try:
+            yield
+        finally:
+            lock.__exit__(None, None, None)
+    return guard()
+
+
 def _benchmark_id(dataset: str, split: str, limit: int | None = None) -> str:
     """Results are comparable only with the same split file, harness version and token budget."""
     import hashlib
@@ -89,7 +123,13 @@ def _peak_rss_mb(pid: int) -> float | None:
 
 
 def cmd_eval(args) -> None:
+    with _heavy():
+        _eval(args)
+
+
+def _eval(args) -> None:
     from model_lab.evaluate.harness import backend_generator, evaluate, ollama_generator
+    from model_lab.evaluate.sampler import ResourceSampler
 
     examples = _load_split(args.dataset, args.split)
     server = None
@@ -109,8 +149,10 @@ def cmd_eval(args) -> None:
         gen = hf_generator(args.model, adapter=args.adapter, max_new_tokens=budget)
     started = time.time()
     try:
-        result = evaluate(examples, gen, limit=args.limit,
-                          progress=lambda n, t: print(f"  {n}/{t}", file=sys.stderr, end="\r"))
+        with ResourceSampler() as sampler:
+            result = evaluate(examples, gen, limit=args.limit,
+                              progress=lambda n, t: print(f"  {n}/{t}", file=sys.stderr, end="\r"))
+        result["machine"] = sampler.summary()
         if server is not None and server.resident_pid:
             result["peak_rss_mb"] = _peak_rss_mb(server.resident_pid)
     finally:
@@ -131,7 +173,10 @@ def cmd_eval(args) -> None:
     tag = f"{args.backend}-{model_path.name.replace(':', '_')}{'-' + Path(args.adapter).name if args.adapter else ''}"
     path = out / f"{tag}-{int(started)}.json"
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
+    _save_as(args, {k: v for k, v in result.items() if k != "items"} | {"saved": str(path)})
     _print({k: v for k, v in result.items() if k != "items"} | {"saved": str(path)})
+    if result["n"] == 0 or result["errors"] == result["n"]:
+        raise SystemExit("benchmark produced no usable answers")
 
 
 def cmd_distill(args) -> None:
@@ -155,20 +200,85 @@ def cmd_train(args) -> None:
     from model_lab.train.lora import train
 
     cfg = TrainConfig.load(Path(args.config))
-    _print(train(cfg))
+    with _heavy():
+        result = train(cfg)
+    _print(result)
+    if result.get("status") != "completed":
+        raise SystemExit(f"training did not complete: {result.get('status')} {result.get('reason', '')}")
+
+
+def cmd_smoke(args) -> None:
+    from model_lab.smoke import crash_and_resume
+
+    report = crash_and_resume(Path(args.config))  # its trainer processes take the machine lock
+    _save_as(args, report)
+    _print(report)
+    if not report["ok"]:
+        raise SystemExit("smoke training failed: " + "; ".join(report["problems"]))
+
+
+def cmd_gate(args) -> None:
+    """Compare a fine-tune with its base on one benchmark, then register it as a candidate or rejected."""
+    from model_lab.cycle import regressions
+    from model_lab.export import record_metrics
+    from model_lab.registry import ModelRegistry
+
+    base, cand = (json.loads(Path(p).read_text()) for p in (args.base_result, args.candidate))
+    found = regressions(cand, base)
+    gained = round(cand["pass_rate"] - base["pass_rate"], 4)
+    metrics = {k: cand.get(k) for k in ("benchmark", "pass_rate", "checks", "by_category", "by_language",
+                                        "median_latency_s", "median_first_token_s", "tokens_per_second",
+                                        "peak_rss_mb")}
+    quant = Path(cand["model"]).stem.rsplit("-", 1)[-1]
+    record_metrics(Path(args.package), quant, metrics)
+    reg = ModelRegistry(Path(args.db) if args.db else None)
+    name = Path(cand["model"]).stem.lower()
+    reg.register(name, "gguf", cand["model"], metrics=metrics, base=base["model"])
+    if found:
+        reg.reject(name)
+    report = {"model": name, "verdict": "rejected" if found else "candidate", "regressions": found,
+              "pass_rate_base": base["pass_rate"], "pass_rate_candidate": cand["pass_rate"], "gain": gained,
+              "note": "never promoted here: a device upgrades through its own health-checked path"}
+    _save_as(args, report)
+    _print(report)
+
+
+def cmd_pipeline(args) -> None:
+    from model_lab.pipeline import Pipeline, phase16_stages
+
+    configs = Path(__file__).parent / "configs"
+    benches = dict(item.split("=", 1) for item in args.bench) if args.bench else {
+        "v3": str(lab_dir() / "datasets" / "jarvis-seed" / "v3")}
+    missing = [p for p in benches.values() if not (Path(p) / "test.jsonl").is_file()]
+    if missing:
+        raise SystemExit(f"no test.jsonl in {missing}")
+    stages = phase16_stages(Path(args.config or configs / "qwen3-0.6b-v3.json"),
+                            Path(args.smoke_config or configs / "smoke-smollm2-135m.json"),
+                            {k: Path(v) for k, v in benches.items()})
+    status = Pipeline(args.name, stages, max_wait_s=args.max_wait_hours * 3600,
+                      log=lambda m: print(m, flush=True)).run()
+    _print(status)
+    if any(s != "done" for s in status.values()):
+        raise SystemExit(1)
 
 
 def cmd_export(args) -> None:
     from model_lab.export import export_run
 
-    _print(export_run(Path(args.run_dir), quants=args.quants.split(","), name=args.name,
-                      ollama_quant=args.ollama))
+    report = export_run(Path(args.run_dir), quants=args.quants.split(","), name=args.name,
+                        ollama_quant=args.ollama, keep_f16=args.keep_f16)
+    _print(report)
+    if not report.get("ok"):
+        raise SystemExit("export incomplete")
 
 
 def cmd_export_base(args) -> None:
     from model_lab.export import export_base
 
-    _print(export_base(Path(args.hf_dir), args.name, quants=args.quants.split(",")))
+    report = export_base(Path(args.hf_dir), args.name, quants=args.quants.split(","))
+    _print(report)
+    if not report.get("ok"):
+        raise SystemExit("export incomplete")
 
 
 def cmd_registry(args) -> None:
@@ -224,13 +334,36 @@ def main(argv=None) -> None:
                    help="default 2048 for every backend, so results are comparable")
     e.add_argument("--threads", type=int, default=None)
     e.add_argument("--out")
+    e.add_argument("--save-as", help="also write the summary to this exact path")
     e.set_defaults(fn=cmd_eval)
 
     t = sub.add_parser("train")
     t.add_argument("config")
     t.set_defaults(fn=cmd_train)
 
+    sm = sub.add_parser("smoke")
+    sm.add_argument("config")
+    sm.add_argument("--save-as")
+    sm.set_defaults(fn=cmd_smoke)
+
+    g = sub.add_parser("gate")
+    g.add_argument("package")
+    g.add_argument("--base", dest="base_result", required=True)
+    g.add_argument("--candidate", required=True)
+    g.add_argument("--save-as")
+    g.add_argument("--db")
+    g.set_defaults(fn=cmd_gate)
+
+    pl = sub.add_parser("pipeline")
+    pl.add_argument("--name", default="phase16")
+    pl.add_argument("--config")
+    pl.add_argument("--smoke-config")
+    pl.add_argument("--bench", action="append", help="NAME=DATASET_DIR (repeatable; default v3)")
+    pl.add_argument("--max-wait-hours", type=float, default=12)
+    pl.set_defaults(fn=cmd_pipeline)
+
     x = sub.add_parser("export")
+    x.add_argument("--keep-f16", action="store_true", help="keep the unquantized GGUF for quality comparisons")
     x.add_argument("run_dir")
     x.add_argument("--quants", default="Q4_K_M,Q5_K_M,Q8_0")
     x.add_argument("--name")

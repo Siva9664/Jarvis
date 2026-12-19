@@ -62,6 +62,7 @@ class ChatResult:
     completion_tokens: int = 0
     duration_s: float = 0.0
     finish_reason: str = ""
+    first_token_s: Optional[float] = None  # prompt processing time until the first generated token
 
     @property
     def tokens_per_second(self) -> float:

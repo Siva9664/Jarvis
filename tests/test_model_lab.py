@@ -390,16 +390,17 @@ def test_training_resumes_from_checkpoint_and_reproduces_the_uninterrupted_run(t
     data = tmp / "data"
     data.mkdir()
     exs = [e for e in generate(per_family=3, seed=4) if e.category in ("reasoning_math", "general")][:12]
-    for split, part in (("train", exs[:10]), ("val", exs[10:])):
+    for split, part in (("train", exs[:-2]), ("val", exs[-2:])):
         (data / f"{split}.jsonl").write_text("".join(json.dumps(e.to_dict(), ensure_ascii=False) + "\n" for e in part))
 
     def cfg(out):
-        return TrainConfig(base_model=str(base), dataset_dir=str(data), output_dir=str(out), seq_len=256,
+        return TrainConfig(base_model=str(base), dataset_dir=str(data), output_dir=str(out), seq_len=1024,
                            grad_accum=2, warmup_steps=1, max_steps=4, eval_every=100, save_every=2,
                            lora_r=4, lora_alpha=8, gradient_checkpointing=False, threads=1,
                            require_ac_power=False, max_temp_c=500)
 
     full = train(cfg(tmp / "full"))
+    assert full["val_loss_before"] > 1
     assert full["status"] == "completed" and full["steps"] == 4 and full["checkpoint_verified"]
 
     crashed = tmp / "crashed"

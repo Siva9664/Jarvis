@@ -6,6 +6,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from agent.jarvis_agent.node import JarvisNode, build_control_app
+from model_lab.runlock import RunLock
 
 
 def make():
@@ -79,7 +80,8 @@ def test_app_sees_training_progress_and_learning_conflicts(monkeypatch):
     (run / "config.json").write_text('{"base_model": "/m/Qwen3-0.6B", "dataset_dir": "/d/v3", "max_steps": 10}')
     (run / "metrics.jsonl").write_text('{"step": 1, "loss": 2.5}\n{"step": 2, "loss": 2.1, "val_loss": 2.3}\n')
     monkeypatch.setenv("JARVIS_LAB_DIR", str(lab))
-    runs = client.get("/training", headers=h).json()
+    with RunLock(run / ".lock"):  # a live trainer holds this
+        runs = client.get("/training", headers=h).json()
     assert runs[0]["state"] == "running" and runs[0]["step"] == 2 and runs[0]["progress"] == 0.2
     assert runs[0]["val_loss"] == 2.3 and len(runs[0]["curve"]) == 2
     node.runtime.learning.learn("My car service is due on 2027-03-14")

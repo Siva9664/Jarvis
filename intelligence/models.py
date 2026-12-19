@@ -105,7 +105,7 @@ class ModelStore:
             os.replace(tmp, final)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-        merged = {**manifest.get("metrics", {}), **(metrics or {}), "bytes": chosen["bytes"],
+        merged = {**manifest.get("metrics", {}), **chosen.get("metrics", {}), **(metrics or {}), "bytes": chosen["bytes"],
                   "quant": chosen["quant"], "sha256": chosen["sha256"]}
         return self.registry.register(name, "gguf", str(final / chosen["file"]), metrics=merged,
                                       base=manifest.get("base_model"), role=self.role)

@@ -39,7 +39,7 @@ MODEL_LADDER: Dict[Profile, List[tuple]] = {
 }
 ALL_SIZES = {tag: mb for ladder in MODEL_LADDER.values() for tag, mb in ladder}
 # Which measured eval check decides each task route (model_lab.evaluate.harness check names).
-TASK_CHECKS = {"tools": "tool_name", "reasoning": "math"}
+TASK_CHECKS = {"tools": "tool_name", "reasoning": "math_correct"}
 HEALTH_PROMPT = [{"role": "user", "content": "Reply with the single word: ready"}]
 
 

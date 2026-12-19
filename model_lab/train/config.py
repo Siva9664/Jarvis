@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional
+
+
+def expand(path: str) -> str:
+    if "$JARVIS_LAB_DIR" in path:
+        from model_lab import lab_dir
+
+        path = path.replace("$JARVIS_LAB_DIR", str(lab_dir()))
+    return os.path.expanduser(path)
 
 
 @dataclass
@@ -17,8 +26,8 @@ class TrainConfig:
     device: str = "cpu"
     dtype: str = "float32"
     seq_len: int = 512
-    batch_size: int = 1
-    grad_accum: int = 8
+    batch_size: int = 1  # 0 = pick from free memory; the resolved value is saved with the run
+    grad_accum: int = 8  # with batch_size 0: the *effective* batch, split into what fits
     learning_rate: float = 2e-4
     weight_decay: float = 0.0
     warmup_steps: int = 10
@@ -39,10 +48,19 @@ class TrainConfig:
     # Stop (after checkpointing) if the machine gets too hot / goes on battery.
     max_temp_c: float = 90.0
     require_ac_power: bool = True
+    min_ram_mb: int = 1000
+    # Instead of stopping, checkpoint and wait this long for power / cooling / memory to recover.
+    max_pause_minutes: float = 0.0
+    # Stop after this many evaluations without val-loss improvement (0 = off). The best adapter is kept either way.
+    early_stop_patience: int = 0
+    early_stop_min_delta: float = 0.002
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self), indent=2))
 
     @classmethod
     def load(cls, path: Path) -> "TrainConfig":
-        return cls(**json.loads(Path(path).read_text()))
+        cfg = cls(**json.loads(Path(path).read_text()))
+        for name in ("base_model", "dataset_dir", "output_dir"):  # $JARVIS_LAB_DIR / ~ keep configs portable
+            setattr(cfg, name, expand(getattr(cfg, name)))
+        return cfg

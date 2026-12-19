@@ -95,6 +95,7 @@ class OllamaBackend(InferenceBackend):
             tool_calls.extend(msg.get("tool_calls") or [])
             if chunk.get("done"):
                 final = chunk
+        prompt_ns = final.get("prompt_eval_duration")
         duration = (final.get("eval_duration") or 0) / 1e9 or (time.monotonic() - start)
         return ChatResult(
             content=strip_thinking("".join(content)),
@@ -106,6 +107,7 @@ class OllamaBackend(InferenceBackend):
             completion_tokens=int(final.get("eval_count") or 0),
             duration_s=float(duration),
             finish_reason=str(final.get("done_reason") or ""),
+            first_token_s=prompt_ns / 1e9 if prompt_ns else None,
         )
 
     def stream(self, messages, model, options=None, cancel=None) -> Iterator[str]:

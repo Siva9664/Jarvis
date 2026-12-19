@@ -149,12 +149,12 @@ def test_better_measured_tool_model_leads_only_the_tools_route(tmp):
     rt, _, _ = make_runtime(tmp)
     rt.registry.register("qwen3:4b", "ollama", "qwen3:4b",
                          metrics={"benchmark": "jarvis-v2-test", "pass_rate": 0.6, "checks": {"tool_name": 0.5,
-                                                                                               "math": 0.9}})
+                                                                                               "math_correct": 0.9}})
     rt.registry.register("jarvis-tools", "ollama", "jarvis-tools",
                          metrics={"benchmark": "jarvis-v2-test", "pass_rate": 0.55, "checks": {"tool_name": 0.9,
-                                                                                                "math": 0.4}})
+                                                                                                "math_correct": 0.4}})
     rt.registry.register("other-bench", "ollama", "other-bench",
-                         metrics={"benchmark": "different", "checks": {"math": 1.0}})
+                         metrics={"benchmark": "different", "checks": {"math_correct": 1.0}})
     rt.refresh_routes()
     assert head(rt, "tools") == "jarvis-tools"
     assert head(rt, "chat") == "qwen3:4b" and head(rt, "reasoning") == "qwen3:4b"
@@ -218,8 +218,26 @@ def test_llama_server_backend_starts_switches_and_stops_real_processes(tmp):
     assert be.resident_pid is None
 
 
+def test_chatty_server_does_not_block_on_its_log_and_thinking_is_off(tmp):
+    """The server logs to stderr; an unread pipe would fill after 64 KB and freeze a long benchmark."""
+    script = tmp / "llama-server"
+    noisy = FAKE_SERVER.replace("            text = f", "            sys.stderr.write('x' * 100_000); sys.stderr.flush()\n"
+                                "            assert req['chat_template_kwargs'] == {'enable_thinking': False}\n"
+                                "            text = f")
+    script.write_text(f"#!{sys.executable}\n" + noisy)
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    (tmp / "a.gguf").write_bytes(b"GGUF")
+    be = LlamaServerBackend(tmp, binary=str(script), startup_timeout=20, request_timeout=10)
+    try:
+        for _ in range(3):
+            assert "hi" in be.chat([{"role": "user", "content": "hi"}], "a.gguf").content
+    finally:
+        be.stop()
+
+
 def test_llama_server_backend_unavailable_without_binary(tmp, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp))
+    monkeypatch.setenv("HOME", str(tmp))  # no toolchain build under the home directory either
     monkeypatch.delenv("JARVIS_LLAMACPP_DIR", raising=False)
     monkeypatch.delenv("JARVIS_LLAMA_SERVER", raising=False)
     assert not LlamaServerBackend(tmp).available()
