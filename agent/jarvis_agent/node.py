@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import threading
 import time
 from pathlib import Path
@@ -793,6 +794,29 @@ def build_control_app(node: JarvisNode):
     return app
 
 
+async def serve_until_stopped(server, **options) -> None:
+    """Run a uvicorn server and return after SIGINT or SIGTERM, so the caller can stop the node.
+
+    uvicorn puts the earlier handlers back and raises the signal again when it has finished. The usual handlers
+    would then end the process (SIGTERM) or cancel the shutdown (SIGINT) with project commands still running.
+    """
+    stops = (signal.SIGINT, signal.SIGTERM)
+    main_thread = threading.current_thread() is threading.main_thread()
+    earlier = {sig: signal.signal(sig, lambda *_: None) for sig in stops} if main_thread else {}
+    try:
+        await server.serve(**options)
+    finally:
+        for sig, handler in earlier.items():
+            signal.signal(sig, handler)  # a second Ctrl+C ends a shutdown that hangs
+
+
+def remove_port_file(node: JarvisNode, port: int) -> None:
+    """Only this node's own entry: another node may have written the file since."""
+    file = node.data_dir / "control.port"
+    if file.exists() and file.read_text().strip() == str(port):
+        file.unlink(missing_ok=True)
+
+
 async def serve(node: JarvisNode, control_port: int) -> None:
     import uvicorn
 
@@ -803,8 +827,9 @@ async def serve(node: JarvisNode, control_port: int) -> None:
     server = uvicorn.Server(uvicorn.Config(build_control_app(node), host="127.0.0.1", port=control_port,
                                           log_level="warning", lifespan="off"))
     try:
-        await server.serve()
+        await serve_until_stopped(server)
     finally:
+        remove_port_file(node, control_port)
         await node.stop()
 
 
