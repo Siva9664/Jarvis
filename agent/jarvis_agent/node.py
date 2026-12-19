@@ -84,6 +84,7 @@ class JarvisNode:
         self.executor.on_challenge_closed = self._on_local_challenge_closed
         self.executor.projects = self.projects
         self._runtime_lock = threading.Lock()
+        self._projects_lock = threading.Lock()
         self._peer_projects: Dict[str, List[str]] = {}  # as last written to memory
         self._local_prompts: set = set()
         self._runtime = runtime
@@ -211,7 +212,9 @@ class JarvisNode:
         hw = detect()
         return {"ram_available_mb": hw.ram_available_mb, "battery_percent": hw.battery_percent,
                 "on_ac_power": hw.on_ac_power, "max_temp_c": hw.max_temp_c,
-                "running_tasks": len(self.executor.running_tasks)}
+                "running_tasks": len(self.executor.running_tasks),
+                # With the free memory, because it explains it: a loaded model has already taken its share.
+                "loaded_models": self._runtime.loaded_models() if self._runtime is not None else {}}
 
     # --- memory sync (shared records only; scopes enforced by the mesh) ---------------------------
     def _memory_export(self, peer_id: str, since: float) -> List[Dict[str, Any]]:
@@ -268,7 +271,12 @@ class JarvisNode:
     def _on_advert(self, peer_id: str, advert: Dict[str, Any]) -> None:
         if self._peer_projects.get(peer_id) != advert["projects"]:
             self._peer_projects[peer_id] = advert["projects"]
-            asyncio.get_running_loop().run_in_executor(None, self._remember_projects, peer_id, advert["projects"])
+            asyncio.get_running_loop().run_in_executor(None, self._remember_latest, peer_id)
+
+    def _remember_latest(self, peer_id: str) -> None:
+        with self._projects_lock:  # adverts in quick succession: whichever thread is last writes the newest list
+            if peer_id in self._peer_projects:
+                self._remember_projects(peer_id, self._peer_projects[peer_id])
 
     def _remember_projects(self, peer_id: str, projects: List[str]) -> None:
         """Keep in memory where projects are, so a task can be queued for a device that is offline later."""

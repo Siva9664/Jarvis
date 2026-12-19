@@ -230,6 +230,16 @@ def test_memory_and_measured_speed_rule_models_out():
     assert chosen("propose_patch", [slow, quick]) == ("me", "ollama:qwen3:4b")
 
 
+def test_a_loaded_model_does_not_need_its_memory_again():
+    """The refusal seen with the real qwen3:4b: 2686 MB were free because the model itself held the rest."""
+    def patch(**kw):
+        return choose_model("propose_patch", [option("gpu", "ollama:qwen3:4b", free_ram_mb=2686, ram_mb=3300, **kw)])
+
+    assert patch(loaded=True).option is not None  # nothing known about its last use, such as after a restart
+    assert "needs about 3300 MB, 2686 MB free" in patch(loaded=False, idle_seconds=5).reason  # used, then unloaded
+    assert patch(idle_seconds=5).option is not None and patch().option is None  # a device that does not say
+
+
 def test_private_content_stays_where_it_may_be():
     friend = option("friend", "ollama:qwen3:14b", owner_device=False, free_ram_mb=20000)
     assert "may not go there" in choose_model("chat", [friend]).reason
