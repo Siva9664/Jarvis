@@ -1,221 +1,163 @@
 # Architecture gap report
 
-Date: 2026-12-19. Code: `phase-16-decentralized-foundation` at `25bed5b`. No code was changed for this report.
+Date: 2026-12-19. Code: `phase-16-decentralized-foundation` at `981de00`, after the policy gate, device links and
+planning tasks. Target: [target-architecture.md](target-architecture.md). No code was changed for this report.
 
-**Scope note.** The target architecture document was not included in the request (the placeholder was still in
-place). This report therefore compares the code with the ten sections named in the request and with the target
-behaviour stated in the three follow-up tasks (policy gate, node communication, planning). Where a gap is measured
-against one of those tasks it says so.
+It replaces the first version, which was written without the target document and before those three tasks. That version
+is in the git history (`7da4c52`).
 
-"Works" means covered by a test that was run for this report, on one machine. Mesh tests use real sockets and real
-cryptography between nodes on 127.0.0.1. Nothing here was tested between two physical machines.
+"Works" means covered by an automated test. Tests with several devices run real nodes with real TLS on **one computer**.
+Nothing has been tested between two physical machines.
 
 ## Summary
 
-| Section | State | Biggest gap |
+| Target section | State | Biggest gap |
 |---|---|---|
-| Node | Working | Its chat has no tools, so a typed request cannot start a task |
-| Mesh | Working | Custom message encryption instead of mutual TLS; no mDNS; no versioned task schema |
-| Security / pairing | Working | Approvals are not bound to the action and carry no PIN |
-| Policy engine | **Hub only** | Nodes use a separate, weaker check; several paths have none |
-| Intelligence runtime | Working | No trained JARVIS model yet |
-| Model router | Partial | Chooses per route, not per step; no privacy flag or latency input |
-| Memory | Working | No record of where projects live; changes such as "I migrated to Django" are not recognised |
-| Learning / model_lab | Pipeline works, **no real training run yet** | Waiting for mains power |
-| Voice | Stub | Dependencies not installed, no tests |
-| Dashboard | Partial | No PIN entry for node approvals, no audit view, no UI tests |
+| 1 Overall system | Partial | No home devices; results are not written back to memory |
+| 2 Nodes | Laptop and PC work | No Android node |
+| 3 Inside a device | Partial | No browser or API tools; learning is not fed by results |
+| 4 Request flow | Partial | One request does one thing: "fix it **and run it**" only fixes |
+| 5 Device communication | Works on one computer | Never tried on real networks |
+| 6 Models | Partial | No small model for simple questions; no fine-tuned model in use |
+| 7 Models working together | Works, different shape | The asking device runs the plan, not the laptop |
+| 8 Memory | Partial | 4 of 8 memory types; facts you tell it are not used to find a device |
+| 9 Learning | Partial | Nothing is recorded from completed tasks |
+| 10 Security | Works | No branch or restore when a fix fails; hub dashboard cannot approve node actions |
+| 11 Voice | Not working | Untested stubs, dependencies not installed |
+| 12 Repository | Differs | `planning/` is new and missing from the document |
+| 13 Roadmap | Differs | Phase 15 is missing from the document |
 
-## Direct answers
+## Where Tasks 2–4 differ from the target
 
-### 1. Is the permission check independent of the model?
+### Must be fixed: the behaviour is wrong or misleading
 
-**Where a check exists, yes. But it is not a single gate, and some paths have no check.**
+Found by giving the target document's own examples to the current code.
 
-The model can only propose a tool call. `IntelligenceEngine._run_tool` (`intelligence/core/engine.py`) calls an
-`authorize` function that is ordinary code, defaults to refusing, and treats a crash as a refusal. Tasks from other
-devices go through an allowlist, `SafetyManager` and owner approval in `TaskExecutor._execute_task`
-(`agent/jarvis_agent/core/executor.py`). The model's text has no influence on either.
+| # | Example from the document | What happens now | Target |
+|---|---|---|---|
+| 1 | "…check for errors, fix them **and run the application**" | Only `fix_errors` is planned. The reply does not say that the application was not started. | Steps 10–14: fix, test, then start |
+| 2 | "Analyze my Python project … run the tests and report errors" | Only `run_tests`; the analysis is dropped without a word | Both |
+| 3 | "Open VS Code" | Looks for an app called `vs` | Opens `code` |
+| 4 | "**Hey Jarvis,** open my timetable scheduler and run the backend" | Treated as chat. Rules that expect the verb first do not allow for the name. | Starts the project |
+| 5 | "Jarvis, en laptop la irukura AI Club project ah open panni errors check pannu" | Treated as chat. The project name must be given almost in full ("AI Club" does not match `AI_CLUB_WEBSITE`). | Checks the project |
+| 6 | The Tamil "open the project on my laptop" | Asks which project, in English | Asks in Tamil, or opens it |
+| 7 | "Continue yesterday's project, fix the **pending** errors" | Answers that there is no project called "pending" | Finds yesterday's project from history |
+| 8 | "Remember that my AI Club website is hosted on my Ubuntu system", then "check my AI Club server" | The fact is stored. The second request is treated as chat. | The fact selects the device |
+| 9 | "Is my timetable scheduler backend running at home?" | Treated as chat. No check for a running app exists. | Authorised status check |
 
-The problems, each confirmed by running it:
+### Design differences: a decision is needed
 
-| Finding | Evidence |
-|---|---|
-| Two rule sets. The policy engine (`backend/app/policy/engine.py`) runs only in the hub. Nodes use `SafetyManager` (`shared/safety.py`), a list of patterns. | No import of the policy engine in `agent/`, `mesh/` or `intelligence/` |
-| `ToolRegistry.execute` runs any tool, including shell commands, with no check. Safety depends on callers remembering to ask first. | `registry.execute("run_shell_command", …)` ran |
-| `AutonomousFixer` writes model-generated patches and reruns the project without a check for each change. One approval covers everything. From the CLI there is no approval. | No safety or policy reference in `coding/fixer.py` |
-| `read_file` is SAFE for every path, including private keys. | A fake `.ssh/id_test` was returned |
-| `open_application` is SAFE for any program or path. | Rated SAFE for `/tmp/x.sh` |
-| "Permissive" mode skips the blocked list. | `rm -rf /` rated SAFE |
-| Nodes never require a PIN: `rm notes.txt` and `systemctl stop auditd` are only CONFIRM. | Rated CONFIRM |
-| Nothing raises the risk when a request was prompted by a file, web page or tool output. The prompt asks the model to ignore such instructions, which is advice, not enforcement. | No origin field on tool calls |
+| Topic | Built | Target | Suggestion |
+|---|---|---|---|
+| Who runs the plan | The asking device runs each step on the target as a separate signed request | Section 7: the laptop receives one task and runs it all | Keep for now: approvals and progress stay with the owner. The weakness is that a plan stops if the phone loses its connection halfway. |
+| Request format | `steps` with a tool name and arguments | `instructions` in words, such as "Run existing tests" | Keep `steps`. Words would have to be interpreted by a model on the target, which weakens the gate. Update the document. |
+| Permission names | Policy operations: `file_read`, `project_run` | `project_read`, `run_tests` | Update the document |
+| Small models | Under 2B only classifies. "What is the time?" is refused if only such a model is available. | Section 6: small models answer simple requests. Section 2: phone does "voice, communication and basic tasks". | The later task list says phones do wake word, intent and routing only, so the document should change. Answer time and date without a model. |
+| Offline chat | On a phone with only a 0.6B model, Ask JARVIS gives no answers (the separate chat box does) | Section 5: "Local AI conversation: yes" | Same decision as above |
+| Coordination of several devices | Fixed rules | "JARVIS fine-tuned model" | Keep the rules; update the document |
+| Sensitive information | Keys and passwords: blocked. Other private files, such as `bank.pdf`: allowed on the owner's own request, confirmed if asked for by untrusted content. | "Restricted" | Define "restricted"; perhaps a list of private folders that need confirmation |
+| After success | Nothing is remembered about the task | "Update memory" | Add with the memory task (episodic memory) |
+| Retry | Only `fix_errors` retries, at most 3 times, and reading steps when contact is lost | Retry for any failed task | Keep. Repeating an action that may already have run is unsafe. |
 
-### 2. How is memory synchronised, and how are conflicts resolved?
+### Matches the target
 
-On request, between two paired devices, through `JarvisNode.sync_memory` → `memory.pull` / `memory.push`. There is no
-automatic schedule.
+- **Task 2:** SAFE, CONFIRM, CONFIRM_PIN and BLOCKED; every row of the permission table except "restricted"; audit;
+  emergency stop; the policy is code and a rules file, so no model can change it.
+- **Task 3:** pairing once, direct encrypted links, local discovery, Tailscale addresses, revocation, tasks queued for
+  offline devices, remote chat that cannot run anything.
+- **Task 4:** device chosen by availability, project and load; model chosen by size, memory, speed and privacy; bounded
+  retries; success is reported only from exit codes and test counts.
 
-- Only facts the owner marked shared, and that are not sensitive, leave a device. The other device needs the
-  `memory_read` / `memory_write` scope. Incoming records are screened for secrets, injected instructions and policy
-  changes (`screen_synced`).
-- Each side sends only what changed since the last sync, tracked with the sender's own clock.
-- **The same record edited on two devices:** the latest edit wins, by time, then version, then content, so both
-  devices always settle on the same value. The other value is kept in that record's history. Deletions propagate.
-- **Two different records that disagree:** both are kept and shown to the owner (`find_conflicts`,
-  `GET /learning/conflicts`).
+### Weak points in what was built
 
-Weak point: "latest" relies on device clocks. The mesh rejects messages more than 120 seconds out, but a clock that
-is off by less can still make an older edit win.
-
-### 3. Is there an end-to-end path today?
-
-**Yes, for an explicit command. No, for a request in words.**
-
-`POST /delegate` on node A → encrypted frame → node B checks scope, allowlist and safety → approval → runs → output
-streams back → result returns. `tests/test_node_integration.py` does this with two real processes and no hub, and
-also kills node B mid-task to confirm the task is reported as interrupted and not run twice.
-
-What is missing:
-
-- **"Verified" only means exit code 0.** Nothing checks that the goal was achieved, for example that the APK exists.
-- **No step from language to task.** The node's `/chat` creates an engine without tools, so "run my tests on the
-  laptop" gets a text answer and nothing runs.
-- Only two tools can be delegated: `run_shell_command` and `run_and_fix_project`.
-
-### 4. What transport and encryption does mesh/ use, and how does pairing work?
-
-**Transport:** plain WebSocket (`ws://`, port 47470). There is no TLS. Each message is protected on its own by
-`security/envelope.py`: signed with Ed25519, encrypted with a fresh X25519 key, HKDF-SHA256 and ChaCha20-Poly1305,
-with a time window and replay protection. The building blocks come from the `cryptography` library, but the way they
-are combined is our own protocol. That is what "do not implement custom cryptography" asks to replace. It also has a
-concrete weakness: the receiver's encryption key is long-lived, so someone who records traffic and later steals that
-key can read the recorded messages. TLS 1.3 does not have this problem.
-
-**Discovery:** signed UDP broadcasts plus configured Tailscale addresses (`mesh/discovery.py`). Not mDNS.
-
-**Pairing** (`security/pairing.py`):
-
-1. Device A shows an 8-character code, or a QR code that also contains its public key. Valid for 5 minutes, one use,
-   5 attempts.
-2. Device B sends its public keys with a proof that it knows the code, signed by its own key.
-3. A checks both and stores B with the scopes the owner chose.
-4. A proves that it knows the code too, so an impostor in the middle is detected before B trusts it.
-5. Both screens can show the same six digits for the owner to compare.
-
-Keys of a paired device cannot be silently replaced. Revoking closes open connections at once and is permanent.
+- **Fixing edits the working folder directly.** If all attempts fail, the changed files stay changed. Uncommitted work
+  in the same file is mixed with the fix. This is step B of the current task list.
+- **The planner has never been run with a real model writing the patch.** Step C.
+- **CI has not run on the development branch.** Step D.
+- **The hub dashboard has an approval API but no screen,** and it only knows about hub tasks. Step E.
+- A plan is kept in memory only. If the asking node restarts, the plan is lost, although queued tasks are not.
 
 ## Section by section
 
-### Node
+### 1–3. System, nodes and device internals
 
-- **Exists:** `agent/jarvis_agent/node.py` (`JarvisNode`, `build_control_app`), `core/executor.py` (`TaskExecutor`),
-  `core/ledger.py` (`TaskLedger`), optional hub client `core/client.py`.
-- **Works (19 tests):** identity, control API on 127.0.0.1 with a token, approvals, live output, restart recovery,
-  running without a hub.
-- **Missing:** task queue that survives a restart of the *requesting* device, scheduled tasks, multi-step tasks.
-- **Risks:** `run_and_fix_project` runs in a thread. Cancel and emergency stop mark it as stopped, but the work
-  continues in the background. `main.py --mode chat` crashes on start: it reads `agent.client`, which does not exist.
+- **Exists:** `agent/jarvis_agent/node.py` (node), `assistant.py` (connects the planner), `core/executor.py`,
+  `planning/`, `security/gate.py`, `mesh/`, `intelligence/`.
+- **Works:** a node without a hub, with its own model, memory, policy, executor and audit log.
+- **Missing:** Android node; home devices (no Home Assistant code); browser and API tools; file management as a
+  request in words; calendar and reminders (needed for "what are my tasks today?").
 
-### Mesh
+### 4. Request flow
 
-- **Exists:** `mesh/node.py` (`PeerNode`), `mesh/protocol.py`, `mesh/discovery.py`, `mesh/selection.py`.
-- **Works (29 tests):** pairing, rejection of unpaired and revoked devices, delegation, reconnecting, expiry,
-  duplicate protection, emergency stop that survives restarts, choosing a device by load, fallback for questions.
-- **Missing:** mutual TLS, mDNS, a validated schema for task messages (they are plain dictionaries), project list
-  and periodic refresh in the capability message, a notice to the user that a task was queued.
-- **Risks:** messages waiting for an offline device are held in memory and lost if the sender restarts.
+| Step in the document | State |
+|---|---|
+| 1–2 Wake word, speech to text | Not working |
+| 3 Understand | Works for single requests in English; see the table above |
+| 4–5 Memory, project and device | Project names reported by devices are remembered. Facts told by the owner are not used. |
+| 6–9 Availability, model, plan, approval | Works |
+| 10–13 Examine, test, correct, test again | Works with scripted model answers |
+| 14 Start the application | Works alone, not as part of a longer request |
+| 15 Report verified results | Works |
+| 16 Store for future use | Missing |
 
-### Security / pairing
+### 5. Communication
 
-- **Exists:** `security/identity.py`, `envelope.py`, `trust.py`, `pairing.py`, `scopes.py`, `pin.py`.
-- **Works (54 tests):** everything in answer 4, plus PIN checks with lockout (hub only).
-- **Missing:** approvals bound to the exact action and PIN approval on nodes.
-- **Risks:** a device with the `approve` scope can approve a task it requested itself. An approval names only an id,
-  and the 300-second limit is longer than the 120 seconds requested.
+Mutual TLS 1.3 with the paired keys, SPAKE2 pairing, mDNS, Tailscale addresses. All three modes are implemented. Only
+the "same computer" case is tested. Memory sync is started by hand, not on reconnecting as the table in section 5 says.
 
-### Policy engine
+### 6. Models
 
-- **Exists:** `backend/app/policy/` (`evaluate`, `DEFAULT_POLICY`, models, mapping, PIN), `shared/safety.py`.
-- **Works (16 tests):** the four risk levels, unknown operations blocked, approvals stored with a hash of the action.
-- **Missing:** use outside the hub, rules in a config file, origin of the request, audit on nodes.
-- **Risks:** see answer 1. The hub's audit table is an ordinary table: nothing detects edited or deleted rows.
+`planning/models.py` chooses per step, `intelligence/inference/router.py` falls back. Accuracy is used only for
+the tools and reasoning routes, and no benchmark results are registered yet, so the "measured accuracy" input of
+the target has no effect today.
 
-### Intelligence runtime
+### 8. Memory
 
-- **Exists:** `intelligence/runtime.py` (`IntelligenceRuntime`), `core/engine.py`, `inference/` (Ollama,
-  llama-server, OpenAI-compatible, Transformers), `registry.py`, `models.py`.
-- **Works (43 tests with the next section):** offline use, fallback, verified install, upgrade with health check and
-  rollback, a real quantized model through a real llama-server.
-- **Skipped:** one test against a live Ollama model.
-- **Missing:** a trained JARVIS model.
-- **Risks:** if a model fails after a tool has run, the whole request fails. There is no resume from that point.
+| Type in the document | State |
+|---|---|
+| Short-term (conversation) | Exists, stored separately |
+| Long-term, personal | Exist as "semantic" and "preference" |
+| Project | Exists; used for where projects are |
+| Procedural, episodic | Accepted by the store, nothing writes them |
+| Device | Missing |
+| Correction | Exists as history of a memory, not as its own type |
 
-### Model router
+Conflict handling differs from the planned sync: today the latest edit wins by device clock and the other value goes
+to the history. The planned event log with logical clocks and conflict records does not exist.
 
-- **Exists:** `intelligence/inference/router.py` (`InferenceRouter`), `IntelligenceRuntime.task_targets`,
-  `profiles.py`.
-- **Works:** order by memory budget, smaller fallbacks, measured scores for the tools and reasoning routes.
-- **Missing:** request classification, choice per step, measured latency, privacy flag.
-- **Risks:** every request with tools uses the "tools" route, so the reasoning route is never used when tools are
-  offered. No benchmark results are registered yet, so measured routing has nothing to work with.
+### 9. Learning
 
-### Memory
+Level 1 works. Level 2 is missing: completed tasks, corrections and recoveries are not recorded. Level 3 exists as
+code (training, evaluation, export, install, health check, rollback). One real run has finished: the 30-step
+SmolLM2-135M smoke run, validation loss 1.62 → 1.09. It shows that the pipeline works, not that the model is useful.
+The Qwen3-0.6B run is in progress. Activating a model does not yet need the owner's approval, and nothing watches for
+errors after activation.
 
-- **Exists:** `intelligence/memory/store.py` (`HybridMemoryStore`), `embedder.py`, `scrub.py`,
-  `intelligence/learning.py`.
-- **Works (26 tests, including learning):** keyword and vector search, corrections with history, deletion, sync,
-  contradiction detection.
-- **Missing:** where each project lives (needed by a scheduler), automatic capture from conversation, recognising a
-  change ("I migrated to Django"), expiry dates.
-- **Risks:** three stores overlap: `HybridMemoryStore`, the CLI's `SQLiteMemory` and the hub database.
+### 10. Security
 
-### Learning / model_lab
+See "Matches the target". Approvals can be given on any paired device with the `approve` scope and on the device
+itself.
 
-- **Exists:** `model_lab/` (dataset, `train/lora.py`, `evaluate/harness.py`, `pipeline.py`, `export.py`, `cycle.py`).
-- **Works (62 tests; 9 more need the lab environment, where they pass):** dataset v3 (5,454 examples, counts
-  checked), training that survives a hard kill, quantized export, approval before any user data is used.
-- **Missing:** any real training run or fair benchmark. The run directory contains no losses. The pipeline is queued
-  and waits for the charger.
-- **Risks:** the v3 test split is lopsided: 1 coding, 2 security and 4 Tamil items out of 276. Scores for those areas
-  will mean little until a balanced benchmark is added. 628 Tamil/Tanglish examples still need a native speaker.
+### 11. Voice
 
-### Voice
+`agent/jarvis_agent/voice/` has untested classes. No voice package is installed. Voice activity detection, language
+detection and Tamil speech are missing. The document contradicts itself: section 5 says offline voice is "planned",
+section 11 describes it in full and then says it still needs implementation.
 
-- **Exists:** `agent/jarvis_agent/voice/` (`SpeechToText`, `TextToSpeech`, `WakeWordDetector`), `main.py --mode voice`.
-- **Works:** nothing verified. There are no tests, and faster-whisper, openWakeWord, sounddevice and Piper are not
-  installed here.
-- **Missing:** voice activity detection (it records fixed 5-second blocks), interruption, mute, microphone choice and
-  indicator, Tamil (the default model is English-only).
-- **Risks:** speech output fails silently when no engine is installed.
+### 12–13. Repository and roadmap
 
-### Dashboard
+- `planning/`, `security/policy.json` and `agent/jarvis_agent/assistant.py` are missing from the document's table.
+- The roadmap jumps from Phase 14 to Phase 16. In this repository Phase 15 is the hero demo
+  (`docs/prompts/phase-15-hero-demo.md`) and has not been built.
+- Phase 14 work exists on `origin/feat/phase-14-owner-auth` and `origin/feat/device-confirmed-cancellation`. It is not
+  merged here.
+- The document's order starts with model training. The later task list starts with the end-to-end flow, which the
+  findings above support: the stock model is enough to test it.
 
-- **Exists:** `dashboard/src/pages/` (`Node`, `Overview`, `Devices`, `Tasks`, `Chat`), `services/node.ts`.
-- **Works:** type check and production build. The node page uses the real control API.
-- **Missing:** PIN entry, audit view, task timeline, voice controls, any UI tests.
-- **Risks:** the control token is kept in the browser's `localStorage`, so any script running on that page can read it.
+## Suggested next steps
 
-## Smallest steps to one working end-to-end flow
-
-Target flow: the owner types "run the tests of my timetable project" on the phone, the laptop runs them, and the
-phone shows a checked result.
-
-1. **One gate.** Make every tool run go through a shared policy check inside the executor and the tool registry, with
-   rules in a config file. This comes first because the next steps add more ways to start work.
-2. **Tie approvals to the action.** Include the task id and a hash of the action, sign it, expire after 120 seconds,
-   allow one use, and add the PIN for CONFIRM_PIN.
-3. **Task message schema.** `TaskRequest`, `TaskUpdate` and `TaskResult` in `shared/`, validated on arrival.
-4. **Know where projects live.** Add a project list to the capability message.
-5. **One task type in words.** Recognise `run_tests`, use a fixed sequence (find project → run tests → report) and
-   choose the device that has the project.
-6. **Check the result.** Read the test counts from the output and report only those.
-7. **Try it on two real machines** over Tailscale.
-
-Steps 1–3 and 5 match the follow-up tasks. Mutual TLS and mDNS are worth doing but do not block this flow.
-
-Two small fixes should not wait: the crash in `main.py --mode chat`, and emergency stop not ending
-`run_and_fix_project`.
-
-## Tests run
-
-`pytest`: 293 passed, 10 skipped, 0 failed. Of the skips, 9 need the lab environment and 1 needs a live Ollama model.
-`ruff check .`: clean. Dashboard `tsc` and `vite build`: pass.
+1. Steps B to E of the current task list.
+2. Requests with several parts ("analyze, test, fix and run"), the assistant's name at the start, common app names,
+   and partial project names (findings 1–5). Until then, the reply should say which part was not done.
+3. Use stored facts to choose the device (finding 8), together with the memory task.
+4. Try two physical machines over Tailscale before building more on top.
