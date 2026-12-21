@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence
 
 SMALL_MODEL_B = 2.0
+LONG_CONTEXT_MB = 1800  # measured: qwen3:4b takes 5.1 GB with 16,384 tokens of context, not 3.3 GB
 LOADED_SECONDS = 240  # Ollama keeps a model in memory for five minutes after use
 
 
@@ -32,14 +33,16 @@ class ModelNeed:
     think_on_retry: Optional[bool] = None  # the same, once a first try for the same file did not work
     thinking_tokens: Optional[int] = None  # answer length for a model that thinks; its thoughts count as well
     light: bool = False  # prefer the quickest model instead of the most capable
+    instruct_first: bool = False  # of two equally large models, the one that answers at once; for a retry the other one
+    context_mb: int = 0  # memory for the long context of this step, on top of what the model needs otherwise
 
 
 NEEDS: Dict[str, ModelNeed] = {
     "classify": ModelNeed("classify", 0.0, Privacy.PERSONAL, 8, 15, light=True),
     "chat": ModelNeed("chat", SMALL_MODEL_B, Privacy.PERSONAL, 300, 180),
-    "summarize": ModelNeed("summarize", SMALL_MODEL_B, Privacy.PROJECT, 300, 240),
+    "summarize": ModelNeed("summarize", SMALL_MODEL_B, Privacy.PROJECT, 300, 240, context_mb=LONG_CONTEXT_MB),
     "propose_patch": ModelNeed("propose_patch", 4.0, Privacy.PROJECT, 1500, 900, think_on_retry=True,
-                                thinking_tokens=8192),
+                               thinking_tokens=8192, instruct_first=True, context_mb=LONG_CONTEXT_MB),
 }
 
 
@@ -80,6 +83,7 @@ class ModelChoice:
     option: Optional[ModelOption]
     reason: str
     refused: Dict[str, str] = field(default_factory=dict)
+    release: bool = False  # free its memory after the answer: a retry would use another model on that device
 
     def to_dict(self) -> Dict[str, Any]:
         return {"device_id": self.option.device_id if self.option else None,
@@ -109,12 +113,16 @@ def _unsuitable(o: ModelOption, need: ModelNeed, project_device: Optional[str]) 
     if loaded is None:
         loaded = o.idle_seconds is not None and o.idle_seconds < LOADED_SECONDS
     room = max(o.free_ram_mb, o.gpu_mb)
-    if not loaded and room < o.needs_mb:
-        return f"needs about {o.needs_mb} MB, {room} MB free"
+    if not loaded and room < o.needs_mb + need.context_mb:
+        return f"needs about {o.needs_mb + need.context_mb} MB, {room} MB free"
     seconds = expected_seconds(o, need)
     if seconds > need.max_seconds:
         return f"would take about {seconds:.0f} s (limit {need.max_seconds:.0f} s)"
     return None
+
+
+def answers_at_once(o: ModelOption) -> bool:
+    return "instruct" in o.model.lower()
 
 
 def expected_seconds(o: ModelOption, need: ModelNeed) -> float:
@@ -122,7 +130,8 @@ def expected_seconds(o: ModelOption, need: ModelNeed) -> float:
 
 
 def choose_model(kind: str, options: Sequence[ModelOption], *, project_device: Optional[str] = None,
-                 secret: bool = False) -> ModelChoice:
+                 secret: bool = False, retry: bool = False) -> ModelChoice:
+    """`retry`: a first try for the same thing did not work."""
     need = NEEDS[kind]
     if secret:
         need = ModelNeed(**{**need.__dict__, "privacy": Privacy.SECRET})
@@ -141,10 +150,14 @@ def choose_model(kind: str, options: Sequence[ModelOption], *, project_device: O
     def order(o: ModelOption):
         seconds = expected_seconds(o, need)
         size = 0.0 if need.light else -(o.params_b or 0.0)
-        return (size, seconds, not o.local, o.device_id, o.model)
+        return (size, need.instruct_first and answers_at_once(o) == retry, seconds, not o.local, o.device_id, o.model)
 
     best = min(good, key=order)
     speed, measured = best.speed()
+    # Two such models at once can take all memory of the computer; Ollama does not prevent that.
+    release = need.instruct_first and not retry and answers_at_once(best) and any(
+        o.device_id == best.device_id and not answers_at_once(o) and (o.params_b or 0) >= need.min_params_b
+        for o in options)
     return ModelChoice(best, f"{best.model} on {best.device_name or best.device_id}: "
                              f"{'quickest' if need.light else 'most capable'} of {len(good)} suitable, "
-                             f"{speed:.0f} tokens/s {'measured' if measured else 'estimated'}.", refused)
+                             f"{speed:.0f} tokens/s {'measured' if measured else 'estimated'}.", refused, release)

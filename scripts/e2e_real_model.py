@@ -92,8 +92,6 @@ class Recorder(OllamaBackend):
         except Exception as exc:
             call.update(error=str(exc), wall_s=round(time.time() - call["started_at"], 1))
             raise
-        if started:
-            result.content = CODE_START + result.content
         call.update(wall_s=round(time.time() - call["started_at"], 1), answer=result.content,
                     thinking_chars=len(result.thinking), prompt_tokens=result.prompt_tokens,
                     completion_tokens=result.completion_tokens, finish_reason=result.finish_reason,

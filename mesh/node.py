@@ -102,7 +102,8 @@ MAX_WAITING_PER_PEER = 32
 _SLOW = {P.APPROVAL_CHALLENGE, P.CHAT, P.APPROVAL_RESOLVED, P.MEMORY_PULL, P.MEMORY_PUSH}
 MAX_GENERATE_CHARS = 60_000
 MAX_ANSWER_TOKENS = 8192
-GENERATE_LIMITS = ("thinking_tokens", "quick_tokens")  # answer length of a thinking model, and of a quick first try
+# Answer length of a thinking model, and of a quick first try; whether to free the model's memory afterwards.
+GENERATE_LIMITS = ("thinking_tokens", "quick_tokens", "release")
 QUEUE_SECONDS = 6 * 3600  # how long a submitted task waits for an offline device unless told otherwise
 
 

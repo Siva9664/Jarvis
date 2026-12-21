@@ -222,10 +222,10 @@ def test_light_work_stays_quick_and_hard_work_goes_to_the_capable_device():
 
 def test_memory_and_measured_speed_rule_models_out():
     big = option("gpu", "ollama:qwen3:8b", free_ram_mb=2000, ram_mb=6200)
-    assert "needs about 6200 MB" in choose_model("propose_patch", [big]).reason
+    assert "needs about 8000 MB" in choose_model("propose_patch", [big]).reason
     assert chosen("propose_patch", [option("gpu", "ollama:qwen3:8b", free_ram_mb=2000, ram_mb=6200, gpu_mb=12000)])
     assert chosen("propose_patch", [option("gpu", "ollama:qwen3:8b", free_ram_mb=2000, ram_mb=6200, idle_seconds=5)])
-    slow = option("gpu", "ollama:qwen3:8b", tokens_per_second=0.5)
+    slow = option("gpu", "ollama:qwen3:8b", free_ram_mb=9000, tokens_per_second=0.5)
     quick = option("me", "ollama:qwen3:4b", tokens_per_second=12)
     assert "would take about" in choose_model("propose_patch", [slow]).reason
     assert chosen("propose_patch", [slow, quick]) == ("me", "ollama:qwen3:4b")
@@ -237,7 +237,7 @@ def test_a_loaded_model_does_not_need_its_memory_again():
         return choose_model("propose_patch", [option("gpu", "ollama:qwen3:4b", free_ram_mb=2686, ram_mb=3300, **kw)])
 
     assert patch(loaded=True).option is not None  # nothing known about its last use, such as after a restart
-    assert "needs about 3300 MB, 2686 MB free" in patch(loaded=False, idle_seconds=5).reason  # used, then unloaded
+    assert "needs about 5100 MB, 2686 MB free" in patch(loaded=False, idle_seconds=5).reason  # used, then unloaded
     assert patch(idle_seconds=5).option is not None and patch().option is None  # a device that does not say
 
 
@@ -576,6 +576,29 @@ def test_the_first_try_is_quick_only_when_one_file_is_suspected():
     world = FakeWorld(answers=["def add(a, b):\n    return 0\n", FIXED])
     ask(world, "fix the failing tests in app-a")
     assert world.limits == [{"thinking_tokens": 8192, "quick_tokens": 512}, {"thinking_tokens": 8192}]
+
+
+def test_the_instruct_model_writes_the_first_patch_and_the_thinking_model_the_retry():
+    instruct, thinker = option("me", "ollama:qwen3:4b-instruct-2507-q4_K_M"), option("me", "ollama:qwen3:4b")
+    first, again = (choose_model("propose_patch", [thinker, instruct], retry=r) for r in (False, True))
+    assert first.option is instruct and first.release  # both at once may not fit into memory
+    assert again.option is thinker and not again.release
+    alone = choose_model("propose_patch", [instruct])
+    assert alone.option is instruct and not alone.release
+    assert choose_model("propose_patch", [instruct], retry=True).option is instruct
+    bigger = option("me", "ollama:qwen3:8b", free_ram_mb=16000)
+    assert choose_model("propose_patch", [instruct, bigger]).option is bigger  # size still counts most
+    world = FakeWorld(answers=["def add(a, b):\n    return 0\n", FIXED], models=[thinker.model, instruct.model])
+    assert ask(world, "fix the failing tests in app-a").state == "done"
+    assert [limits.get("release") for limits in world.limits] == [1, None]
+
+
+def test_the_long_context_of_a_patch_counts_as_memory():
+    """3.3 GB for the model, but 5.1 GB in use while it writes a patch: with 4 GB free the computer ran out of memory."""
+    model = {"model": "ollama:qwen3:4b", "ram_mb": 3300}
+    assert "needs about 5100 MB, 4000 MB free" in choose_model("propose_patch", [option("me", free_ram_mb=4000, **model)]).reason
+    assert chosen("propose_patch", [option("me", free_ram_mb=5200, **model)])
+    assert chosen("propose_patch", [option("me", free_ram_mb=1000, loaded=True, **model)])
 
 
 def test_a_second_try_for_the_same_file_may_think():

@@ -32,7 +32,7 @@ See [decentralized architecture](docs/decentralized-architecture.md) and [archit
 
 ## Quick start (Linux)
 
-From the repository root, run `bash scripts/start-local.sh` to synchronize Python dependencies, build the dashboard and launch the local desktop. Run `bash scripts/start-local.sh --check` to build and run the automated checks instead. Start Ollama separately and install a model with `ollama pull qwen3:4b` if needed. The launcher reports Ollama availability without exposing the API or changing network permissions.
+From the repository root, run `bash scripts/start-local.sh` to synchronize Python dependencies, build the dashboard and launch the local desktop. Run `bash scripts/start-local.sh --check` to build and run the automated checks instead. Start Ollama separately and install a model with `ollama pull qwen3:4b` if needed; `ollama pull qwen3:4b-instruct-2507-q4_K_M` adds a much faster one for fixing tests. The launcher reports Ollama availability without exposing the API or changing network permissions.
 
 ## Local development
 

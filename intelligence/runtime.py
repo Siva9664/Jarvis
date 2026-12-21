@@ -249,12 +249,18 @@ class IntelligenceRuntime:
         return out
 
     def generate(self, messages: List[Dict[str, str]], model: Optional[str] = None,
-                 think: Optional[bool] = None, **options: Any) -> str:
-        """Text for one step of a plan: no tools, no memory, no history. `think` None: the backend's default."""
+                 think: Optional[bool] = None, release: int = 0, **options: Any) -> str:
+        """Text for one step of a plan: no tools, no memory, no history. `think` None: the backend's default.
+        `release`: take the model out of memory afterwards, because another one is needed next."""
         if think is not None:
             options["think"] = think
-        res = self.router.chat(messages, options={"temperature": 0.1, "num_ctx": 16384, "num_predict": 4096,
-                                                  **options}, only=model)
+        try:
+            res = self.router.chat(messages, options={"temperature": 0.1, "num_ctx": 16384, "num_predict": 4096,
+                                                      **options}, only=model)
+        finally:
+            backend, _, name = (model or "").partition(":")
+            if release and backend in self.backends:
+                self.backends[backend].unload(name)
         if res.finish_reason == "length":
             raise InferenceError("the model used up its answer length while thinking" if len(res.thinking) > len(res.content)
                                  else "the answer was cut off; the file is too long for this model")
