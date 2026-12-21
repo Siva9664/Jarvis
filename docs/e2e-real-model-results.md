@@ -57,45 +57,62 @@ Both `two_files` runs stopped the same way. The first patch repaired `price.py`.
 
 ## Does thinking help? Three setups compared
 
-One run per project and setup, on 19 Dec 2026. All runs had the new choice of file (`a9e0169`), a limit of 4,096 tokens
-per answer, and the charger plugged in.
+One run per project and setup, all with the new choice of file.
 
 - **(a) Thinking:** `qwen3:4b` as in the six runs above.
 - **(b) Started answer:** the same model gets an empty, finished thought and an already opened code block, so it goes
   straight to the code. The empty thought alone is not enough: the model then reasons in its answer instead. A second
   try for the same file thinks as in (a).
-- **(c) Instruct model:** Qwen3-4B-Instruct-2507, which does not think. **Not measured yet, the download was unfinished.**
+- **(c) Instruct model:** Qwen3-4B-Instruct-2507, which does not think. File `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` from
+  `unsloth/Qwen3-4B-Instruct-2507-GGUF` on Hugging Face (checksum verified), because the download from Ollama's own
+  library kept stalling. It is another build than `qwen3:4b-instruct-2507-q4_K_M` there, and uses the prompt template
+  inside the file.
 
-| Project | (a) thinking | (b) started answer |
-|---|---|---|
-| one_wrong_operator | fixed, 1 attempt, 162 s, 1,277 tokens | fixed, 1 attempt, 10 s, 25 tokens |
-| crash_on_empty_input | fixed, 2 attempts, 1,248 s, 7,129 tokens | fixed, 1 attempt, 16 s, 70 tokens |
-| two_files | **failed**, 3 attempts, 1,560 s, 9,615 tokens | **failed**, 3 attempts, 1,480 s, 8,243 tokens |
-| Fixed | 2 of 3 | 2 of 3 |
+| Project | (a) thinking | (b) started answer | (c) instruct |
+|---|---|---|---|
+| one_wrong_operator | fixed, 1 attempt, 162 s, 1,277 tokens | fixed, 1 attempt, 10 s, 25 tokens | fixed, 1 attempt, 15 s, 28 tokens |
+| crash_on_empty_input | fixed, 2 attempts, 1,248 s, 7,129 tokens | fixed, 1 attempt, 16 s, 70 tokens | fixed, 1 attempt, 22 s, 80 tokens |
+| two_files | **failed**, 3 attempts, 1,560 s, 9,615 tokens | **failed**, 3 attempts, 1,480 s, 8,243 tokens | **failed**, 3 attempts, 27 s, 64 tokens |
+| two_files, with the whole test message | no result, see below | fixed, 2 attempts, 60 s, 413 tokens | fixed, 2 attempts, 23 s, 44 tokens |
 
-Raw records: [(a)](e2e-traces/2026-12-19-3-compare-a-thinking.json),
-[(b)](e2e-traces/2026-12-19-3-compare-b-started-answer.json).
+The first three rows are version `a9e0169` with a limit of 4,096 tokens per answer. (a) and (b) ran on 19 Dec 2026 with
+the charger plugged in; (c) and the last row ran on 21 Dec on battery. Raw records:
+[(a)](e2e-traces/2026-12-19-3-compare-a-thinking.json), [(b)](e2e-traces/2026-12-19-3-compare-b-started-answer.json),
+[(c)](e2e-traces/2026-12-21-1-compare-c-instruct.json), last row [(b)](e2e-traces/2026-12-21-2-two-files-b.json) and
+[(c)](e2e-traces/2026-12-21-2-two-files-c.json).
 
-- **The patches of the two fixed projects are identical in (a) and (b).** The owner's folder was unchanged in all runs.
-- **Four answers ran into the 4,096 limit**, two in each setup. Each cost 12 to 13 minutes and gave nothing usable.
-- **(a) had less free memory** (1.8 GB against 7.2 GB at the start) and small tests ran beside it, so its times are
-  probably somewhat too long.
+- **All patches of fixed projects are correct.** The owner's folder was unchanged in all runs.
+- **Four answers ran into the 4,096 limit**, two in each of (a) and (b). Each cost 12 to 13 minutes and gave nothing
+  usable. (c) never came near it.
+- **(a) had less free memory** than (b) (1.8 GB against 7.2 GB at the start) and small tests ran beside it, so its times
+  are probably somewhat too long.
 
-### Why both setups failed two_files
+### Why all setups failed two_files at first
 
-Mostly a fault in JARVIS. pytest shortens long lines to 80 columns, so the model was told
-`assert 'blue_shoes' == 'blue...` and never saw the expected `'blue-shoes'`. Neither setup repaired `slug.py`; both
-repaired `price.py`. Commands now run with 200 columns, and a test checks that the whole expected value arrives.
-**two_files has not been run again with a real model since this fix.**
+A fault in JARVIS. pytest shortens long lines to 80 columns, so the model was told
+`assert 'blue_shoes' == 'blue...` and never saw the expected `'blue-shoes'`. Commands now run with 200 columns, and a test
+checks that the whole expected value arrives. With that, (b) and (c) fixed both files.
+
+**(a) has no result with the whole message.** Its run with 8,192 tokens was cut off twice, by a shutdown and by the end of
+a session, and was not started again on battery.
+
+An earlier run of (b) with the whole message is not counted: the test script had put the opening code marker in twice, so
+correct answers could not be read. The script is repaired.
 
 ### What JARVIS does now
 
-- **Thinking stays the default for patches** until (c) is measured.
-- **One suspected Python file:** the first try uses (b) with a short limit, so a runaway answer cannot cost minutes.
-  The next try thinks.
-- **Several suspected files:** thinking from the start.
-- **A thinking model may write 8,192 tokens for a patch**; other models keep 4,096. A run of two_files with this limit
-  was started, but the computer was switched off after 6 minutes, so there is no result.
+- **The instruct model writes the first patch** when one is installed that is as large as the best other model. (b) and
+  (c) fixed the same projects; (c) is preferred because starting the answer for the model is fragile: in both runs of (b)
+  with the whole message, the model still reasoned or repeated itself after the code.
+- **The thinking model writes the second try for a file**, with up to 8,192 tokens. This retry has only been tested with
+  stand-in models so far.
+- **Never both in memory.** The first model is unloaded after its answer when another one would take the retry. Loading
+  both took all 15.6 GB of the test computer, and Linux ended other programs. Ollama did not prevent it.
+- **Realistic memory check.** A 4B model needs about 5.1 GB for a patch because of the long context; JARVIS counted 3.3 GB.
+- **Without an instruct model** it works as before: one quick try with (b) when a single Python file is suspected, then
+  thinking.
+
+To install it: `ollama pull qwen3:4b-instruct-2507-q4_K_M` (2.5 GB). JARVIS recognises it by "instruct" in the name.
 
 ## Runs that are not in the 67%
 

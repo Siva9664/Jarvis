@@ -170,7 +170,8 @@ def test_thinking_only_models_get_think_true_so_answers_stay_clean(monkeypatch):
         "hybrid": {"capabilities": ["completion", "thinking"],
                    "template": "{{ if and $.IsThinkSet (not $.Think) -}} /no_think {{ end }}"},
         "plain": {"capabilities": ["completion"], "template": ""},
-        "from-file": {"capabilities": ["completion", "thinking"], "template": "{{ range .Messages }}{{ .Content }}{{ end }}"},
+        "from-file": {"capabilities": ["completion", "thinking"], "template": "{%- if '</think>' in content %}",
+                      "model_info": {"general.finetune": "Instruct"}},
     }
 
     class Resp:
