@@ -83,8 +83,12 @@ class OllamaBackend(InferenceBackend):
         if model not in self._abilities:
             try:
                 info = requests.post(f"{self.base_url}/api/show", json={"model": model}, timeout=5).json()
-                can = "thinking" in (info.get("capabilities") or [])
-                self._abilities[model] = {"can": can, "only": can and "not $.Think" not in (info.get("template") or "")}
+                template = info.get("template") or ""
+                # Ollama also says "thinking" for models made from a file whose template has no such part. A bare
+                # template says nothing: then the one inside the file is used.
+                can = "thinking" in (info.get("capabilities") or []) and (
+                    "think" in template.lower() or ".Messages" not in template)
+                self._abilities[model] = {"can": can, "only": can and "not $.Think" not in template}
             except (requests.RequestException, ValueError):
                 return {}  # do not cache, try again next time
         return self._abilities[model]

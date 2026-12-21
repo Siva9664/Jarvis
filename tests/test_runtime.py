@@ -170,6 +170,7 @@ def test_thinking_only_models_get_think_true_so_answers_stay_clean(monkeypatch):
         "hybrid": {"capabilities": ["completion", "thinking"],
                    "template": "{{ if and $.IsThinkSet (not $.Think) -}} /no_think {{ end }}"},
         "plain": {"capabilities": ["completion"], "template": ""},
+        "from-file": {"capabilities": ["completion", "thinking"], "template": "{{ range .Messages }}{{ .Content }}{{ end }}"},
     }
 
     class Resp:
@@ -184,6 +185,7 @@ def test_thinking_only_models_get_think_true_so_answers_stay_clean(monkeypatch):
     assert b._payload([], "thinker", None, None, True)["think"] is True
     assert b._payload([], "hybrid", None, None, True)["think"] is False
     assert b._payload([], "plain", None, None, True)["think"] is False
+    assert b._payload([], "from-file", None, None, True)["think"] is False and not b.thinking_only("from-file")
 
     def asked(model, think):
         return b._payload([{"role": "user", "content": "x"}], model, None, {"think": think, "num_ctx": 9}, True)
@@ -216,6 +218,16 @@ def test_answer_length_depends_on_whether_the_model_thinks(monkeypatch):
 
     monkeypatch.setattr(b, "_iter_chunks", lambda payload, cancel: iter([{"message": {"content": "x = 1\n```"}, "done": True}]))
     assert b.chat([{"role": "user", "content": "x"}], "thinker", options=both).content == "```python\nx = 1\n```"
+
+
+def test_a_model_is_released_after_its_answer_only_when_asked():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, ollama = runtime(tmp, hw(), ["qwen3:4b"], script=[ChatResult("a"), ChatResult("b")])
+        gone = []
+        ollama.unload = gone.append
+        assert rt.generate([{"role": "user", "content": "x"}], "ollama:qwen3:4b") == "a" and gone == []
+        assert rt.generate([{"role": "user", "content": "x"}], "ollama:qwen3:4b", release=1) == "b"
+        assert gone == ["qwen3:4b"] and "release" not in ollama.calls[-1].get("options", {})
 
 
 def test_llama_server_gets_the_thinking_setting_of_a_request(monkeypatch):

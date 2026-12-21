@@ -309,9 +309,9 @@ class PlanRunner:
         return dict(result, success=bool(done.get("success")), task_id=done.get("task_id") or task_id)
 
     async def _model(self, run: Run, kind: str, offers: List[Offer], project_device: Optional[str] = None,
-                     secret: bool = False) -> ModelChoice:
+                     secret: bool = False, retry: bool = False) -> ModelChoice:
         choice = choose_model(kind, await self.world.model_options(offers), project_device=project_device,
-                              secret=secret)
+                              secret=secret, retry=retry)
         run.models.append({"step": kind, **choice.to_dict()})
         self.world.log("model", run.id, run.models[-1])
         return choice
@@ -592,12 +592,14 @@ class PlanRunner:
 
             offers = await self.world.offers()  # batteries and memory change while we work
             secret = contains_secret(code) or contains_secret(str(failure.get("summary")))
-            model = await self._model(run, "propose_patch", offers, device, secret)
+            model = await self._model(run, "propose_patch", offers, device, secret, retry=path in feedback)
             if model.option is None:
                 why = model.reason
                 self._note(run, "propose_patch", "failed", why, attempt=attempt)
                 break
             limits = {"thinking_tokens": need.thinking_tokens} if need.thinking_tokens else {}
+            if model.release:
+                limits["release"] = 1
             if len(sources) == 1 and not feedback and path.endswith(".py"):
                 # One suspect: try once without long thoughts, with room for little more than the file itself.
                 limits["quick_tokens"] = min(4096, max(512, len(code) * 2 // 3))
