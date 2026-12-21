@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 from pydantic import BaseModel
 
 from agent.jarvis_agent.coding.process import run_command
+from agent.jarvis_agent.coding.sandbox import Rules, prepare
 
 
 class ExecutionResult(BaseModel):
@@ -22,9 +23,11 @@ class ExecutionResult(BaseModel):
     stderr: str
     success: bool
     error_summary: Optional[str] = None
+    isolation: Optional[Dict[str, Any]] = None
 
 class ProjectRunner:
-    def __init__(self, project_path: str):
+    def __init__(self, project_path: str, rules: Rules = Rules()):  # noqa: B008 - frozen
+        self.rules = rules
         self.project_path = Path(project_path).expanduser().resolve()
 
     def detect_project_type(self) -> Dict[str, Any]:
@@ -123,7 +126,8 @@ class ProjectRunner:
                 )
 
         try:
-            exit_code, stdout, stderr = run_command(command, str(self.project_path), timeout, stop)
+            box = prepare(command, self.project_path, rules=self.rules, timeout=timeout)
+            exit_code, stdout, stderr = run_command(*box.how(timeout, stop))
             success = exit_code == 0
 
             error_summary = None
@@ -137,6 +141,7 @@ class ProjectRunner:
                 stderr=stderr,
                 success=success,
                 error_summary=error_summary,
+                isolation=box.about,
             )
         except subprocess.TimeoutExpired:
             return ExecutionResult(

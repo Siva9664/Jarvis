@@ -27,7 +27,7 @@ MAX_COMMAND = 200
 _NOT_APPS = {"bash", "sh", "zsh", "fish", "dash", "tmux", "screen", "ssh", "git", "code", "code-oss", "codium", "cursor",
              "electron", "vim", "nvim", "emacs", "nano", "less", "pycharm", "idea", "java-language-server", "pylsp",
              "pyright-langserver", "tsserver", "gopls", "rust-analyzer", "dolphin", "nautilus", "konsole", "kitty",
-             "alacritty", "gnome-terminal-server"}
+             "alacritty", "gnome-terminal-server", "bwrap", "systemd-run"}
 _FRONTEND = re.compile(r"\b(?:vite|next|react-scripts|webpack|ng|nuxt|astro|parcel)\b", re.I)
 _BACKEND = re.compile(r"\b(?:uvicorn|gunicorn|hypercorn|flask|fastapi|runserver|celery|nodemon|express|rails|puma)\b", re.I)
 PARTS = {"backend": {"backend", "server", "api"}, "frontend": {"frontend", "client", "web", "ui", "dashboard"}}
@@ -68,6 +68,11 @@ def app_status(roots: Iterable[Path], others: Iterable[Path] = (), started: Iter
     """`roots`: the project, then the copies of it on fix branches. `others`: projects inside it that count as their
     own. `started`: process ids JARVIS started."""
     roots, others, started = [Path(r).resolve() for r in roots], [Path(o).resolve() for o in others], set(started)
+    for pid in list(started):  # what JARVIS started is a sandbox with the application inside
+        try:
+            started |= {child.pid for child in psutil.Process(pid).children(recursive=True)}
+        except psutil.Error:
+            continue
     run = {root: ProjectRunner(str(root)).command_for("run") for root in roots}
     found: Dict[int, Dict[str, Any]] = {}
     for proc in psutil.process_iter(["pid", "ppid", "name"]):
@@ -101,7 +106,10 @@ def app_status(roots: Iterable[Path], others: Iterable[Path] = (), started: Iter
         if not ports and not any(p["own"] for p in family):
             continue
         head = found[top]
-        shown = next((p for p in family if p["own"]), head) if head["tool"] else head
+        shown = head
+        if head["tool"]:  # a shell or the sandbox: name what runs in it
+            family.sort(key=lambda p: (not p["own"], p["tool"], p["since"]))
+            shown = family[0] if family[0]["own"] else head
         command = scrub_secrets(" ".join(shown["line"]))[:MAX_COMMAND]
         apps.append({"pid": top, "command": command, "ports": ports, "folder": head["folder"],
                      "uptime_seconds": max(0, round(time.time() - head["since"])), "fix_branch": head["fix_branch"],

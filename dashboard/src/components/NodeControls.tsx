@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { nodeApi, type Peer, type RunApproval } from '../services/node'
+import { nodeApi, type Peer, type ProjectRules, type RunApproval } from '../services/node'
 
 const field = 'w-full rounded border border-gray-700 bg-gray-900 px-3 py-2 text-sm'
 const action = 'rounded bg-blue-600 px-3 py-2 text-sm font-medium disabled:opacity-50'
@@ -92,8 +92,71 @@ export function LocalProjects() {
           </form>}
         </div>
       ))}
+      {projects && !!Object.keys(projects).length && <ProjectIsolation key={Object.keys(projects).join()} pinSet={!!policy?.pin_set} />}
       {policy && !policy.pin_set && <p className="text-xs text-gray-400">To enable trusted tests, set an owner PIN and refresh this list.</p>}
     </section>
+  )
+}
+
+/** How project commands are kept apart from the rest of this device, and what the owner allows each project. */
+function ProjectIsolation({ pinSet }: { pinSet: boolean }) {
+  const [state, setState] = useState<Awaited<ReturnType<typeof nodeApi.projectRules>> | null>(null)
+  const [editing, setEditing] = useState('')
+  const [rules, setRules] = useState<ProjectRules>({ network_in_tests: false, memory_mb: null })
+  const [pin, setPin] = useState('')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+
+  const load = useCallback(() => nodeApi.projectRules().then(setState, e => setError((e as Error).message)), [])
+  useEffect(() => { void load() }, [load])
+
+  async function save() {
+    setPending(true)
+    setError('')
+    try {
+      await nodeApi.setProjectRules(editing, rules, pin)
+      setEditing('')
+      await load()
+    } catch (e) { setError((e as Error).message) }
+    finally { setPin(''); setPending(false) }
+  }
+
+  if (!state) return error ? <p role="alert" className="text-amber-400">{error}</p> : null
+  return (
+    <div className="space-y-2 border-t border-gray-700 pt-3">
+      <h3 className="font-semibold">Isolation of project commands</h3>
+      {state.isolated
+        ? <p className="text-gray-400">Tests and apps can change only their own project folder and cannot see your other files.</p>
+        : <p role="alert" className="text-amber-400">Project commands run without isolation on this device: {state.why_not}.
+            They could read and change your other files.</p>}
+      {Object.entries(state.projects).map(([name, now]) => (
+        <div key={name} className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{name}: network in tests {now.network_in_tests ? 'allowed' : 'off'}, memory {now.memory_mb ? `${now.memory_mb} MB` : 'automatic'}</span>
+            <button className={secondary} disabled={pending || !pinSet}
+              onClick={() => { setEditing(name); setRules(now); setPin(''); setError('') }}>Change</button>
+          </div>
+          {editing === name && <form className="space-y-2 rounded border border-amber-700 p-3"
+            onSubmit={e => { e.preventDefault(); void save() }}>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={rules.network_in_tests} disabled={pending}
+                onChange={e => setRules({ ...rules, network_in_tests: e.target.checked })} />
+              Tests of this project may use the network
+            </label>
+            <input aria-label="Memory limit in MB" className={field} type="number" min={128} placeholder="Memory limit in MB (empty: automatic)"
+              value={rules.memory_mb ?? ''} disabled={pending}
+              onChange={e => setRules({ ...rules, memory_mb: e.target.value ? Number(e.target.value) : null })} />
+            <input aria-label="Owner PIN for project rules" className={field} type="password" autoComplete="off" placeholder="Owner PIN"
+              value={pin} onChange={e => setPin(e.target.value)} disabled={pending} />
+            <div className="flex gap-2">
+              <button className={action} disabled={pending || !pin}>Save</button>
+              <button type="button" className={secondary} disabled={pending} onClick={() => { setPin(''); setEditing('') }}>Cancel</button>
+            </div>
+          </form>}
+        </div>
+      ))}
+      {error && <p role="alert" className="text-amber-400">{error}</p>}
+    </div>
   )
 }
 

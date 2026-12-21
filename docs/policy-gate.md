@@ -78,6 +78,32 @@ jarvis-node resume-all
 `stop-all` prints what each device confirmed. Offline devices stop when they reconnect. Control API, on the device
 itself: `POST /pin`, `POST /policy/projects`, `GET /policy`, `GET /audit`.
 
+## Project commands
+
+Tests, starting an app and the fixer's own runs go through `agent/jarvis_agent/coding/sandbox.py`. Approving a project
+therefore does not give its code the rest of the computer.
+
+| | With bubblewrap (Linux) | Without it |
+|---|---|---|
+| Can change | the project folder; not its `.git` | everything you can change |
+| Can see | the system and language tools; not the rest of your home folder | everything you can see |
+| Network in tests | off, unless allowed for the project | on |
+| Network for a started app | on, it has to be reachable | on |
+| Credentials in the environment | removed | removed |
+| Memory | half of the device's, 1 to 8 GB, unless set for the project | the same, if systemd is there; else per process |
+| CPU time of tests | the time limit × the number of cores, per process | the same |
+
+Install it with `sudo pacman -S bubblewrap` or `sudo apt install bubblewrap`. Ubuntu 24.04 and later also need an AppArmor
+profile that lets `bwrap` create user namespaces. When it is missing or forbidden, commands still run, and the live
+output and the reply carry a warning.
+
+The owner changes the network and memory rules of a project on the node page, with the PIN. They are kept in
+`project_rules.json` in the node's data folder, and every change or refused attempt is in the audit log.
+
+Not covered: `run_shell_command` is not isolated; it always needs your approval. Started apps can use the network, so an
+app can reach other services on this computer and in your network. Tests that need the network or Docker fail until the
+network is allowed (Docker stays unavailable).
+
 ## Limits
 
 - Pattern rules cannot recognise every harmful command. An unrecognised one is still CONFIRM with the full command

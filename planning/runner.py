@@ -147,6 +147,13 @@ def judge_tests(result: Dict[str, Any]) -> Tuple[bool, str]:
     return True, f"{counts[-1]} passed, exit code 0" if counts else "exit code 0"
 
 
+def _warning(result: Dict[str, Any]) -> Dict[str, str]:
+    """Said by the device when it could not run a command in isolation."""
+    isolation = result.get("isolation")
+    text = isolation.get("warning") if isinstance(isolation, dict) else None
+    return {"warning": str(text)[:500]} if text else {}
+
+
 class PlanRunner:
     def __init__(self, world: World, router: IntentRouter,
                  on_change: Optional[Callable[[Run], None]] = None):
@@ -270,6 +277,9 @@ class PlanRunner:
             record.update(status="failed", reply=str(stop))
         except Exception as exc:  # noqa: BLE001 - the other parts still get their turn
             record.update(status="failed", reply=f"Something went wrong: {exc}")
+        warnings = dict.fromkeys(s["warning"] for s in run.steps[steps:] if s.get("warning"))
+        if warnings:
+            record["reply"] += "".join(f"\nWarning: {w}" for w in warnings)
         record["device_id"] = next((s["device"] for s in reversed(run.steps[steps:]) if s.get("device")), None)
         self.on_change(run)
 
@@ -505,7 +515,7 @@ class PlanRunner:
                     where: Optional[Dict[str, Any]] = None, **extra: Any):
         res = await self._tool(run, step, device, intent, {**step.arguments, **(where or {})})
         passed, evidence = judge_tests(res)
-        self._note(run, step.name, "done" if passed else "failed", evidence, device=device, **extra)
+        self._note(run, step.name, "done" if passed else "failed", evidence, device=device, **extra, **_warning(res))
         return passed, evidence, res
 
     async def _run_app(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
@@ -522,10 +532,11 @@ class PlanRunner:
         command = res.get("command")
         if res.get("running"):
             run.app_task = res["task_id"]
-            self._note(run, step.name, "done", f"running as process {res.get('pid')}", device=device)
+            self._note(run, step.name, "done", f"running as process {res.get('pid')}", device=device,
+                       **_warning(res))
             return f"{intent.project} is running (`{command}`, process {res.get('pid')}). {reason}"
         self._note(run, step.name, "done" if res["success"] else "failed", f"exit code {res.get('exit_code')}",
-                   device=device)
+                   device=device, **_warning(res))
         output = (res.get("stdout") if res["success"] else res.get("stderr") or res.get("stdout")) or ""
         tail = f"\n{output.strip()[-1200:]}" if output.strip() else ""
         if not res["success"]:
