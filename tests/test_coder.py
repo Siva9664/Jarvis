@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -95,3 +96,13 @@ class TestCodingEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_the_model_is_told_the_whole_expected_value(tmp_path, monkeypatch):
+    """Cut to 80 columns this read: assert 'blue_shoes' == 'blue..."""
+    monkeypatch.setenv("COLUMNS", "80")
+    (tmp_path / "slug.py").write_text("def slug(title):\n    return title.lower().replace(' ', '_')\n")
+    (tmp_path / "test_shop.py").write_text(
+        "from slug import slug\n\n\ndef test_slug():\n    assert slug('Blue Shoes') == 'blue-shoes'\n")
+    result = ProjectRunner(str(tmp_path)).run(f"{sys.executable} -m pytest")
+    assert "'blue_shoes' == 'blue-shoes'" in result.error_summary

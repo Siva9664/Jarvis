@@ -53,7 +53,49 @@ Both `two_files` runs stopped the same way. The first patch repaired `price.py`.
 1. **JARVIS refused its own loaded model.** It counted the memory the model was already using as missing: "needs about
    3300 MB, 2582 MB free". Fixed in PR #11.
 2. **It would have patched the wrong file again.** The second attempt picked `price.py`, the first imported file, although
-   only the `slug.py` test still failed. The fix comes with the choice of file in the next pull request.
+   only the `slug.py` test still failed. Fixed in PR #17.
+
+## Does thinking help? Three setups compared
+
+One run per project and setup, on 19 Dec 2026. All runs had the new choice of file (`a9e0169`), a limit of 4,096 tokens
+per answer, and the charger plugged in.
+
+- **(a) Thinking:** `qwen3:4b` as in the six runs above.
+- **(b) Started answer:** the same model gets an empty, finished thought and an already opened code block, so it goes
+  straight to the code. The empty thought alone is not enough: the model then reasons in its answer instead. A second
+  try for the same file thinks as in (a).
+- **(c) Instruct model:** Qwen3-4B-Instruct-2507, which does not think. **Not measured yet, the download was unfinished.**
+
+| Project | (a) thinking | (b) started answer |
+|---|---|---|
+| one_wrong_operator | fixed, 1 attempt, 162 s, 1,277 tokens | fixed, 1 attempt, 10 s, 25 tokens |
+| crash_on_empty_input | fixed, 2 attempts, 1,248 s, 7,129 tokens | fixed, 1 attempt, 16 s, 70 tokens |
+| two_files | **failed**, 3 attempts, 1,560 s, 9,615 tokens | **failed**, 3 attempts, 1,480 s, 8,243 tokens |
+| Fixed | 2 of 3 | 2 of 3 |
+
+Raw records: [(a)](e2e-traces/2026-12-19-3-compare-a-thinking.json),
+[(b)](e2e-traces/2026-12-19-3-compare-b-started-answer.json).
+
+- **The patches of the two fixed projects are identical in (a) and (b).** The owner's folder was unchanged in all runs.
+- **Four answers ran into the 4,096 limit**, two in each setup. Each cost 12 to 13 minutes and gave nothing usable.
+- **(a) had less free memory** (1.8 GB against 7.2 GB at the start) and small tests ran beside it, so its times are
+  probably somewhat too long.
+
+### Why both setups failed two_files
+
+Mostly a fault in JARVIS. pytest shortens long lines to 80 columns, so the model was told
+`assert 'blue_shoes' == 'blue...` and never saw the expected `'blue-shoes'`. Neither setup repaired `slug.py`; both
+repaired `price.py`. Commands now run with 200 columns, and a test checks that the whole expected value arrives.
+**two_files has not been run again with a real model since this fix.**
+
+### What JARVIS does now
+
+- **Thinking stays the default for patches** until (c) is measured.
+- **One suspected Python file:** the first try uses (b) with a short limit, so a runaway answer cannot cost minutes.
+  The next try thinks.
+- **Several suspected files:** thinking from the start.
+- **A thinking model may write 8,192 tokens for a patch**; other models keep 4,096. A run of two_files with this limit
+  was started, but the computer was switched off after 6 minutes, so there is no result.
 
 ## Runs that are not in the 67%
 

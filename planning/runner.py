@@ -67,7 +67,7 @@ class World(Protocol):
                      task_type: str) -> Dict[str, Any]: ...
     async def model_options(self, offers: List[Offer]) -> List[ModelOption]: ...
     async def generate(self, option: ModelOption, messages: List[Dict[str, str]],
-                       think: Optional[bool] = None) -> str: ...
+                       think: Optional[bool] = None, **limits: int) -> str: ...
     async def converse(self, option: ModelOption, text: str) -> str: ...
     async def remember(self, text: str) -> str: ...
     async def recall(self, query: str) -> List[str]: ...
@@ -671,12 +671,16 @@ class PlanRunner:
                 why = model.reason
                 self._note(run, "propose_patch", "failed", why, attempt=attempt)
                 break
+            limits = {"thinking_tokens": need.thinking_tokens} if need.thinking_tokens else {}
+            if len(sources) == 1 and not feedback and path.endswith(".py"):
+                # One suspect: try once without long thoughts, with room for little more than the file itself.
+                limits["quick_tokens"] = min(4096, max(512, len(code) * 2 // 3))
             try:
                 text = await self.world.generate(model.option, [
                     {"role": "system", "content": PATCH_SYSTEM},
                     {"role": "user", "content": patch_prompt(path, code, str(failure.get("summary") or evidence),
                                                              feedback.get(path))}],
-                    think=need.think_on_retry if path in feedback else need.think)
+                    think=need.think_on_retry if path in feedback else need.think, **limits)
                 new = extract_code(text)
                 if "\r\n" in code:
                     new = new.replace("\r\n", "\n").replace("\n", "\r\n")

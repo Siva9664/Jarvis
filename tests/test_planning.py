@@ -396,7 +396,8 @@ class FakeWorld:
     async def model_options(self, offers):
         return [option("me", m) for m in self.models]
 
-    async def generate(self, opt, messages, think=None):
+    async def generate(self, opt, messages, think=None, **limits):
+        self.limits = [*getattr(self, "limits", []), limits]
         self.asked = [*getattr(self, "asked", []), (messages[-1]["content"], think)]
         return f"```python\n{self.answers.pop(0)}```"
 
@@ -568,6 +569,13 @@ def test_a_patched_file_whose_tests_pass_now_is_not_chosen_again():
     assert done.state == "done" and world.done == ("price.py", "slug.py"), done.reply
     assert "earlier correction" not in world.asked[1][0]  # that was about the other file
     assert world.asked[0][1] == world.asked[1][1] == NEEDS["propose_patch"].think
+    assert world.limits == [{"thinking_tokens": 8192}] * 2  # two suspects: no quick try
+
+
+def test_the_first_try_is_quick_only_when_one_file_is_suspected():
+    world = FakeWorld(answers=["def add(a, b):\n    return 0\n", FIXED])
+    ask(world, "fix the failing tests in app-a")
+    assert world.limits == [{"thinking_tokens": 8192, "quick_tokens": 512}, {"thinking_tokens": 8192}]
 
 
 def test_a_second_try_for_the_same_file_may_think():

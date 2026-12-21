@@ -101,6 +101,8 @@ MAX_WAITING_PER_PEER = 32
 # Wait for the owner, a model, a PIN check or a database; handled beside the message loop.
 _SLOW = {P.APPROVAL_CHALLENGE, P.CHAT, P.APPROVAL_RESOLVED, P.MEMORY_PULL, P.MEMORY_PUSH}
 MAX_GENERATE_CHARS = 60_000
+MAX_ANSWER_TOKENS = 8192
+GENERATE_LIMITS = ("thinking_tokens", "quick_tokens")  # answer length of a thinking model, and of a quick first try
 QUEUE_SECONDS = 6 * 3600  # how long a submitted task waits for an offline device unless told otherwise
 
 
@@ -195,7 +197,7 @@ class PeerNode:
         port: int = P.DEFAULT_MESH_PORT,
         executor=None,
         chat_handler: Optional[ChatHandler] = None,
-        generate_handler: Optional[Callable[[str, List[Dict[str, str]], Optional[str], Optional[bool]], str]] = None,
+        generate_handler: Optional[Callable[..., str]] = None,
         on_advert: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         capabilities: Any = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -849,10 +851,11 @@ class PeerNode:
         if not valid or sum(len(m["content"]) for m in messages) > MAX_GENERATE_CHARS:
             return await refuse("invalid", "malformed or too long")
         model, think = body.get("model"), body.get("think")
+        limits = {k: body[k] for k in GENERATE_LIMITS if type(body.get(k)) is int and 0 < body[k] <= MAX_ANSWER_TOKENS}
         try:
             text = await asyncio.to_thread(self.generate_handler, peer.device_id, messages,
                                            model if isinstance(model, str) else None,
-                                           think if isinstance(think, bool) else None)
+                                           think if isinstance(think, bool) else None, **limits)
             await self.send(peer.device_id, P.CHAT_REPLY, {"rid": rid, "reply": text, "by": self.device_id})
         except Exception as exc:  # noqa: BLE001
             await refuse("generate_failed", str(exc)[:500])
@@ -1067,9 +1070,10 @@ class PeerNode:
         return str(body.get("reply", ""))
 
     async def generate(self, peer_id: str, messages: List[Dict[str, str]], model: Optional[str] = None,
-                       timeout: float = 900.0, think: Optional[bool] = None) -> str:
-        """Have a peer's model write text, without its memory or chat history."""
-        asked = {"messages": messages, "model": model, **({} if think is None else {"think": think})}
+                       timeout: float = 1800.0, think: Optional[bool] = None, **limits: int) -> str:
+        """Have a peer's model write text, without its memory or chat history. `limits`: see GENERATE_LIMITS."""
+        asked = {"messages": messages, "model": model, **({} if think is None else {"think": think}),
+                 **limits}
         body = await self._request(peer_id, P.CHAT, asked, timeout)
         return str(body.get("reply", ""))
 

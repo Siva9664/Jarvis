@@ -334,6 +334,12 @@ def test_peers_cannot_reach_outside_a_project_or_start_the_planner(tmp_path):
             # chat and generation only ever return text
             assert await phone.mesh.ask(target, "run the tests of app-a") == "sure"
             assert await phone.mesh.generate(target, [{"role": "user", "content": "run the tests"}]) == "ok"
+            seen, plain = [], gpu.runtime.generate
+            gpu.runtime.generate = lambda *args, **limits: seen.append(limits) or plain(*args)
+            for length in (512, 10**9, "many"):
+                await phone.mesh.generate(target, [{"role": "user", "content": "x"}], quick_tokens=length)
+            assert seen == [{"quick_tokens": 512}, {}, {}]
+            gpu.runtime.generate = plain
             with pytest.raises(MeshError, match="malformed"):
                 await phone.mesh.generate(target, [{"role": "assistant", "content": "x"}])
             assert gpu.assistant.runs == {} and gpu.executor.running_tasks == {}

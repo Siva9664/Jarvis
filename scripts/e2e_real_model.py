@@ -83,6 +83,7 @@ class Recorder(OllamaBackend):
         started = self.start_code and (options or {}).get("think") is None
         call["answer_started"] = started
         if started:
+            options = {k: v for k, v in options.items() if k != "quick_tokens"}
             messages = [*messages, {"role": "assistant", "thinking": "\n\n", "content": CODE_START}]
         try:
             result = ChatResult("```python\ndef add(a, b):\n    return a + b\n\n\ndef double(a):\n    return a * 2\n```",
