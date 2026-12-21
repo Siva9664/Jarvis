@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { Dictate, Speak, Unlock } from '../components/DesktopTools'
 import { TaskHistory } from '../components/TaskHistory'
 import { LocalProjects, PeerPermissions, RunDecisions } from '../components/NodeControls'
-import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, Memory, MemoryConflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
+import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, ControlEntry, Memory, MemoryConflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -50,6 +50,7 @@ function Workspace({ lock }: { lock: () => void }) {
   const [memory, setMemory] = useState({ fact: '', share: false, query: '', hits: [] as { id: string; content: string }[] })
   const [busy, setBusy] = useState(false)
   const [tasks, setTasks] = useState<QueuedTask[]>([])
+  const [decisions, setDecisions] = useState<ControlEntry[]>([])
   const [pins, setPins] = useState<Record<string, string>>({})
   const [newPin, setNewPin] = useState({ current: '', pin: '' })
   const [pinSet, setPinSet] = useState(true)
@@ -58,8 +59,8 @@ function Workspace({ lock }: { lock: () => void }) {
   const refresh = useCallback(async () => {
     if (!nodeToken.get()) return
     try {
-      const [s, p, a, l, t] = await Promise.all([nodeApi.status(), nodeApi.peers(), nodeApi.approvals(), nodeApi.learning(), nodeApi.tasks()])
-      setStatus(s); setPeers(p); setApprovals(a); setCandidates(l.pending); setTasks(t); setConnection('')
+      const [s, p, a, l, t, d] = await Promise.all([nodeApi.status(), nodeApi.peers(), nodeApi.approvals(), nodeApi.learning(), nodeApi.tasks(), nodeApi.control()])
+      setStatus(s); setPeers(p); setApprovals(a); setCandidates(l.pending); setTasks(t); setDecisions(d); setConnection('')
     } catch (e) {
       setConnection(e instanceof NodeError && e.status === 401 ? 'Wrong control token' : `Node unreachable: ${(e as Error).message}`)
     }
@@ -169,6 +170,17 @@ function Workspace({ lock }: { lock: () => void }) {
                   onClick={() => run(async () => { const pin = pins[a.approval_id]; setPins({}); await nodeApi.decide(a.approval_id, true, pin) })}>Approve</button>
                 <button className={`${btn} bg-gray-700`} onClick={() => run(() => nodeApi.decide(a.approval_id, false))}>Decline</button>
               </div>
+            </div>
+          ))}
+        </Section>}
+
+        {(pane === 'Safety' || decisions.some(d => d.status === 'unconfirmed')) && <Section title="Decisions sent to other devices">
+          {decisions.length === 0 && <p className="text-sm text-gray-500">None.</p>}
+          {decisions.filter(d => pane === 'Safety' || d.status === 'unconfirmed').slice(0, 20).map(d => (
+            <div key={d.id} className="text-sm">
+              <b className={d.status === 'confirmed' ? 'text-emerald-400' : d.status === 'withdrawn' ? 'text-gray-400' : 'text-amber-400'}>{d.status}</b>
+              {' '}{d.what} on {d.device_name} <span className="text-xs text-gray-500">{new Date(d.created_at * 1000).toLocaleString()}</span>
+              {d.detail && <div className="text-xs text-gray-400">{d.detail}</div>}
             </div>
           ))}
         </Section>}

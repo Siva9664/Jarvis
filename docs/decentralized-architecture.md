@@ -55,6 +55,19 @@ as interrupted and is not repeated.
 
 An emergency stop cancels waiting tasks as well.
 
+Approval answers, cancellations and emergency stops are also stored (`mesh/control.py`, `control.db`) and sent again at
+every reconnect until the device confirms them. Until then the node page and `GET /control` show them as "unconfirmed",
+with the reason. Stops are sent before cancellations, and cancellations before approvals. An emergency stop withdraws
+approvals that were still waiting.
+
+- An approval answer is valid as long as the question, a cancellation or stop for 7 days. One that expires stays
+  "unconfirmed": nobody knows whether the device did it.
+- The receiving device remembers what it has done, so a repeated message has no second effect. It also refuses a
+  cancelled task that arrives after its cancellation.
+- A PIN is never stored. If this device restarts before such an answer arrives, the answer is withdrawn and has to be
+  given again.
+- A device with an older version of JARVIS obeys these messages but never confirms them, so they stay "unconfirmed".
+
 ## Moving from the previous version
 
 Links used a custom encrypted message format before. Devices paired with it must be paired once more, because their
@@ -64,7 +77,6 @@ certificates were never exchanged.
 
 - Tested with several nodes on one computer. Not yet tested between two physical machines, over Tailscale, or with
   multicast blocked by a router.
-- Approval answers and cancel messages for an offline device are kept in memory only.
 - The short gap between revoking a device and its next connection attempt is handled after the TLS handshake: the
   handshake succeeds until the listener restarts, then the connection is closed before any message is processed.
 - The `spake2` package is written in Python and does not run in constant time.

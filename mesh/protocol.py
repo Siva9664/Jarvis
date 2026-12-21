@@ -50,6 +50,10 @@ TASK_RESULT = "task.result"
 APPROVAL_CHALLENGE = "approval.challenge"
 APPROVAL_RESOLVED = "approval.resolved"
 
+# The owner's decisions. They carry a `control_id`, are kept until confirmed and may arrive more than once.
+CONTROL_TYPES = {ESTOP, TASK_CANCEL, APPROVAL_RESOLVED}
+CONTROL_ACK = "control.ack"  # {control_id, ok, detail, state}: what the device did with such a decision
+
 # Scopes a peer must hold to *send* each request type. Any of the listed
 # scopes is enough (ADMIN always is, via TrustedPeer.has_scope).
 REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
@@ -68,7 +72,7 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
 # Replies to requests *we* made: accepted from any trusted peer, but only
 # matched against our own outstanding requests, so they cannot trigger work.
 REPLY_TYPES = {PONG, CHAT_REPLY, CAPABILITIES, TASK_UPDATE, TASK_RESULT, TASK_STATE_REPLY, APPROVAL_CHALLENGE,
-               ERROR, MEMORY_CHANGES}
+               ERROR, MEMORY_CHANGES, CONTROL_ACK}
 MAX_SYNC_EVENTS = 500
 
 

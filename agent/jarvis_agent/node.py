@@ -775,6 +775,12 @@ def build_control_app(node: JarvisNode):
     async def cancel_task(task_id: str):
         return {"cancelled": await node.mesh.cancel_delegated(task_id)}
 
+    @app.get("/control")
+    def control():
+        """Approval answers, cancellations and emergency stops for other devices, and whether each device did it."""
+        names = {p.device_id: p.identity.name for p in node.trust.list(include_revoked=True)}
+        return [{**e, "device_name": names.get(e["device"], e["device"])} for e in node.mesh.control.entries()]
+
     @app.get("/projects")
     def projects():
         return {name: str(path) for name, path in node.projects().items()}
