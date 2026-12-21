@@ -41,7 +41,7 @@ from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
 from mesh import Discovery, MeshError, PeerNode, sign_approval
 from mesh import protocol as P
-from mesh.node import QUEUE_SECONDS
+from mesh.node import QUEUE_SECONDS, PeerUnavailable
 from security.audit import AuditLog
 from security.auto_approval import AutoApprovalRefused, refuse_if_configured
 from security.gate import PolicyGate
@@ -318,6 +318,8 @@ class JarvisNode:
                     break
                 try:
                     stats = await self.mesh.push_memory(peer_id, events)
+                except PeerUnavailable:
+                    raise
                 except (MeshError, asyncio.TimeoutError) as exc:
                     out["error"] = str(exc)  # e.g. it does not let us write its memory; what we got still counts
                     break
@@ -343,6 +345,8 @@ class JarvisNode:
                 await self.sync_memory(peer_id, pull=pull, push=push)
             except (MeshError, asyncio.TimeoutError) as exc:
                 logger.info("Memory not synced with %s: %s", peer_id, exc)  # again with the next connection
+                if isinstance(exc, PeerUnavailable) and self.mesh.is_connected(peer_id):
+                    self._sync_soon(peer_id)  # there is one already, by another way
             except Exception:  # noqa: BLE001
                 logger.exception("Memory sync with %s failed", peer_id)
 

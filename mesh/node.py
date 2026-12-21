@@ -231,6 +231,7 @@ class PeerNode:
         self.remote_capabilities: Dict[str, Dict[str, Any]] = {}
         self.delegated: Dict[str, DelegatedTask] = {}
         self.pending: Dict[str, asyncio.Future] = {}
+        self._syncing: Dict[str, set] = {}  # peer -> memory requests waiting for its answer
         self.apps: Dict[str, str] = {}  # task id -> device, for projects we started that keep running
         self.approval_handler: Optional[ApprovalHandler] = None
         self.estop_state: Dict[str, Any] = {"active": False, "id": None, "ts": 0.0, "by": None}
@@ -565,6 +566,10 @@ class PeerNode:
             pass
         finally:
             links.remove(link)
+            # The question or its answer may have been lost with this link. Asking again is harmless; waiting is not.
+            for fut in self._syncing.pop(link.peer_id, ()):
+                if not fut.done():
+                    fut.set_exception(PeerUnavailable("the connection was lost during the memory sync"))
             if not links:
                 self._connected_events.pop(link.peer_id, None)
                 if link.peer_id in self.remote_capabilities:
@@ -882,11 +887,14 @@ class PeerNode:
         rid = uuid.uuid4().hex
         fut = asyncio.get_running_loop().create_future()
         self.pending[rid] = fut
+        if msg_type in (P.MEMORY_PULL, P.MEMORY_PUSH):
+            self._syncing.setdefault(peer_id, set()).add(fut)
         try:
             await self.send(peer_id, msg_type, dict(body, rid=rid))
             return await asyncio.wait_for(fut, timeout)
         finally:
             self.pending.pop(rid, None)
+            self._syncing.get(peer_id, set()).discard(fut)
 
     async def pull_memory(self, peer_id: str, have: Dict[str, List[int]], timeout: float = 60.0) -> Dict[str, Any]:
         """{"events": what we lack, "more": whether there is more, "have": what the peer has}.

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -144,6 +145,40 @@ def test_hub_is_optional_and_an_unreachable_hub_never_degrades_the_node(tmp, mon
             await phone.mesh.emergency_stop(True)
             assert phone.hub.emergency_stopped  # e-stop applies to hub-dispatched work too
         finally:
+            await phone.stop()
+            await laptop.stop()
+    run(scenario())
+
+
+def test_a_sync_cut_off_by_a_lost_link_does_not_hold_up_the_next_one(tmp):
+    """The answer to a sync was lost with the link. Waiting for it blocked every later sync for a minute."""
+    async def scenario():
+        phone, laptop = await paired(tmp, ["status", "memory_read", "memory_write"], auto=True)
+        peer, there = laptop.identity.device_id, laptop.runtime.memory
+        try:
+            await asyncio.sleep(1)  # the sync after pairing is over
+            asked, lost, export = threading.Event(), threading.Event(), laptop.mesh.memory_export
+
+            def slow(*args):
+                asked.set()
+                lost.wait(10)
+                return export(*args)
+
+            laptop.mesh.memory_export = slow
+            waiting = asyncio.create_task(phone.sync_memory(peer))
+            await until(asked.is_set)
+            await phone.mesh.disconnect(peer, "test")
+            await laptop.mesh.disconnect(phone.identity.device_id, "test")
+            with pytest.raises(MeshError, match="connection"):
+                await asyncio.wait_for(waiting, 3)
+            laptop.mesh.memory_export = export
+            lost.set()
+            await until(lambda: not phone.mesh.is_connected(peer))
+            fact = phone.runtime.learning.learn("The plants need water on Sundays", share=True).memory_id
+            phone.mesh.dial(peer, f"127.0.0.1:{laptop.mesh.port}")
+            await until(lambda: there.get(fact))
+        finally:
+            lost.set()
             await phone.stop()
             await laptop.stop()
     run(scenario())
