@@ -210,6 +210,12 @@ def negated(text: str) -> bool:
     return _NEGATED.search(text) is not None
 
 
+def _by_system(text: str, vocabulary: Vocabulary) -> List[str]:
+    """Every device with the operating system the text speaks of: "my Ubuntu system"."""
+    return [d for d, system in vocabulary.systems.items() for word in _words(system).split()[:1]
+            if re.search(rf"\b{re.escape(word)}\s+(?:system|machine|computer|pc|laptop|box|server|device)\b", text, re.I)]
+
+
 def _find_device(text: str, vocabulary: Vocabulary) -> Optional[str]:
     names = {d: re.sub(r"\(.*?\)", "", n) for d, n in vocabulary.devices.items()}
     found = _find(text, names)
@@ -221,8 +227,7 @@ def _find_device(text: str, vocabulary: Vocabulary) -> Optional[str]:
             if len(fits) == 1:
                 return fits[0]
     if found is None:  # "my Ubuntu system"
-        fits = [d for d, system in vocabulary.systems.items() for word in _words(system).split()[:1]
-                if re.search(rf"\b{re.escape(word)}\s+(?:system|machine|computer|pc|laptop|box|server|device)\b", text, re.I)]
+        fits = _by_system(text, vocabulary)
         if len(fits) == 1:
             return fits[0]
     return found
@@ -297,8 +302,10 @@ class IntentRouter:
         said = _LINK.match(text)
         if not said or (said.group("runs") and not said.group("told")):  # "app-a is running on the laptop" may be a question
             return None
-        device = _find_device(f"on {said.group('where')}", vocabulary)
-        if device is None:
+        where = f"on {said.group('where')}"
+        device = _find_device(where, vocabulary)
+        several = _by_system(where, vocabulary) if device is None else []
+        if device is None and not several:
             return None
         intent = Intent(TaskType.LINK_PROJECT, text, device=device, content=service(said.group("what")))
         match = self._project(TaskType.APP_STATUS, said.group("what"), vocabulary)
@@ -308,6 +315,11 @@ class IntentRouter:
         if intent.project is None:
             return None
         intent.named = match.project is not None
+        if several:  # to save it as an ordinary note would look as if the link was made
+            names = sorted(vocabulary.devices.get(d, d) for d in several)
+            intent.question = (f"{', '.join(names[:-1])} and {names[-1]} both fit that. " if len(names) == 2 else
+                               f"{', '.join(names[:-1])} and {names[-1]} all fit that. ") + \
+                f"Please say it again with the name of the device, for example: “{intent.project} is on {names[0]}”."
         return intent
 
     def _fill(self, task_type: TaskType, text: str, vocabulary: Vocabulary, by: str,
