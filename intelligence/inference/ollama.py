@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import requests
 
@@ -23,6 +23,14 @@ DEFAULT_URL = "http://localhost:11434"
 
 NO_THOUGHT = {"role": "assistant", "content": "", "thinking": "\n\n"}
 CODE_START = "```python\n"
+
+
+def _billions(size: Any) -> Optional[float]:
+    """"4.0B" -> 4.0, "751.63M" -> 0.75"""
+    try:
+        return round(float(str(size)[:-1]) * {"B": 1, "M": 0.001, "K": 1e-6}[str(size)[-1]], 3)
+    except (ValueError, KeyError, IndexError):
+        return None
 
 
 class OllamaBackend(InferenceBackend):
@@ -56,6 +64,55 @@ class OllamaBackend(InferenceBackend):
             return [m["name"] for m in resp.json().get("models") or [] if m.get("name")]
         except (requests.RequestException, ValueError, AttributeError, TypeError):
             return None
+
+    def version(self) -> Optional[str]:
+        try:
+            return str(requests.get(f"{self.base_url}/api/version", timeout=3).json()["version"])
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return None
+
+    def details(self) -> Dict[str, Dict[str, Any]]:
+        try:
+            resp = requests.get(f"{self.base_url}/api/tags", timeout=5)
+            resp.raise_for_status()
+            return {m["name"]: {"fingerprint": m.get("digest"), "bytes": m.get("size"),
+                                "params_b": _billions((m.get("details") or {}).get("parameter_size"))}
+                    for m in resp.json().get("models") or [] if m.get("name")}
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
+            return {}
+
+    def memory_mb(self, model: str) -> Optional[int]:
+        try:
+            for m in requests.get(f"{self.base_url}/api/ps", timeout=3).json().get("models") or []:
+                if m.get("name") == model and m.get("size"):
+                    return int(m["size"] / 2**20)
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
+            pass
+        return None
+
+    def pull(self, model: str, progress: Callable[[int, int], None], cancel: Optional[CancelToken] = None) -> None:
+        """Download a model from Ollama's library. A download that was cut off continues where it stopped."""
+        done: Dict[str, int] = {}
+        total: Dict[str, int] = {}
+        try:
+            with requests.post(f"{self.base_url}/api/pull", json={"model": model, "stream": True}, stream=True,
+                               timeout=(10, 120)) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if cancel is not None and cancel.cancelled:
+                        raise InferenceCancelled("cancelled")
+                    said = json.loads(line) if line else {}
+                    if said.get("error"):
+                        raise InferenceError(str(said["error"]))
+                    if said.get("digest") and said.get("total"):
+                        total[said["digest"]] = int(said["total"])
+                        done[said["digest"]] = int(said.get("completed") or 0)
+                        progress(sum(done.values()), sum(total.values()))
+                    if said.get("status") == "success":
+                        return
+        except (requests.RequestException, ValueError) as exc:
+            raise InferenceError(f"the download from Ollama stopped: {exc}") from exc
+        raise InferenceError("the download from Ollama ended early; start it again to continue")
 
     def model_info(self, model: str) -> Dict[str, Any]:
         """Size on disk and details, from /api/tags (no model load)."""

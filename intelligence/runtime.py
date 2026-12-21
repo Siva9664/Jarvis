@@ -10,6 +10,9 @@ Model choice, in order:
 3. smaller installed models as fallbacks (never larger: a bigger model will not
    rescue a timeout).
 `JARVIS_MODEL` still pins the first choice for operators who want that.
+
+With `verified_only` (every mesh node), a model is used only for the work it passed in the quick bench on this
+device (`intelligence.verified`), wherever it is in that order.
 """
 
 from __future__ import annotations
@@ -26,21 +29,25 @@ from intelligence.hardware import HardwareProfile, detect
 from intelligence.inference.base import InferenceBackend, InferenceError
 from intelligence.inference.router import InferenceRouter, ModelTarget
 from intelligence.memory import HybridMemoryStore
-from intelligence.profiles import Profile, classify, memory_budget_mb
+from intelligence.profiles import Profile, classify, measured, memory_budget_mb, shortfall
 from intelligence.registry import ModelEntry, ModelRegistry, RegistryError
+from intelligence.verified import VerifiedModels
 
 logger = logging.getLogger(__name__)
 
 # Ollama tags per profile, best first, with approximate resident memory (MB, Q4 + KV cache).
 MODEL_LADDER: Dict[Profile, List[tuple]] = {
-    Profile.PRO: [("qwen3:14b", 10500), ("qwen3:8b", 6200), ("qwen3.5:4b", 3800), ("qwen3:4b", 3300)],
-    Profile.EDGE: [("qwen3.5:4b", 3800), ("qwen3:4b", 3300), ("qwen3.5:2b", 2000), ("qwen3:1.7b", 1600)],
-    Profile.MOBILE: [("qwen3.5:2b", 2000), ("qwen3:1.7b", 1600), ("qwen3.5:0.8b", 900), ("qwen3:0.6b", 700)],
-    Profile.NANO: [("qwen3.5:0.8b", 900), ("qwen3:0.6b", 700)],
+    Profile.LARGE: [("qwen3:14b", 10500), ("qwen3:8b", 6200), ("qwen3:4b-instruct-2507-q4_K_M", 3300), ("qwen3:4b", 3300),
+                    ("qwen3.5:4b", 3800)],
+    Profile.STANDARD: [("qwen3:4b-instruct-2507-q4_K_M", 3300), ("qwen3:4b", 3300), ("qwen3.5:4b", 3800),
+                       ("qwen3.5:2b", 2000), ("qwen3:1.7b", 1600)],
+    Profile.SMALL: [("qwen3:1.7b", 1600), ("qwen3.5:2b", 2000), ("qwen3.5:0.8b", 900), ("qwen3:0.6b", 700)],
+    Profile.TINY: [("qwen3:0.6b", 700), ("qwen3.5:0.8b", 900)],
 }
 ALL_SIZES = {tag: mb for ladder in MODEL_LADDER.values() for tag, mb in ladder}
 # Which measured eval check decides each task route (model_lab.evaluate.harness check names).
 TASK_CHECKS = {"tools": "tool_name", "reasoning": "math_correct"}
+TASK_WORK = {"chat": "chat", "tools": "tools", "reasoning": "chat"}  # route -> what a model must have passed for it
 HEALTH_PROMPT = [{"role": "user", "content": "Reply with the single word: ready"}]
 
 
@@ -60,6 +67,7 @@ class IntelligenceRuntime:
         memory: Optional[HybridMemoryStore] = None,
         device_id: Optional[str] = None,
         ollama_url: Optional[str] = None,
+        verified_only: bool = False,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -75,6 +83,9 @@ class IntelligenceRuntime:
         self.learning = LearningPipeline(self.data_dir / "learning.db", self.memory)
         from intelligence.models import ModelStore
 
+        self.verified = VerifiedModels(self.data_dir / "verified.db")
+        self.verified_only = verified_only
+        self._verified_seen = self.verified.stamp()
         self.store = ModelStore(self.data_dir / "models", self.registry, role=role)
         self._lock = threading.Lock()
         self.router = InferenceRouter(self.backends, {})
@@ -121,12 +132,14 @@ class IntelligenceRuntime:
         budget = memory_budget_mb(self.hardware, self.profile)
         loaded = self.loaded_models().get("ollama", [])  # these already have their memory
         ladder = [tag for tag, mb in MODEL_LADDER[self.profile] if mb <= max(budget, 1) or tag in loaded]
-        ladder += [tag for p in (Profile.MOBILE, Profile.NANO) for tag, _ in MODEL_LADDER[p] if tag not in ladder]
+        ladder += [tag for p in (Profile.SMALL, Profile.TINY) for tag, _ in MODEL_LADDER[p] if tag not in ladder]
         for tag in ladder:
             if tag in installed or not installed:  # unknown inventory (offline Ollama): keep the plan
                 targets.append(ModelTarget("ollama", tag))
         for path in self._installed("gguf"):
-            targets.append(ModelTarget("gguf", path))
+            entry = next((e for e in self.registry.list(self.role) if e.ref == path), None)
+            if entry is None or not self._held_back(entry):
+                targets.append(ModelTarget("gguf", path))
         seen, ordered = set(), []
         for t in targets:
             if (t.backend, t.model) not in seen:
@@ -161,12 +174,49 @@ class IntelligenceRuntime:
         lead = ModelTarget(best[1].backend, best[1].ref)
         return [lead] + [t for t in chat if (t.backend, t.model) != (lead.backend, lead.model)]
 
+    @staticmethod
+    def _held_back(entry: ModelEntry) -> bool:
+        """A model of the owner's own making is not used before they activated it, whatever it scored."""
+        return entry.status == "rejected" or (
+            entry.status == "candidate" and entry.backend == "gguf" and entry.metrics.get("kind") != "stock")
+
+    def model_details(self) -> Dict[str, Dict[str, Any]]:
+        """{"backend:model": details} of every model that is installed and reachable."""
+        found = {}
+        for name, backend in self.backends.items():
+            if backend.available():
+                found.update({f"{name}:{model}": known for model, known in backend.details().items()})
+        return found
+
+    def verified_results(self) -> Dict[str, Dict[str, Any]]:
+        """Quick bench results of the models installed now. A model whose file changed is not among them."""
+        return self.verified.results({m: d.get("fingerprint") for m, d in self.model_details().items()})
+
+    def usable_stock(self) -> List[str]:
+        """Checked models that the owner may prefer without further approval."""
+        held = {f"{e.backend}:{e.ref}" for e in self.registry.list(self.role) if self._held_back(e)}
+        return [m for m in self.verified_results() if m not in held]
+
+    def _usable_targets(self, chat: List[ModelTarget], results: Dict[str, Dict[str, Any]]) -> List[ModelTarget]:
+        """The chat route, then every other checked model: which of them fits a step is decided for each step."""
+        refused = {e.ref for e in self.registry.list(self.role) if self._held_back(e)}
+        extra = [ModelTarget(*model.split(":", 1)) for model in results]
+        return chat + [t for t in extra if t not in chat and t.model not in refused]
+
     def refresh_routes(self) -> None:
         with self._lock:
             chat = self.chat_targets()
-            self.router.set_route("chat", chat)
-            self.router.set_route("tools", self.task_targets("tools", chat))
-            self.router.set_route("reasoning", self.task_targets("reasoning", chat))
+            self._verified_seen = self.verified.stamp()
+            results = self.verified_results()
+            every = self._usable_targets(chat, results)
+            routes = {"chat": chat, "tools": self.task_targets("tools", chat),
+                      "reasoning": self.task_targets("reasoning", chat)}
+            for task, targets in routes.items():
+                if self.verified_only:
+                    first = targets + [t for t in every if t not in targets]
+                    targets = [t for t in first if TASK_WORK[task] in results.get(str(t), {}).get("passed", ())]
+                self.router.set_route(task, targets)
+            self.router.set_route("any", every)
             self.router.set_route("embed", [ModelTarget("ollama", os.getenv("JARVIS_EMBED_MODEL",
                                                                              "qwen3-embedding:0.6b"))])
             self.router.invalidate()
@@ -235,16 +285,28 @@ class IntelligenceRuntime:
                 "max_temp_c": hw.max_temp_c, "battery_percent": hw.battery_percent, "on_ac_power": hw.on_ac_power,
                 "disk_free_gb": hw.disk_free_gb, "memory_budget_mb": memory_budget_mb(hw, classify(hw))}
 
+    def _notice_new_results(self) -> None:
+        """`jarvis-node bench` may run as a program of its own next to this one."""
+        if self.verified.stamp() != self._verified_seen:
+            self.refresh_routes()
+
     def usable_models(self) -> Dict[str, Dict[str, Any]]:
-        """Models that can answer now, in route order, with what is known about running them here."""
-        out = {}
-        for target in self.router.candidates("chat"):
+        """Models that can answer now, in route order, with what is known about running them here. "tasks" is missing
+        for a model that was not checked on this device."""
+        self._notice_new_results()
+        out, details = {}, self.model_details()
+        checked = self.verified.results({m: d.get("fingerprint") for m, d in details.items()})
+        active = self.registry.active(self.role)
+        for target in self.router.candidates("any"):
             entry = next((e for e in self.registry.list(self.role) if e.ref == target.model), None)
             benchmark = entry.metrics if entry is not None else {}
-            seen = self.router.measured.get(str(target), {})
-            stats = {"ram_mb": benchmark.get("ram_mb") or ALL_SIZES.get(target.model),
-                     "tokens_per_second": seen.get("tokens_per_second") or benchmark.get("tokens_per_second"),
-                     "idle_seconds": round(time.time() - seen["used_at"], 1) if "used_at" in seen else None}
+            seen, bench = self.router.measured.get(str(target), {}), checked.get(str(target), {})
+            stats = {"ram_mb": bench.get("ram_mb") or benchmark.get("ram_mb") or ALL_SIZES.get(target.model),
+                     "tokens_per_second": seen.get("tokens_per_second") or bench.get("tokens_per_second")
+                     or benchmark.get("tokens_per_second"),
+                     "idle_seconds": round(time.time() - seen["used_at"], 1) if "used_at" in seen else None,
+                     "params_b": details.get(str(target), {}).get("params_b"), "tasks": bench.get("passed"),
+                     "active": True if active is not None and active.ref == target.model else None}
             out[str(target)] = {k: v for k, v in stats.items() if v is not None}
         return out
 
@@ -252,6 +314,8 @@ class IntelligenceRuntime:
                  think: Optional[bool] = None, release: int = 0, **options: Any) -> str:
         """Text for one step of a plan: no tools, no memory, no history. `think` None: the backend's default.
         `release`: take the model out of memory afterwards, because another one is needed next."""
+        if self.verified_only and model is not None and model not in self.verified_results():
+            raise InferenceError(f"{model} has not passed the quick check on this device")
         if think is not None:
             options["think"] = think
         try:
@@ -268,7 +332,10 @@ class IntelligenceRuntime:
 
     # --- engine ---------------------------------------------------------------
     def engine(self, *, tools=None, authorize: Optional[Callable] = None, device_context: str = "",
-               limits: Optional[EngineLimits] = None, history=None, memory=None) -> IntelligenceEngine:
+               limits: Optional[EngineLimits] = None, history=None, memory=None,
+               model: Optional[str] = None) -> IntelligenceEngine:
+        """`model` ("backend:name"): only this one answers, instead of the first of the route that can."""
+        self._notice_new_results()
         kwargs: Dict[str, Any] = {"router": self.router, "history": history or self.history,
                                   "memory": self.memory if memory is None else memory,
                                   "device_context": device_context}
@@ -278,12 +345,19 @@ class IntelligenceRuntime:
             kwargs["authorize"] = authorize
         if limits is not None:
             kwargs["limits"] = limits
+        if model is not None:
+            kwargs["only"] = model
         return IntelligenceEngine(**kwargs)
 
     def status(self) -> Dict[str, Any]:
-        active = self.registry.active(self.role)
+        self._notice_new_results()
+        active, results = self.registry.active(self.role), self.verified_results()
+        really = measured(list(results.values()))
         return {
             "profile": self.profile.value,
+            "measured_profile": really.value if really else None,
+            "profile_shortfall": shortfall(self.profile, list(results.values())),
+            "checked_models": results,
             "memory_budget_mb": memory_budget_mb(self.hardware, self.profile),
             "active_model": active.to_dict() if active else None,
             "routes": {k: [str(t) for t in v] for k, v in self.router.routes.items()},

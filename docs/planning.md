@@ -101,14 +101,17 @@ against it. Opening an app prefers the device in front of the owner.
 
 | Work | Smallest model | May go to |
 |---|---|---|
-| classify | any | this device |
-| chat | 2B | devices the owner approves from |
+| classify (English; Tamil and Tanglish separately) | any | this device |
+| chat | any | devices the owner approves from |
 | summarize | 2B | those, and the device with the project |
 | propose_patch | 4B | those, and the device with the project |
 
-Models under 2B only classify. A model must also fit in free RAM or VRAM and be fast enough, using its measured speed
-once there is one. Content that contains a credential never leaves the device that asked. The choice is made again for
-every attempt, because memory and batteries change.
+First of all, a model is only used for work it passed in the quick check on the device it runs on
+([models.md](models.md)). It must also fit in the free RAM or free GPU memory and be fast enough, using its measured
+speed. For patches and descriptions, a device that is below 20% battery without power comes last. Then the most capable
+model wins, on whichever device it is; if no device can do the step, the reply says so and why. Content that contains a
+credential never leaves the device that asked. The choice is made again for every attempt, because memory and batteries
+change.
 
 ## After a restart or a lost connection
 

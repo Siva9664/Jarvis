@@ -11,6 +11,7 @@ from intelligence.inference.base import ChatResult, InferenceError
 from intelligence.inference.llamacpp_inprocess import LlamaCppInProcessBackend
 from intelligence.registry import ModelRegistry, RegistryError
 from intelligence.runtime import IntelligenceRuntime
+from intelligence.verified import KINDS
 from tests.test_intelligence import FakeBackend
 
 
@@ -35,6 +36,15 @@ def runtime(tmp, hardware, installed, **kw):
     ollama = FakeBackend(name="ollama", models=installed, **kw)
     rt = IntelligenceRuntime(tmp, hardware=hardware, backends={"ollama": ollama})
     return rt, ollama
+
+
+def mark_checked(rt, *models, work=KINDS, **measured):
+    """As if these models had passed the quick bench on this device."""
+    details = rt.model_details()
+    for model in models or details:
+        rt.verified.save(model, details[model].get("fingerprint"), {"passed": list(work), **measured})
+    rt.refresh_routes()
+    return rt
 
 
 def chat_route(rt):

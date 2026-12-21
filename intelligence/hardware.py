@@ -27,6 +27,7 @@ class Accelerator:
     name: str
     memory_mb: Optional[int] = None
     trainable: bool = False  # usable by PyTorch for fine-tuning
+    memory_free_mb: Optional[int] = None
 
 
 @dataclass
@@ -50,6 +51,11 @@ class HardwareProfile:
         return max((a.memory_mb or 0 for a in self.accelerators if a.trainable), default=0)
 
     @property
+    def free_gpu_memory_mb(self) -> Optional[int]:
+        """Of the GPU with the most free memory. None when no driver says."""
+        return max((a.memory_free_mb for a in self.accelerators if a.trainable and a.memory_free_mb is not None), default=None)
+
+    @property
     def has_trainable_gpu(self) -> bool:
         return any(a.trainable for a in self.accelerators)
 
@@ -69,12 +75,13 @@ def _run(cmd: List[str], timeout: float = 5.0) -> str:
 
 
 def _nvidia() -> List[Accelerator]:
-    out = _run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+    out = _run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
     accs = []
     for line in out.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) == 2 and parts[1].isdigit():
-            accs.append(Accelerator("cuda", parts[0], int(parts[1]), trainable=True))
+        if len(parts) == 3 and parts[1].isdigit():
+            accs.append(Accelerator("cuda", parts[0], int(parts[1]), trainable=True,
+                                    memory_free_mb=int(parts[2]) if parts[2].isdigit() else None))
     return accs
 
 

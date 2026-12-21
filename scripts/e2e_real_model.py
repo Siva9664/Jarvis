@@ -35,6 +35,7 @@ from intelligence.hardware import detect  # noqa: E402
 from intelligence.inference.base import ChatResult  # noqa: E402
 from intelligence.inference.ollama import OllamaBackend  # noqa: E402
 from intelligence.runtime import IntelligenceRuntime  # noqa: E402
+from intelligence.verified import KINDS  # noqa: E402
 from model_lab import lab_dir  # noqa: E402
 from planning.models import NEEDS  # noqa: E402
 from security.auto_approval import AutoApprover  # noqa: E402
@@ -122,6 +123,8 @@ async def one_run(root: Path, scenario: str, backend: Recorder, limit_s: float) 
                        runtime=IntelligenceRuntime(root / "phone" / "ai", backends={}))
     gpu = JarvisNode(root / "gpu", name="gpu-pc", host="127.0.0.1", port=0, discovery=False, hub=False,
                      runtime=IntelligenceRuntime(root / "gpu" / "ai", backends={"ollama": backend}))
+    for model, known in gpu.runtime.model_details().items():  # this run is itself the check of the model
+        gpu.runtime.verified.save(model, known.get("fingerprint"), {"passed": list(KINDS)})
     if backend.scripted:  # nothing is loaded, so a busy computer must not stop the dry run
         gpu.live_status = gpu.mesh.live_status = lambda: {"ram_available_mb": 12000, "running_tasks": 0}
     for n in (phone, gpu):

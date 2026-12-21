@@ -113,6 +113,18 @@ export interface Resources {
   ram_available_mb: number; ram_total_mb: number; max_temp_c: number | null
   battery_percent: number | null; on_ac_power: boolean; disk_free_gb: number | null; memory_budget_mb: number
 }
+export interface ModelJob {
+  model: string; state: 'downloading' | 'checking' | 'done' | 'failed' | 'cancelled'
+  done: number; total: number; error: string | null; passed: string[] | null
+}
+export interface ModelSetup {
+  runtime: { kind: string | null; name: string | null; help?: string }
+  profile: string; about: string; shortfall: string | null; ready: boolean; disk_free_gb: number
+  offers: { model: string; about: string; size_bytes: number; installed: string | null; checked: boolean; passed: string[] }[]
+  try_smaller: { model: string; size_bytes: number }[]
+  others_checked: Record<string, string[]>
+  job: ModelJob | null
+}
 export interface TrainingRun {
   run: string; base_model: string; dataset: string; state: string; step: number; max_steps: number
   progress: number | null; loss: number | null; val_loss: number | null
@@ -186,7 +198,10 @@ export const nodeApi = {
   discover: () => call<{ packages: InstalledPackage[]; ollama: string[]; registered: RegisteredModel[] }>('/models/discover'),
   resources: () => call<Resources>('/models/resources'),
   install: (package_dir: string, quant?: string) => post<RegisteredModel>('/models/install', { package_dir, quant }),
-  upgrade: (model: string, force = false) => post<UpgradeResult>('/models/upgrade', { model, force }),
+  upgrade: (model: string, pin: string) => post<UpgradeResult>('/models/upgrade', { model, pin }),
+  modelSetup: () => call<ModelSetup>('/models/setup'),
+  setUpModel: (model: string, download = true) => post<ModelJob>('/models/setup', { model, download }),
+  cancelModelSetup: () => post<{ cancelled: boolean }>('/models/setup/cancel'),
   training: () => call<TrainingRun[]>('/training'),
   conflicts: () => call<Conflict[]>('/learning/conflicts'),
   search: (q: string) => call<{ id: string; content: string; score: number }[]>(`/memory/search?q=${encodeURIComponent(q)}`),

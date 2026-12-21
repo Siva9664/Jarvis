@@ -52,6 +52,11 @@ class LlamaCppInProcessBackend(InferenceBackend):
             return []
         return sorted(str(p) for p in self.model_dir.rglob("*.gguf"))
 
+    def details(self) -> Dict[str, Dict[str, Any]]:
+        from intelligence.inference.llamaserver import gguf_details
+
+        return gguf_details(self.list_models())
+
     def _load(self, model: str):
         lib = self._lib()
         if lib is None:

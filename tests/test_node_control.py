@@ -57,19 +57,32 @@ def _rt_node():
     return node, TestClient(build_control_app(node)), {"Authorization": f"Bearer {node.control_token}"}
 
 
-def test_app_can_install_upgrade_and_roll_back_a_model_package():
+def test_app_can_install_activate_and_roll_back_a_model_of_the_owner(monkeypatch):
     from tests.test_model_store import make_package
+    from tests.test_runtime import mark_checked
 
+    monkeypatch.delenv("JARVIS_OWNER_PIN_HASH", raising=False)
     node, client, h = _rt_node()
-    node.runtime.switch_model("qwen3:4b")
+    assert client.post("/models/switch", json={"model": "qwen3:4b"}, headers=h).status_code == 409  # not checked yet
+    mark_checked(node.runtime, "ollama:qwen3:4b")
+    assert client.post("/models/switch", json={"model": "qwen3:4b"}, headers=h).json()["status"] == "active"
     pkg = make_package(node.data_dir)
     bad = client.post("/models/install", json={"package_dir": str(node.data_dir)}, headers=h)
     assert bad.status_code == 400
     entry = client.post("/models/install", json={"package_dir": str(pkg), "quant": "Q4_K_M"}, headers=h).json()
     assert entry["status"] == "candidate"
-    assert client.post("/models/upgrade", json={"model": entry["name"]}, headers=h).status_code == 409  # unmeasured
-    up = client.post("/models/upgrade", json={"model": entry["name"], "force": True}, headers=h).json()
-    assert up["status"] == "upgraded"
+
+    def activate(pin="8532"):
+        return client.post("/models/upgrade", json={"model": entry["name"], "pin": pin, "force": True}, headers=h)
+
+    client.post("/pin", json={"pin": "8532"}, headers=h)
+    refused = activate()
+    assert refused.status_code == 409 and "quick check has not been run" in refused.json()["detail"]
+    monkeypatch.setattr("agent.jarvis_agent.custom_model.problems", lambda *a: [])  # its checks: tests/test_custom_model.py
+    assert activate(pin="0000").status_code == 403
+    assert activate().json()["status"] == "upgraded"
+    log = [e for e in client.get("/audit", headers=h).json()["entries"] if e["tool"] == "activate_model"]
+    assert [e["outcome"].split(":")[0] for e in log] == ["upgraded", "refused", "refused"]
     assert any(p["name"] == entry["name"] for p in client.get("/models/discover", headers=h).json()["packages"])
     assert client.post("/models/rollback", headers=h).json()["name"] == "qwen3:4b"
     assert client.get("/models/resources", headers=h).json()["ram_total_mb"] > 0

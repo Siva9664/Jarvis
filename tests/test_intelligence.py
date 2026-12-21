@@ -15,7 +15,7 @@ from intelligence.inference.base import (
 from intelligence.inference.router import InferenceRouter, ModelTarget, NoModelAvailable
 from intelligence.inference.toolcalls import parse_native, parse_text, validate_arguments
 from intelligence.memory import HashingEmbedder, HybridMemoryStore, scrub_pii, scrub_secrets
-from intelligence.profiles import Candidate, Profile, classify, select_model
+from intelligence.profiles import Profile, classify, measured, shortfall
 
 
 class FakeBackend(InferenceBackend):
@@ -205,24 +205,23 @@ def test_detect_runs_and_training_gate():
 
 
 def test_profile_classification():
-    assert classify(_hw()) == Profile.EDGE
-    assert classify(_hw(is_android=True, ram_total_mb=4000)) == Profile.NANO
-    assert classify(_hw(is_android=True, ram_total_mb=8000)) == Profile.MOBILE
-    assert classify(_hw(accelerators=[Accelerator("cuda", "RTX", 12000, True)])) == Profile.PRO
+    assert classify(_hw()) == Profile.STANDARD
+    assert classify(_hw(ram_total_mb=7700)) == Profile.SMALL
+    assert classify(_hw(ram_total_mb=3800)) == classify(_hw(is_android=True, ram_total_mb=11500)) == Profile.TINY
+    assert classify(_hw(accelerators=[Accelerator("cuda", "RTX", 8188, True)])) == Profile.LARGE
 
 
-def test_model_selection_gates_on_safety_memory_and_stickiness():
-    hw = _hw(ram_available_mb=6000)  # budget 4200 MB
-    cands = [
-        Candidate("unsafe-best", 2000, 20, 0.95, safety_pass=False),
-        Candidate("too-big", 9000, 10, 0.9, True),
-        Candidate("good", 3000, 10, 0.80, True),
-        Candidate("current", 2500, 12, 0.78, True),
-    ]
-    assert select_model(hw, cands).chosen.name == "good"
-    kept = select_model(hw, cands, current="current")
-    assert kept.chosen.name == "current" and "kept" in kept.reason
-    assert select_model(_hw(ram_available_mb=500), cands).chosen is None
+def test_what_a_device_manages_is_measured():
+    def result(speed, *passed):
+        return {"passed": list(passed), "tokens_per_second": speed}
+
+    everything = ("classify", "chat", "summarize", "propose_patch")
+    assert measured([]) is None
+    assert measured([result(9, *everything)]) == Profile.STANDARD  # too slow for a GPU computer
+    assert measured([result(40, *everything)]) == Profile.LARGE
+    assert measured([result(9, "classify"), result(9, "chat")]) == Profile.SMALL
+    assert shortfall(Profile.STANDARD, [result(2, *everything)]).endswith("(too slow: classify, chat, summarize, propose_patch)")
+    assert shortfall(Profile.STANDARD, [result(9, "classify", "chat")]) == "not passed: summarize, propose_patch"
 
 
 def test_conversation_log_scrubs(tmp_path):

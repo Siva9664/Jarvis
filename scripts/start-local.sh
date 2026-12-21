@@ -10,7 +10,7 @@ if ! curl -fsS --max-time 5 "$OLLAMA_BASE_URL/api/version" >/dev/null; then
   echo "Ollama is unavailable. Start ollama serve in another terminal." >&2
 else
   echo "Ollama is reachable."
-  curl -fsS --max-time 5 "$OLLAMA_BASE_URL/api/tags" | python3 -c 'import json,sys; print("Available models:", ", ".join(m["name"] for m in json.load(sys.stdin).get("models", [])) or "None; run ollama pull qwen3:4b")'
+  curl -fsS --max-time 5 "$OLLAMA_BASE_URL/api/tags" | python3 -c 'import json,sys; print("Available models:", ", ".join(m["name"] for m in json.load(sys.stdin).get("models", [])) or "None; run jarvis-node setup")'
 fi
 uv sync --extra dev
 npm --prefix dashboard ci

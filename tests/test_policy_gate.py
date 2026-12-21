@@ -195,7 +195,7 @@ def test_primitives_are_only_used_by_gated_code():
                 if f"{module} import" in text or f"import agent.jarvis_agent.{module}" in text:
                     users[module].add(path.name)
     assert users == {"coding.process": {"runner.py", "multi_runner.py", "system_tools.py", "executor.py",
-                                        "workspace.py", "sandbox.py"},
+                                        "workspace.py", "sandbox.py", "bench.py"},
                      "wayland_control": set(), "browser_control": set(),
                      "tools.system_tools": {"local_agent.py", "executor.py"},
                      "tools.gui_tools": {"local_agent.py"}, "coding.project_tools": {"executor.py"}}

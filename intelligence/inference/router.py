@@ -67,7 +67,8 @@ class InferenceRouter:
                 self._health.clear()
 
     def candidates(self, task: str) -> List[ModelTarget]:
-        targets = self.routes.get(task) or self.routes.get("chat") or []
+        # An empty route is an answer: no model may do this. Only a task without a route is treated as chat.
+        targets = self.routes[task] if task in self.routes else self.routes.get("chat", [])
         usable = []
         for t in targets:
             up, models = self._backend_state(t.backend)
@@ -98,7 +99,9 @@ class InferenceRouter:
         cancel: Optional[CancelToken] = None,
         only: Optional[str] = None,
     ) -> ChatResult:
-        """`only` ("backend:model") restricts the request to one of the route's models."""
+        """`only` ("backend:model") asks one model of the "any" route, which was chosen for this request."""
+        if only is not None and "any" in self.routes:
+            task = "any"
         errors = []
         known = {t["function"]["name"] for t in tools or [] if "function" in t}
         for target in self.candidates(task):
