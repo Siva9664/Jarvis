@@ -31,6 +31,16 @@ def test_statements_become_links(text, name, device, service):
     assert (found.task_type, found.project, found.device, found.content) == (TaskType.LINK_PROJECT, name, device, service)
 
 
+def test_two_devices_with_that_system_are_asked_about_instead_of_saving_a_note():
+    both = {"p": "Ubuntu 22.04", "u": "Ubuntu 24.04", "g": "Windows 11"}
+    text = "Remember that my AI Club website is on my Ubuntu system."
+    found = understood(text, systems=both)
+    assert found.task_type == TaskType.LINK_PROJECT and found.device is None
+    assert "phone and priya-box both fit" in found.question
+    assert understood(f"{PROJECT} is on priya-box", systems=both).device == "u"  # the answer it asks for
+    assert understood("remember my printer is on my Ubuntu system", systems=both).task_type == TaskType.MEMORY_STORE
+
+
 @pytest.mark.parametrize("text, kind", [
     ("is my AI club website on my Ubuntu system?", None), ("what is on my Ubuntu system", None),
     ("my AI club website is not on my Ubuntu system", None), ("my exam is on Monday", TaskType.CHAT),
@@ -81,6 +91,20 @@ def test_the_scheduler_uses_the_linked_device_and_no_other():
     assert {c[0] for c in gone.calls} <= {"gpu", "laptop"} and gone.calls
 
 
+def test_nothing_is_saved_while_it_is_unclear_which_device_is_meant():
+    class TwoUbuntus(World):
+        async def offers(self):
+            found = await super().offers()
+            for o in found[1:]:
+                o.capabilities["os_name"] = "Ubuntu 24.04"
+            return found
+
+    world = TwoUbuntus()
+    done = carry_out(world, "remember that app-a is on my Ubuntu system")
+    assert done.state == "needs_input" and "gpu and laptop both fit" in done.reply, done.reply
+    assert world.known_links == {}
+
+
 def test_a_link_to_a_device_without_the_project_says_what_is_missing():
     world = World()
     done = carry_out(world, "app-a is on this device")
@@ -95,7 +119,8 @@ def test_told_on_the_phone_then_checked_on_the_linked_device(tmp_path):
 
     async def scenario():
         phone, box = node(tmp_path, "phone", ["qwen3:0.6b"]), node(tmp_path, "priya-box", ["qwen3:0.6b"])
-        own = box.capabilities()
+        own, mine = box.capabilities(), phone.capabilities()
+        phone.mesh.capabilities = lambda: {**mine, "os_name": "Android 16"}  # not that of the computer running this test
         box.mesh.capabilities = lambda: {**own, "projects": [PROJECT], "os_name": "Ubuntu 24.04"}
         await phone.start()
         await box.start()
