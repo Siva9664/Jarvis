@@ -265,9 +265,9 @@ class JarvisNode:
         return result.content
 
     def _peer_generate(self, peer_id: str, messages: List[Dict[str, str]], model: Optional[str],
-                       think: Optional[bool] = None) -> str:
+                       think: Optional[bool] = None, **limits: int) -> str:
         """Write text for a step of a peer's plan: no tools, no memory, nothing kept."""
-        return self.runtime.generate(messages, model, think)
+        return self.runtime.generate(messages, model, think, **limits)
 
     # --- which project is on which device ------------------------------------------------------------
     def _on_advert(self, peer_id: str, advert: Dict[str, Any]) -> None:

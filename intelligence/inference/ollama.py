@@ -22,6 +22,7 @@ from intelligence.inference.toolcalls import parse_native
 DEFAULT_URL = "http://localhost:11434"
 
 NO_THOUGHT = {"role": "assistant", "content": "", "thinking": "\n\n"}
+CODE_START = "```python\n"
 
 
 class OllamaBackend(InferenceBackend):
@@ -90,7 +91,9 @@ class OllamaBackend(InferenceBackend):
 
     def _payload(self, messages, model, tools, options, stream) -> Dict[str, Any]:
         options = dict(options or {})
-        asked = options.pop("think", None)  # for this request only; not an option of Ollama's own
+        # These three are for this request only; they are not options of Ollama's own.
+        asked = options.pop("think", None)
+        quick, thinking_tokens = options.pop("quick_tokens", None), options.pop("thinking_tokens", None)
         payload: Dict[str, Any] = {"model": model, "messages": messages, "stream": stream, "options": options}
         if tools:
             payload["tools"] = tools
@@ -106,6 +109,12 @@ class OllamaBackend(InferenceBackend):
             payload["think"] = False
         elif self.think is not None:
             payload["think"] = True if (self.think is False and self.thinking_only(model)) else self.think
+        if quick and asked is None and self.thinking_only(model):
+            # Only with the code block already open does such a model go straight to the code.
+            payload["messages"] = [*messages, {**NO_THOUGHT, "content": CODE_START}]
+            options["num_predict"] = quick
+        elif thinking_tokens and payload.get("think") and asked is not False:
+            options["num_predict"] = thinking_tokens  # the thoughts count as well
         return payload
 
     def chat(self, messages, model, tools=None, options=None, cancel: Optional[CancelToken] = None) -> ChatResult:
@@ -113,7 +122,10 @@ class OllamaBackend(InferenceBackend):
         content, thinking, tool_calls = [], [], []
         final: Dict[str, Any] = {}
         start = time.monotonic()
-        for chunk in self._iter_chunks(self._payload(messages, model, tools, options, True), cancel):
+        payload = self._payload(messages, model, tools, options, True)
+        if payload["messages"] and payload["messages"][-1].get("content") == CODE_START:
+            content.append(CODE_START)  # Ollama returns only what the model added
+        for chunk in self._iter_chunks(payload, cancel):
             msg = chunk.get("message") or {}
             content.append(msg.get("content") or "")
             thinking.append(msg.get("thinking") or "")

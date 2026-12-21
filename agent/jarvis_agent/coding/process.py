@@ -14,8 +14,10 @@ _OWN_SECRETS = ("SECRET", "TOKEN", "PIN", "PASSWORD", "KEY")
 
 def child_env() -> Dict[str, str]:
     """The environment for commands JARVIS runs, without JARVIS's own secrets."""
-    return {k: v for k, v in os.environ.items()
-            if not (k.startswith("JARVIS_") and any(s in k for s in _OWN_SECRETS))}
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("JARVIS_") and any(s in k for s in _OWN_SECRETS))}
+    env["COLUMNS"] = "200"  # without a terminal, pytest cuts "expected ..." off at 80: the part a fix depends on
+    return env
 
 
 def kill_tree(pid: int) -> None:
