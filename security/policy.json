@@ -3,6 +3,8 @@
   "untrusted_minimum": "CONFIRM",
   "operations": {
     "read_info": "SAFE",
+    "model_check": "SAFE",
+    "unisolated_model_check": "CONFIRM",
     "file_read": "SAFE",
     "memory_read": "SAFE",
     "memory_write": "SAFE",
@@ -28,6 +30,8 @@
   "tools": {
     "system_status": "read_info",
     "app_status": "read_info",
+    "check_model": "model_check",
+    "check_model_unisolated": "unisolated_model_check",
     "read_file": "file_read",
     "list_directory": "file_read",
     "inspect_project": "file_read",

@@ -15,6 +15,7 @@ from agent.jarvis_agent.coding.project_tools import complete_arguments, sha256
 from agent.jarvis_agent.node import JarvisNode
 from intelligence.inference.base import ChatResult
 from intelligence.runtime import IntelligenceRuntime
+from intelligence.verified import KINDS
 from mesh import MeshError
 from security.identity import DeviceIdentity
 from security.scopes import Scope
@@ -22,7 +23,7 @@ from shared.protocols import TaskStep
 from tests.test_intelligence import FakeBackend
 from tests.test_mesh import run
 from tests.test_mesh_resilience import until
-from tests.test_runtime import hw
+from tests.test_runtime import hw, mark_checked
 from tests.test_workspace import git, make_repo, snapshot
 
 OWNER = [s.value for s in Scope]
@@ -50,6 +51,8 @@ def project(root: Path, name="app-a") -> Path:
 def node(root: Path, name: str, models, script=(), gpu=0) -> JarvisNode:
     backend = FakeBackend("ollama", models, script=script)
     runtime = IntelligenceRuntime(root / name / "intelligence", hardware=hw(gpu_mb=gpu), backends={"ollama": backend})
+    for model in runtime.model_details():
+        mark_checked(runtime, model, work=["classify"] if "0.6b" in model else KINDS)
     made = JarvisNode(root / name, name=name, host="127.0.0.1", port=0, discovery=False, runtime=runtime, hub=False)
     made.backend = backend
     made.live_status = made.mesh.live_status = lambda: {"ram_available_mb": 12000, "running_tasks": 0}

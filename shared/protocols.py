@@ -209,7 +209,7 @@ class CapabilityAdvert(BaseModel):
     gpu: Optional[Dict[str, Any]] = None  # memory_mb
     battery: Optional[Dict[str, Any]] = None  # percent, on_ac_power
     available_models: List[str] = Field(default_factory=list)
-    model_stats: Dict[str, Dict[str, Any]] = Field(default_factory=dict)  # ram_mb, tokens_per_second, idle_seconds
+    model_stats: Dict[str, Dict[str, Any]] = Field(default_factory=dict)  # ram_mb, tokens_per_second, idle_seconds, tasks
     projects: List[str] = Field(default_factory=list)  # names only, never paths
     tools: List[str] = Field(default_factory=list)
     online_status: Literal["online", "offline", "stopped"] = "online"

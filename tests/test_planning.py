@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from agent.jarvis_agent.coding.patching import extract_code, failure_files, failure_tests, patch_problem
+from intelligence.verified import KINDS
 from mesh.selection import Offer
 from planning import IntentRouter, PlanRunner, TaskType, Vocabulary, choose_device, choose_model, make_plan
 from planning.history import Past
@@ -188,7 +189,7 @@ def test_the_same_situation_always_gives_the_same_choice():
 # --- model choice -------------------------------------------------------------------------------------------
 
 def option(device, model, **kw):
-    fields = {"local": device == "me", "owner_device": True, "free_ram_mb": 8000, **kw}
+    fields = {"local": device == "me", "owner_device": True, "free_ram_mb": 8000, "tasks": list(KINDS), **kw}
     return ModelOption(device, model, **fields)
 
 
@@ -203,12 +204,38 @@ def test_model_size_is_read_from_the_name():
     assert params_b("ollama:mystery") is None
 
 
-def test_small_models_only_classify():
+def test_a_model_is_used_only_for_what_it_passed_on_that_device():
+    new = option("me", "ollama:qwen3:4b", tasks=None)
+    assert "not checked on that device yet" in choose_model("chat", [new]).reason
+    talker = option("me", "ollama:qwen3:4b", tasks=["chat"])
+    assert chosen("chat", [talker]) and "did not pass the check for propose patch" in choose_model("propose_patch", [talker]).reason
+    assert chosen("propose_patch", [talker, option("gpu", "ollama:qwen3:8b", gpu_mb=16000)]) == ("gpu", "ollama:qwen3:8b")
+    assert chosen("classify_tamil", [option("me", "ollama:qwen3:0.6b", tasks=["classify"])]) is None
+
+
+def test_small_models_classify_and_chat_but_write_no_code():
     tiny = option("me", "ollama:qwen3:0.6b")
-    assert chosen("classify", [tiny]) == ("me", "ollama:qwen3:0.6b")
-    for kind in ("chat", "summarize", "propose_patch"):
+    assert chosen("classify", [tiny]) == chosen("chat", [tiny]) == ("me", "ollama:qwen3:0.6b")
+    for kind in ("summarize", "propose_patch"):  # however well it did in the short check
         got = choose_model(kind, [tiny, option("me", "ollama:mystery")])
         assert got.option is None and "0.6B is too small" in got.reason and "size is unknown" in got.reason
+        assert got.reason.startswith("This device can't, and no stronger paired device is online to ")
+    assert chosen("propose_patch", [option("me", "gguf:/m/jarvis.gguf", size_b=4.0)])  # the device knows its size
+
+
+def test_heavy_work_avoids_an_empty_battery_when_there_is_a_choice():
+    low = option("gpu", "ollama:qwen3:14b", gpu_mb=16000, low_battery=True)
+    assert chosen("propose_patch", [low, option("me", "ollama:qwen3:4b")]) == ("me", "ollama:qwen3:4b")
+    assert chosen("propose_patch", [low]) == ("gpu", "ollama:qwen3:14b")
+    assert chosen("chat", [low, option("me", "ollama:qwen3:4b")]) == ("gpu", "ollama:qwen3:14b")
+
+
+def test_only_free_gpu_memory_counts_and_the_owners_choice_goes_first():
+    full = option("gpu", "ollama:qwen3:8b", free_ram_mb=2000, ram_mb=6200, gpu_mb=12000, gpu_free_mb=3000)
+    assert "needs about 8000 MB, 3000 MB free" in choose_model("propose_patch", [full]).reason
+    own, stock = option("me", "gguf:/m/own-4b.gguf", active=True), option("me", "ollama:qwen3:4b-instruct-2507-q4_K_M")
+    assert chosen("propose_patch", [stock, own]) == ("me", own.model)
+    assert chosen("chat", [option("me", "gguf:/m/own-0.6b.gguf", active=True), stock]) == ("me", stock.model)
 
 
 def test_light_work_stays_quick_and_hard_work_goes_to_the_capable_device():

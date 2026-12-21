@@ -15,6 +15,7 @@ Hybrid reasoning models answer without visible thinking, like the Ollama backend
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import shutil
 import socket
@@ -23,7 +24,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import IO, Iterator, List, Optional
+from typing import IO, Any, Dict, Iterator, List, Optional
 
 import requests
 
@@ -46,6 +47,25 @@ def find_llama_server() -> Optional[str]:
     built = sorted((Path.home() / ".local" / "share" / "jarvis" / "toolchain").glob(
         "llama.cpp-*/build/bin/llama-server"))
     return str(built[-1]) if built else None
+
+
+def gguf_details(paths: List[str]) -> Dict[str, Dict[str, Any]]:
+    """The checksum comes from the manifest that the model store checked when it installed the file."""
+    found: Dict[str, Dict[str, Any]] = {}
+    for path in map(Path, paths):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        known: Dict[str, Any] = {"fingerprint": f"{stat.st_size}-{stat.st_mtime_ns}", "bytes": stat.st_size}
+        try:
+            manifest = json.loads((path.parent / "manifest.json").read_text())
+            if manifest["installed_file"]["file"] == path.name:
+                known.update(fingerprint=manifest["installed_file"]["sha256"], params_b=manifest.get("params_b"))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        found[str(path)] = known
+    return found
 
 
 def _free_port() -> int:
@@ -84,6 +104,18 @@ class LlamaServerBackend(InferenceBackend):
         if not self.model_dir or not self.model_dir.is_dir():
             return []
         return sorted(str(p) for p in self.model_dir.rglob("*.gguf"))
+
+    def details(self) -> Dict[str, Dict[str, Any]]:
+        return gguf_details(self.list_models())
+
+    def memory_mb(self, model: str) -> Optional[int]:
+        try:
+            import psutil
+
+            return int(psutil.Process(self.resident_pid).memory_info().rss / 2**20) if self.resident_pid and \
+                self._model == model else None
+        except Exception:  # noqa: BLE001 - it ended just now, or the system does not say
+            return None
 
     def _resolve(self, model: str) -> Path:
         path = Path(model)

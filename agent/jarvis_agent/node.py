@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import hmac
 import json
 import logging
@@ -39,6 +40,7 @@ from agent.jarvis_agent.assistant import Assistant
 from agent.jarvis_agent.coding.sandbox import Rules, bubblewrap
 from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
+from agent.jarvis_agent.model_setup import SetupError, SetupJobs, overview
 from mesh import Discovery, MeshError, PeerNode, sign_approval
 from mesh import protocol as P
 from mesh.node import QUEUE_SECONDS, PeerUnavailable
@@ -124,6 +126,7 @@ class JarvisNode:
         self._hub_task: Optional[asyncio.Task] = None
         self.settings = self._load_settings()
         self.assistant = Assistant(self)
+        self.model_jobs = SetupJobs(lambda: self.runtime, self.gate)
 
     def _worktrees_dir(self) -> Path:
         """Outside the data folder, which no task may touch, and separate for every node on this computer."""
@@ -137,7 +140,8 @@ class JarvisNode:
             if self._runtime is None:
                 from intelligence.runtime import IntelligenceRuntime
 
-                self._runtime = IntelligenceRuntime(self.data_dir / "intelligence", device_id=self.identity.device_id)
+                self._runtime = IntelligenceRuntime(self.data_dir / "intelligence", verified_only=True,
+                                                    device_id=self.identity.device_id)
             return self._runtime
 
     def _load_token(self) -> str:
@@ -278,7 +282,7 @@ class JarvisNode:
         from intelligence.hardware import detect
 
         hw = detect()
-        return {"ram_available_mb": hw.ram_available_mb, "battery_percent": hw.battery_percent,
+        return {"ram_available_mb": hw.ram_available_mb, "vram_free_mb": hw.free_gpu_memory_mb, "battery_percent": hw.battery_percent,
                 "on_ac_power": hw.on_ac_power, "max_temp_c": hw.max_temp_c,
                 "running_tasks": len(self.executor.running_tasks),
                 # With the free memory, because it explains it: a loaded model has already taken its share.
@@ -659,7 +663,11 @@ class Install(BaseModel):
 
 class Upgrade(BaseModel):
     model: str
-    force: bool = False  # owner override of the score gate; the live health check still applies
+    pin: str = Field(default="", repr=False)
+
+class SetUp(BaseModel):
+    model: str
+    download: bool = True  # False: only check a model that is installed already
 
 
 
@@ -946,8 +954,27 @@ def build_control_app(node: JarvisNode):
     def models():
         return node.runtime.status()
 
+    @app.get("/models/setup")
+    def model_setup():
+        """What can run models here, which one suits this device, and how far a download or check is."""
+        return {**overview(node.runtime), "job": node.model_jobs.job}
+
+    @app.post("/models/setup")
+    def start_model_setup(req: SetUp):
+        try:
+            return node.model_jobs.start(req.model, download=req.download)
+        except SetupError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/models/setup/cancel")
+    def cancel_model_setup():
+        return {"cancelled": node.model_jobs.cancel()}
+
     @app.post("/models/switch")
     def switch(req: Switch):
+        """Prefer one of the checked stock models. A model of the owner's own making goes through /models/upgrade."""
+        if f"{req.backend}:{req.model}" not in node.runtime.usable_stock():
+            raise HTTPException(409, f"{req.model} was not checked on this device yet, or needs your approval first")
         return node.runtime.switch_model(req.model, backend=req.backend).to_dict()
 
     @app.post("/models/rollback")
@@ -978,11 +1005,15 @@ def build_control_app(node: JarvisNode):
 
     @app.post("/models/upgrade")
     def upgrade(req: Upgrade):
+        """Activate a model of the owner's own making: only if it passed its checks, and with the PIN."""
+        from agent.jarvis_agent.custom_model import NotReady, activate_with_pin
         from intelligence.registry import RegistryError
 
         try:
-            return node.runtime.upgrade(req.model, force=req.force)
-        except RegistryError as exc:
+            return activate_with_pin(node.runtime, node.gate, req.model, lambda: req.pin)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (NotReady, RegistryError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.get("/training")
@@ -1057,10 +1088,24 @@ def stop_all(data_dir: Path, active: bool) -> int:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="jarvis-node")
-    ap.add_argument("command", choices=["run", "id", "stop-all", "resume-all"],
-                    help="stop-all: emergency stop on every reachable device (the node must be running here)")
+    ap.add_argument("command", choices=["run", "id", "stop-all", "resume-all", "bench", "setup", "model"],
+                    help="stop-all: emergency stop on every reachable device (the node must be running here); "
+                         "setup: download the model that suits this device and check it; "
+                         "bench: check what the installed models can do on this device; "
+                         "model: install, check, activate or roll back a model of your own (docs/models.md)")
+    ap.add_argument("models", nargs="*", help="bench: only these models, like qwen3:4b (default: all installed); "
+                                              "model: install FILE | check NAME | activate NAME | rollback | list")
+    ap.add_argument("--yes", action="store_true", help="setup: download without asking")
+    ap.add_argument("--base", help="model install: the stock model it was made from, like Qwen/Qwen3-0.6B")
+    ap.add_argument("--dataset", type=Path, help="model check: folder with other questions (test.jsonl)")
+    ap.add_argument("--limit", type=int, help="model check: only the first so many questions of the full evaluation")
+    ap.add_argument("--quick", action="store_true", help="bench: 30 tasks, under five minutes for each model")
+    ap.add_argument("--on-battery", action="store_true", help="bench: also with a battery below 20%%")
+    ap.add_argument("--allow-unisolated", action="store_true",
+                    help="bench, setup, model check: where there is no sandbox, ask me whether code written by the model may run without one")
+    ap.add_argument("--json", action="store_true", help="bench: print the whole result as JSON")
     ap.add_argument("--data-dir", type=Path)
-    ap.add_argument("--name")
+    ap.add_argument("--name", help="of this device; model install: of the model")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=P.DEFAULT_MESH_PORT)
     ap.add_argument("--control-port", type=int, default=P.DEFAULT_MESH_PORT + 1)
@@ -1070,15 +1115,34 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     if args.command in ("stop-all", "resume-all"):
         raise SystemExit(stop_all(args.data_dir or default_data_dir(), args.command == "stop-all"))
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    if args.models and args.command not in ("bench", "model"):
+        ap.error(f"'{args.command}' takes no model names")
+    if args.command == "bench" and not args.quick:
+        ap.error("only the quick bench is available: jarvis-node bench --quick")
+    logging.basicConfig(level=logging.INFO if args.command == "run" else logging.WARNING,
+                        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     try:
-        node = JarvisNode(args.data_dir, name=args.name, port=args.port, host=args.host,
+        node = JarvisNode(args.data_dir, name=args.name if args.command != "model" else None, port=args.port, host=args.host,
                           discovery=not args.no_discovery, hub=args.hub)
     except (AutoApprovalRefused, PinHashError) as exc:
         raise SystemExit(str(exc)) from None
     if args.command == "id":
         print(f"{node.identity.device_id}  {node.name}  fingerprint {fingerprint(node.identity.signing_key)}")
         return
+    if args.command in ("bench", "setup", "model"):
+        from agent.jarvis_agent.bench import ask_in_terminal, bench_command
+        from agent.jarvis_agent.custom_model import model_command
+        from agent.jarvis_agent.model_setup import setup_command
+
+        ask = ask_in_terminal if args.allow_unisolated else None
+        if args.command == "bench":
+            raise SystemExit(bench_command(node.runtime, node.gate, args.models, on_battery=args.on_battery, ask=ask,
+                                           as_json=args.json))
+        if args.command == "setup":
+            raise SystemExit(setup_command(node.runtime, node.gate, yes=args.yes, ask=ask))
+        raise SystemExit(model_command(node.runtime, node.gate, args.models, name=args.name, base=args.base,
+                                       dataset=args.dataset, limit=args.limit, ask=ask,
+                                       pin=lambda: getpass.getpass("Your JARVIS PIN: ")))
     asyncio.run(serve(node, args.control_port))
 
 

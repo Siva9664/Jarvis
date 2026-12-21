@@ -32,7 +32,7 @@ See [decentralized architecture](docs/decentralized-architecture.md) and [archit
 
 ## Quick start (Linux)
 
-From the repository root, run `bash scripts/start-local.sh` to synchronize Python dependencies, build the dashboard and launch the local desktop. Run `bash scripts/start-local.sh --check` to build and run the automated checks instead. Start Ollama separately and install a model with `ollama pull qwen3:4b` if needed; `ollama pull qwen3:4b-instruct-2507-q4_K_M` adds a much faster one for fixing tests. The launcher reports Ollama availability without exposing the API or changing network permissions.
+From the repository root, run `bash scripts/start-local.sh` to synchronize Python dependencies, build the dashboard and launch the local desktop. Run `bash scripts/start-local.sh --check` to build and run the automated checks instead. Start Ollama separately and run `jarvis-node setup` once on each device: it offers the model that suits the device, shows the size, downloads it and checks it. JARVIS only uses models that passed this check. For models you installed yourself, run `jarvis-node bench --quick` ([details](docs/models.md)). The launcher reports Ollama availability without exposing the API or changing network permissions.
 
 ## Local development
 

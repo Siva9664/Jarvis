@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Dictate, Speak, Unlock } from '../components/DesktopTools'
 import { TaskHistory } from '../components/TaskHistory'
+import ModelSetup from '../components/ModelSetup'
 import { LocalProjects, PeerPermissions, RunDecisions } from '../components/NodeControls'
 import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, ControlEntry, Memory, MemoryConflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
@@ -32,6 +33,7 @@ function Workspace({ lock }: { lock: () => void }) {
   const [peers, setPeers] = useState<Peer[]>([])
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [candidates, setCandidates] = useState<Candidate[]>([])
+  const [activationPin, setActivationPin] = useState('')
   const [models, setModels] = useState<Awaited<ReturnType<typeof nodeApi.models>> | null>(null)
   const [inventory, setInventory] = useState<Awaited<ReturnType<typeof nodeApi.discover>> | null>(null)
   const [resources, setResources] = useState<Resources | null>(null)
@@ -328,6 +330,8 @@ function Workspace({ lock }: { lock: () => void }) {
           )}
         </Section>}
 
+        {(pane === 'Models') && <Section title="Models for this device"><ModelSetup /></Section>}
+
         {(pane === 'Models') && <Section title="Model">
           <p className="text-sm">Profile <b>{models?.profile}</b> · active <b>{models?.active_model?.name ?? (models?.routes.chat?.[0] || '—')}</b></p>
           <p className="text-xs text-gray-500">Fallbacks: {(models?.routes.chat || []).slice(1).join(', ') || 'none'} · tools route: {models?.routes.tools?.[0] || '—'}</p>
@@ -343,6 +347,7 @@ function Workspace({ lock }: { lock: () => void }) {
           {inventory && <div className="space-y-2 text-sm">
             <p>Available in Ollama</p>
             {!inventory.ollama.length && <p className="text-gray-400">No models found. Start Ollama locally and install a model to use chat.</p>}
+            <p className="text-xs text-gray-400">A model can be preferred here after it was checked on this device.</p>
             {inventory.ollama.map(name => <button key={name} className="btn-secondary mr-2" disabled={busy}
               onClick={() => run(async () => { await nodeApi.switchModel(name); await refreshSlow(); setNotice('Selected ' + name) })}>{name}</button>)}
           </div>}
@@ -350,15 +355,20 @@ function Workspace({ lock }: { lock: () => void }) {
             <div key={m.name} className="flex justify-between items-center text-sm">
               <span>{m.name} <span className="text-xs text-gray-500">{m.backend} · {m.status}{typeof m.metrics.pass_rate === 'number' ? ` · pass ${m.metrics.pass_rate}` : ''}</span></span>
               {m.status === 'candidate' && (
-                <button className={`${btn} bg-emerald-700`} title="Promote if it scores at least as well; a live health check rolls back on failure"
+                <button className={`${btn} bg-emerald-700`} title="Needs its checks and your PIN; undone if it does not answer"
                   onClick={() => run(async () => {
-                    const r = await nodeApi.upgrade(m.name)
+                    const r = await nodeApi.upgrade(m.name, activationPin)
+                    setActivationPin('')
                     await refreshSlow()
                     setNotice(r.status === 'upgraded' ? `Now running ${r.active}` : `Upgrade failed health check (${r.health.error}); still running ${r.active ?? 'the previous model'}`)
-                  })}>Upgrade</button>
+                  })}>Activate</button>
               )}
             </div>
           ))}
+          {(inventory?.registered || []).some(m => m.status === 'candidate') && (
+            <input className={input} type="password" autoComplete="off" aria-label="PIN to activate a model" placeholder="Your PIN, to activate a model of your own"
+              value={activationPin} onChange={e => setActivationPin(e.target.value)} />
+          )}
           <div className="flex gap-2">
             <input className={input} placeholder="Model package folder (with manifest.json)" value={pkgPath} onChange={e => setPkgPath(e.target.value)} />
             <button className={`${btn} bg-blue-600`} onClick={() => run(async () => { const e = await nodeApi.install(pkgPath); setNotice(`Installed ${e.name} (checksum verified) as a candidate`); setPkgPath('') })}>Install</button>

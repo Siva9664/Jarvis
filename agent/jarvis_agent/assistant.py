@@ -17,9 +17,9 @@ from zoneinfo import ZoneInfo
 from intelligence.memory.scrub import scrub_secrets
 from mesh import MeshError
 from mesh.node import PeerUnavailable
-from mesh.selection import Offer
+from mesh.selection import LOW_BATTERY, Offer
 from planning.history import Past, describe, period
-from planning.intents import CLASSIFY_PROMPT, IntentRouter, choose
+from planning.intents import CLASSIFY_LIMITS, CLASSIFY_PROMPT, IntentRouter, choose, in_tamil, read_label
 from planning.journal import AGAIN, RESUME_SECONDS, STOP, PlanStore, Recorded
 from planning.models import ModelOption, choose_model
 from planning.runner import PlanRunner, Run, Unreachable
@@ -234,11 +234,16 @@ class Assistant:
             return float(value) if isinstance(value, (int, float)) and value >= 0 else None
 
         backend, _, name = model.partition(":")
+        battery = number(live.get("battery_percent"))
         in_memory = live.get("loaded_models")  # {backend: [model, ...]}
         in_memory = in_memory.get(backend) if isinstance(in_memory, dict) else None
         return ModelOption(device_id, model, free_ram_mb=int(number(live.get("ram_available_mb")) or 0),
                            gpu_mb=int(number((caps.get("gpu") or {}).get("memory_mb")) or 0),
                            ram_mb=int(number(stats.get("ram_mb")) or 0) or None,
+                           gpu_free_mb=None if live.get("vram_free_mb") is None else int(number(live["vram_free_mb"]) or 0),
+                           tasks=[t for t in stats["tasks"] if isinstance(t, str)] if isinstance(stats.get("tasks"), list) else None,
+                           size_b=number(stats.get("params_b")), active=stats.get("active") is True,
+                           low_battery=battery is not None and battery < LOW_BATTERY and live.get("on_ac_power") is False,
                            tokens_per_second=number(stats.get("tokens_per_second")),
                            idle_seconds=number(stats.get("idle_seconds")),
                            loaded=name in in_memory if isinstance(in_memory, list) else None, **fields)
@@ -259,14 +264,13 @@ class Assistant:
 
     def classify(self, text: str) -> Optional[str]:
         """Ask the quickest model on this device for a label. Runs in a worker thread."""
-        choice = choose_model("classify", self._own_options(self.node.live_status(), self.node.capabilities()))
+        choice = choose_model("classify_tamil" if in_tamil(text) else "classify", self._own_options(self.node.live_status(), self.node.capabilities()))
         if choice.option is None:
             return None
         answer = self.node.runtime.generate([{"role": "system", "content": CLASSIFY_PROMPT},
                                              {"role": "user", "content": text}], choice.option.model,
-                                            temperature=0, num_predict=12, num_ctx=1024)
-        words = answer.split()
-        return words[0].strip(".:\"'`*") if words else None
+                                            **CLASSIFY_LIMITS)
+        return read_label(answer)
 
     async def generate(self, option: ModelOption, messages: List[Dict[str, str]], think: Optional[bool] = None,
                        **limits: int) -> str:
@@ -277,7 +281,7 @@ class Assistant:
     async def converse(self, option: ModelOption, text: str) -> str:
         if not option.local:
             return await self.node.mesh.ask(option.device_id, text)
-        result = await asyncio.to_thread(self.node.runtime.engine().respond, "control", text)
+        result = await asyncio.to_thread(self.node.runtime.engine(model=option.model).respond, "control", text)
         if not result.ok:
             raise RuntimeError(result.error or "no model answered")
         return result.content

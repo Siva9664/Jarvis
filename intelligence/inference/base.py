@@ -95,6 +95,14 @@ class InferenceBackend(ABC):
         """Models in memory right now, whoever loaded them. None when this backend cannot tell."""
         return None
 
+    def details(self) -> Dict[str, Dict[str, Any]]:
+        """{installed model: what is known without loading it}: "fingerprint" of the exact file, "bytes", "params_b"."""
+        return {model: {} for model in self.list_models()}
+
+    def memory_mb(self, model: str) -> Optional[int]:
+        """What a loaded model takes now, or None when this backend cannot tell."""
+        return None
+
     @abstractmethod
     def chat(
         self,

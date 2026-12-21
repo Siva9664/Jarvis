@@ -1,7 +1,8 @@
 """Which model writes the content a step needs? Decided for every step by size, memory, speed and privacy.
 
-Models under 2B parameters (phone class) are only used to recognise what is wanted, never to write an answer, a
-summary or a patch: they are too unreliable for that.
+A model is only used for work it passed in the quick bench on the device it would run on (`intelligence.verified`).
+On top of that, models under 2B parameters (phone class) only recognise what is wanted and chat; describing a project
+and writing a patch need more, however well a small model did in the short check.
 """
 
 from __future__ import annotations
@@ -34,15 +35,17 @@ class ModelNeed:
     thinking_tokens: Optional[int] = None  # answer length for a model that thinks; its thoughts count as well
     light: bool = False  # prefer the quickest model instead of the most capable
     instruct_first: bool = False  # of two equally large models, the one that answers at once; for a retry the other one
+    heavy: bool = False  # long work: not on a device that is about to run out of battery, if there is another
     context_mb: int = 0  # memory for the long context of this step, on top of what the model needs otherwise
 
 
 NEEDS: Dict[str, ModelNeed] = {
     "classify": ModelNeed("classify", 0.0, Privacy.PERSONAL, 8, 15, light=True),
-    "chat": ModelNeed("chat", SMALL_MODEL_B, Privacy.PERSONAL, 300, 180),
-    "summarize": ModelNeed("summarize", SMALL_MODEL_B, Privacy.PROJECT, 300, 240, context_mb=LONG_CONTEXT_MB),
+    "classify_tamil": ModelNeed("classify_tamil", 0.0, Privacy.PERSONAL, 8, 15, light=True),
+    "chat": ModelNeed("chat", 0.0, Privacy.PERSONAL, 300, 180),
+    "summarize": ModelNeed("summarize", SMALL_MODEL_B, Privacy.PROJECT, 300, 240, heavy=True, context_mb=LONG_CONTEXT_MB),
     "propose_patch": ModelNeed("propose_patch", 4.0, Privacy.PROJECT, 1500, 900, think_on_retry=True,
-                               thinking_tokens=8192, instruct_first=True, context_mb=LONG_CONTEXT_MB),
+                               thinking_tokens=8192, instruct_first=True, heavy=True, context_mb=LONG_CONTEXT_MB),
 }
 
 
@@ -55,6 +58,11 @@ class ModelOption:
     owner_device: bool = False  # the owner approves actions from it, so it is theirs
     free_ram_mb: int = 0
     gpu_mb: int = 0
+    gpu_free_mb: Optional[int] = None  # None when the device does not say; then all of it counts
+    tasks: Optional[List[str]] = None  # what it passed on that device; None when it was not checked there
+    size_b: Optional[float] = None  # billions of parameters, as the device says
+    active: bool = False  # the owner chose this model there
+    low_battery: bool = False
     ram_mb: Optional[int] = None  # needed by the model, if known
     tokens_per_second: Optional[float] = None  # measured on that device
     idle_seconds: Optional[float] = None  # since it was last used there
@@ -64,7 +72,11 @@ class ModelOption:
 
     @property
     def params_b(self) -> Optional[float]:
-        return params_b(self.model)
+        return self.size_b or params_b(self.model)
+
+    @property
+    def vram_mb(self) -> int:
+        return self.gpu_mb if self.gpu_free_mb is None else self.gpu_free_mb
 
     @property
     def needs_mb(self) -> int:
@@ -105,6 +117,10 @@ def _unsuitable(o: ModelOption, need: ModelNeed, project_device: Optional[str]) 
         if need.privacy == Privacy.SECRET or not allowed:
             return f"{need.privacy.value} content may not go there"
     size = o.params_b
+    if o.tasks is None:
+        return "not checked on that device yet (`jarvis-node bench --quick`)"
+    if need.step not in o.tasks:
+        return f"did not pass the check for {need.step.replace('_', ' ')}"
     if need.min_params_b and size is None:
         return "its size is unknown"
     if size is not None and size < need.min_params_b:
@@ -112,7 +128,7 @@ def _unsuitable(o: ModelOption, need: ModelNeed, project_device: Optional[str]) 
     loaded = o.loaded  # then the free memory no longer includes what it takes, and it needs no more
     if loaded is None:
         loaded = o.idle_seconds is not None and o.idle_seconds < LOADED_SECONDS
-    room = max(o.free_ram_mb, o.gpu_mb)
+    room = max(o.free_ram_mb, o.vram_mb)
     if not loaded and room < o.needs_mb + need.context_mb:
         return f"needs about {o.needs_mb + need.context_mb} MB, {room} MB free"
     seconds = expected_seconds(o, need)
@@ -145,12 +161,15 @@ def choose_model(kind: str, options: Sequence[ModelOption], *, project_device: O
             good.append(o)
     if not good:
         detail = "; ".join(f"{k}: {v}" for k, v in refused.items()) or "no device has a model"
-        return ModelChoice(None, f"No capable model for {kind.replace('_', ' ')}: {detail}.", refused)
+        others = any(not o.local for o in options)
+        who = "No device that is online can" if others else "This device can't, and no stronger paired device is online to"
+        work = {"propose_patch": "write a fix", "summarize": "describe a project", "chat": "answer"}.get(kind, "understand that")
+        return ModelChoice(None, f"{who} {work}: {detail}.", refused)
 
     def order(o: ModelOption):
         seconds = expected_seconds(o, need)
         size = 0.0 if need.light else -(o.params_b or 0.0)
-        return (size, need.instruct_first and answers_at_once(o) == retry, seconds, not o.local, o.device_id, o.model)
+        return (need.heavy and o.low_battery, size, not retry and not o.active, need.instruct_first and answers_at_once(o) == retry, seconds, not o.local, o.device_id, o.model)
 
     best = min(good, key=order)
     speed, measured = best.speed()

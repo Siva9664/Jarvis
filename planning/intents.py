@@ -421,6 +421,24 @@ class IntentRouter:
             intent.choices = list(vocabulary.projects)
 
 
+CLASSIFY_LIMITS = {"think": False, "temperature": 0, "num_predict": 12, "num_ctx": 1024}
+
+
+def read_label(answer: str) -> Optional[str]:
+    words = answer.split()
+    return words[0].strip(".:\"'`*") if words else None
+
+
+def in_tamil(text: str) -> bool:
+    """Tamil, in its own letters or in Latin ones. A model must have shown that it understands that."""
+    return re.search("[\u0b80-\u0bff]", text) is not None or _TANGLISH.search(text) is not None
+
+
+_TANGLISH = re.compile(rf"\b(?:{'|'.join((tanglish.DO, tanglish.SEE, tanglish.RUN, tanglish.OPEN))})\b|\b(?:"
+                       + "|".join(sorted(tanglish.FILLER - {"la", "le", "da", "bro", "um", "va", "machi", "en", "ah", "di"}))
+                       + r")\b|" + tanglish.NEGATION, re.I)
+
+
 CLASSIFY_PROMPT = (
     "Classify the message into exactly one label. Reply with the label only.\n"
     "status_check: asks how a device is doing\napp_status: asks whether a project's app is running\nopen_app: wants an application opened\n"

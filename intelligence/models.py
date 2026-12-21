@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,20 @@ def read_manifest(pkg: Path) -> Dict[str, Any]:
     if manifest.get("format") != PACKAGE_FORMAT or not manifest.get("files") or not manifest.get("name"):
         raise ModelStoreError(f"{pkg} is not a {PACKAGE_FORMAT}")
     return manifest
+
+
+def write_package(file: Path, name: str, *, kind: str, base: Optional[str] = None, sha256: Optional[str] = None,
+                  size_b: Optional[float] = None) -> None:
+    """Make a single GGUF file installable: a manifest next to it. `sha256`: what it has to be, if that is known."""
+    with open(file, "rb") as fh:
+        if fh.read(4) != b"GGUF":
+            raise ModelStoreError(f"{file.name} is not a GGUF file")
+    quant = file.stem.rsplit("-", 1)[-1].rsplit(".", 1)[-1].upper()
+    manifest = {"format": PACKAGE_FORMAT, "format_version": 1, "name": name, "kind": kind, "base_model": base,
+                "params_b": size_b, "metrics": {}, "files": [
+                    {"file": file.name, "quant": quant if re.fullmatch(r"(?:Q\d\w*|F16|F32|BF16)", quant) else "GGUF",
+                     "bytes": file.stat().st_size, "sha256": sha256 or _sha256(file)}]}
+    (file.parent / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 @dataclass
@@ -80,7 +95,9 @@ class ModelStore:
         return ranked[0]
 
     def install(self, pkg: Path, quant: Optional[str] = None, max_bytes: Optional[int] = None,
-                metrics: Optional[Dict[str, Any]] = None) -> ModelEntry:
+                metrics: Optional[Dict[str, Any]] = None, stock: bool = False) -> ModelEntry:
+        """`stock`: the caller knows that it is an unchanged stock model. What the package says about itself does not
+        count, because every other model needs the owner's approval before it is used."""
         pkg = Path(pkg)
         manifest = read_manifest(pkg)
         chosen = self._pick(manifest, quant, max_bytes)
@@ -106,7 +123,7 @@ class ModelStore:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         merged = {**manifest.get("metrics", {}), **chosen.get("metrics", {}), **(metrics or {}), "bytes": chosen["bytes"],
-                  "quant": chosen["quant"], "sha256": chosen["sha256"]}
+                  "quant": chosen["quant"], "sha256": chosen["sha256"], "kind": "stock" if stock else "custom"}
         return self.registry.register(name, "gguf", str(final / chosen["file"]), metrics=merged,
                                       base=manifest.get("base_model"), role=self.role)
 
