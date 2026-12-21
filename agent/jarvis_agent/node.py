@@ -28,12 +28,15 @@ import secrets
 import signal
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
 from agent.jarvis_agent.assistant import Assistant
+from agent.jarvis_agent.coding.sandbox import Rules, bubblewrap
 from agent.jarvis_agent.core.executor import DISPATCHABLE_TOOLS, TaskExecutor
 from agent.jarvis_agent.core.ledger import TaskLedger
 from mesh import Discovery, MeshError, PeerNode, sign_approval
@@ -60,6 +63,13 @@ def default_data_dir() -> Path:
     return Path(os.getenv("JARVIS_NODE_DIR", Path.home() / ".jarvis" / "node"))
 
 
+def known_timezone(name: Any) -> bool:
+    try:
+        return isinstance(name, str) and bool(name) and ZoneInfo(name) is not None
+    except (ValueError, OSError, ZoneInfoNotFoundError):
+        return False
+
+
 class JarvisNode:
     def __init__(self, data_dir: Optional[Path] = None, *, name: Optional[str] = None, port: int = P.DEFAULT_MESH_PORT,
                  host: str = "0.0.0.0", discovery: bool = True,
@@ -84,6 +94,7 @@ class JarvisNode:
         self.executor.on_challenge = self._on_local_challenge
         self.executor.on_challenge_closed = self._on_local_challenge_closed
         self.executor.projects = self.projects
+        self.executor.project_rules = self.project_rules
         self._runtime_lock = threading.Lock()
         self._projects_lock = threading.Lock()
         self._peer_projects: Dict[str, List[str]] = {}  # as last written to memory
@@ -99,12 +110,19 @@ class JarvisNode:
                              memory_export=self._memory_export, memory_apply=self._memory_apply,
                              live_status=self.live_status, estop_path=self.data_dir / "estop.json")
         self.mesh.approval_handler = self._on_challenge
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self.auto_memory_sync, self.sync_delay_s = True, 0.5
+        self._memory_locks: Dict[str, asyncio.Lock] = {}
+        self._sync_waiting: set = set()
+        self._sync_tasks: set = set()
+        self.mesh.on_connected = self._sync_soon
         self.control_token = self._load_token()
         # Optional hub compatibility: on when asked, or when a hub is configured in the environment.
         self.hub_enabled = hub if hub is not None else bool(os.getenv("JARVIS_BRAIN_WS_URL")
                                                            and os.getenv("JARVIS_CLUSTER_SECRET"))
         self.hub = None
         self._hub_task: Optional[asyncio.Task] = None
+        self.settings = self._load_settings()
         self.assistant = Assistant(self)
 
     def _worktrees_dir(self) -> Path:
@@ -133,6 +151,27 @@ class JarvisNode:
         return token
 
     # --- owner PIN --------------------------------------------------------------
+    def _load_settings(self) -> Dict[str, Any]:
+        """The owner's choices for this device."""
+        saved: Any = {}
+        try:
+            saved = json.loads((self.data_dir / "settings.json").read_text())
+        except (OSError, ValueError):
+            pass
+        saved = saved if isinstance(saved, dict) else {}
+        zone = saved.get("timezone")
+        return {"task_history": saved.get("task_history") is True, "timezone": zone if known_timezone(zone) else None}
+
+    def change_settings(self, **changes: Any) -> Dict[str, Any]:
+        if "timezone" in changes and changes["timezone"] and not known_timezone(changes["timezone"]):
+            raise ValueError(f"unknown timezone '{changes['timezone']}'; use a name like Asia/Kolkata")
+        self.settings = {**self.settings, **changes}
+        tmp = self.data_dir / "settings.json.tmp"
+        tmp.write_text(json.dumps(self.settings, indent=2))
+        os.replace(tmp, self.data_dir / "settings.json")
+        self.gate.audit.record("settings", tool="change_settings", requester="this device", detail=changes)
+        return self.settings
+
     def _load_pin_hash(self) -> Optional[str]:
         path = self.data_dir / "pin.hash"
         if os.getenv("JARVIS_OWNER_PIN_HASH"):
@@ -163,6 +202,34 @@ class JarvisNode:
         self.gate.audit.record("settings", tool="allow_project", requester="this device", detail=path,
                                outcome="changed" if ok else "refused: PIN missing, wrong or locked")
         return projects
+
+    def _all_project_rules(self) -> Dict[str, Any]:
+        try:
+            saved = json.loads((self.data_dir / "project_rules.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    def project_rules(self, folder: Path) -> Rules:
+        """What the owner allows the commands of one project. Strict when nothing was set."""
+        return Rules.load(self._all_project_rules().get(str(Path(folder).resolve())))
+
+    def set_project_rules(self, name: str, pin: str, *, network_in_tests: bool, memory_mb: Optional[int]) -> bool:
+        """Needs the PIN, because it loosens the isolation of the project's commands. False if the PIN is wrong."""
+        folder = self.projects().get(name)
+        if folder is None:
+            raise ValueError(f"project '{name}' is not known on this device")
+        rules = {"network_in_tests": network_in_tests, "memory_mb": memory_mb}
+        if Rules.load(rules) != Rules(network_in_tests, memory_mb):
+            raise ValueError("memory_mb must be at least 128")
+        ok = self.pin_verifier.verify("local", pin)
+        if ok:
+            tmp = self.data_dir / "project_rules.json.tmp"
+            tmp.write_text(json.dumps({**self._all_project_rules(), str(folder.resolve()): rules}, indent=2))
+            os.replace(tmp, self.data_dir / "project_rules.json")
+        self.gate.audit.record("settings", tool="project_rules", requester="this device", detail={"project": name, **rules},
+                               outcome="changed" if ok else "refused: PIN missing, wrong or locked")
+        return ok
 
     # --- projects on this device ----------------------------------------------------
     def projects(self) -> Dict[str, Path]:
@@ -198,7 +265,7 @@ class JarvisNode:
         hw = detect()
         models = self._runtime.usable_models() if self._runtime is not None else {}
         return {
-            "name": self.name, "os": hw.os, "tools": sorted(DISPATCHABLE_TOOLS), "projects": list(self.projects()),
+            "name": self.name, "os": hw.os, "os_name": hw.os_name, "tools": sorted(DISPATCHABLE_TOOLS), "projects": list(self.projects()),
             "available_models": list(models), "model_stats": models,
             "cpu": {"arch": hw.arch, "cores": hw.cpu_cores, "percent": psutil.cpu_percent()},
             "ram": {"total_mb": hw.ram_total_mb, "available_mb": hw.ram_available_mb},
@@ -217,44 +284,77 @@ class JarvisNode:
                 # With the free memory, because it explains it: a loaded model has already taken its share.
                 "loaded_models": self._runtime.loaded_models() if self._runtime is not None else {}}
 
-    # --- memory sync (shared records only; scopes enforced by the mesh) ---------------------------
-    def _memory_export(self, peer_id: str, since: float) -> List[Dict[str, Any]]:
-        return self.runtime.memory.export_changes(since, to_device=peer_id)
+    # --- memory sync (shared memories only; scopes enforced by the mesh) ---------------------------
+    def _memory_export(self, peer_id: str, have: Any) -> Dict[str, Any]:
+        events, more = self.runtime.memory.missing_events(have)
+        return {"events": events, "more": more, "have": self.runtime.memory.have()}
 
-    def _memory_apply(self, peer_id: str, records: List[Dict[str, Any]]) -> Dict[str, int]:
-        from intelligence.learning import screen_synced
+    def _memory_apply(self, peer_id: str, events: List[Any]) -> Dict[str, int]:
+        from intelligence.learning import refuse_synced
 
-        keep, dropped = screen_synced(records)
-        stats = self.runtime.memory.apply_changes(keep, from_device=peer_id)
-        return {**stats, "rejected": dropped}
+        stats = self.runtime.memory.apply_events(events, peer_id, refuse_synced)
+        if stats["new"] and self._loop is not None:  # others may be connected to this device only
+            self._loop.call_soon_threadsafe(self.memory_changed, peer_id)
+        return stats
 
-    def _sync_state(self) -> Dict[str, Any]:
-        try:
-            return json.loads((self.data_dir / "memory_sync.json").read_text())
-        except (OSError, ValueError):
-            return {}
+    async def sync_memory(self, peer_id: str, *, pull: bool = True, push: bool = True) -> Dict[str, Any]:
+        """Exchange shared memory with one peer until neither has anything new for the other."""
+        async with self._memory_locks.setdefault(peer_id, asyncio.Lock()):
+            memory = (await asyncio.to_thread(lambda: self.runtime)).memory  # the first use opens the models
+            out: Dict[str, Any] = {"pulled": 0, "pushed": 0, "refused": 0, "error": None}
+            while True:
+                page = await self.mesh.pull_memory(peer_id, await asyncio.to_thread(memory.have))
+                if not pull:
+                    break
+                stats = await asyncio.to_thread(self._memory_apply, peer_id, page["events"])
+                out["pulled"] += stats["new"]
+                out["refused"] += stats["refused"]
+                if not page.get("more") or not stats["new"] + stats["refused"]:
+                    break
+            theirs = page.get("have")
+            while push:
+                events, more = await asyncio.to_thread(memory.missing_events, theirs)
+                if not events:
+                    break
+                try:
+                    stats = await self.mesh.push_memory(peer_id, events)
+                except (MeshError, asyncio.TimeoutError) as exc:
+                    out["error"] = str(exc)  # e.g. it does not let us write its memory; what we got still counts
+                    break
+                out["pushed"] += stats.get("new", 0)
+                if not more or not stats.get("new"):
+                    break
+                theirs = (await self.mesh.pull_memory(peer_id, await asyncio.to_thread(memory.have))).get("have")
+            return out
 
-    async def sync_memory(self, peer_id: str) -> Dict[str, Any]:
-        """Two-way sync of shared memory with one peer: pull their changes since last time, push ours."""
-        state = self._sync_state()
-        seen = state.get(peer_id)
-        seen = dict(seen) if isinstance(seen, dict) else {}  # {"pulled": their clock, "pushed": our clock}
-        pulled, cursor = await self.mesh.pull_memory_page(peer_id, since=float(seen.get("pulled", 0.0)))
-        applied = await asyncio.to_thread(self._memory_apply, peer_id, pulled)
-        if cursor is not None:
-            seen["pulled"] = cursor
-        started = time.time()
-        ours = await asyncio.to_thread(self._memory_export, peer_id, float(seen.get("pushed", 0.0)))
-        pushed: Dict[str, Any] = {}
-        try:
-            for i in range(0, len(ours), P.MAX_SYNC_RECORDS):
-                pushed = await self.mesh.push_memory(peer_id, ours[i:i + P.MAX_SYNC_RECORDS])
-            seen["pushed"] = started
-        except (MeshError, asyncio.TimeoutError) as exc:
-            pushed = {"error": str(exc)}  # e.g. the peer did not grant us memory_write; the pull still counts
-        state[peer_id] = seen
-        (self.data_dir / "memory_sync.json").write_text(json.dumps(state))
-        return {"pulled": len(pulled), "applied": applied, "pushed": len(ours), "peer_stats": pushed}
+    def _sync_soon(self, peer_id: str) -> None:
+        """After a new connection or a change here. Only as far as the owner lets that device read or write memory."""
+        peer = self.trust.get(peer_id)
+        if not self.auto_memory_sync or peer is None:
+            return
+        pull, push = peer.has_scope(Scope.MEMORY_WRITE), peer.has_scope(Scope.MEMORY_READ)
+        if not (pull or push) or peer_id in self._sync_waiting:
+            return
+
+        async def sync() -> None:
+            await asyncio.sleep(self.sync_delay_s)  # several changes in a row go together
+            self._sync_waiting.discard(peer_id)
+            try:
+                await self.sync_memory(peer_id, pull=pull, push=push)
+            except (MeshError, asyncio.TimeoutError) as exc:
+                logger.info("Memory not synced with %s: %s", peer_id, exc)  # again with the next connection
+            except Exception:  # noqa: BLE001
+                logger.exception("Memory sync with %s failed", peer_id)
+
+        self._sync_waiting.add(peer_id)
+        task = asyncio.get_running_loop().create_task(sync())
+        self._sync_tasks.add(task)
+        task.add_done_callback(self._sync_tasks.discard)
+
+    def memory_changed(self, by: Optional[str] = None) -> None:
+        for peer_id in self.mesh.connected_peers():
+            if peer_id != by:
+                self._sync_soon(peer_id)
 
     def _peer_chat(self, peer_id: str, message: str) -> str:
         """A peer asks this device's model. No tools: remote chat can never act on this device."""
@@ -353,6 +453,7 @@ class JarvisNode:
 
     # --- lifecycle --------------------------------------------------------------
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
         await asyncio.to_thread(self.executor.workspaces.recover,
                                 self.assistant.store.fix_copies(self.identity.device_id))
         await self.mesh.start()
@@ -393,7 +494,7 @@ class JarvisNode:
 
     async def stop(self) -> None:
         await self.assistant.stop()
-        for task in list(self._local_prompts):
+        for task in [*self._local_prompts, *self._sync_tasks]:
             task.cancel()
         if self.hub is not None:
             self.hub.running = False
@@ -494,6 +595,11 @@ class NewPin(BaseModel):
 class KnownProject(BaseModel):
     path: str
 
+class ProjectRules(BaseModel):
+    network_in_tests: bool = False
+    memory_mb: Optional[int] = None  # None: half of this device's memory, at most 8 GB
+    pin: str = Field(repr=False)
+
 class AllowProject(BaseModel):
     path: str
     pin: str = Field(repr=False)
@@ -501,6 +607,14 @@ class AllowProject(BaseModel):
 class Assist(BaseModel):
     text: str = Field(min_length=1, max_length=20_000)
     wait_seconds: float = Field(default=0, ge=0, le=300)  # return earlier than the end; poll /runs/{id} after that
+
+class Feedback(BaseModel):
+    good: bool
+    note: str = Field(default="", max_length=500)
+
+class SettingsChange(BaseModel):
+    task_history: bool = False  # only what is sent is changed
+    timezone: Optional[str] = None  # of the owner, like Asia/Kolkata; None: that of this device
 
 class Repeat(BaseModel):
     again: bool
@@ -521,6 +635,12 @@ class Learn(BaseModel):
     content: str
     key: Optional[str] = None
     share: bool = False  # sync to the owner's other paired devices that hold memory scopes
+
+class Resolve(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+
+class Share(BaseModel):
+    share: bool
 
 class EStop(BaseModel):
     active: bool = True
@@ -655,6 +775,12 @@ def build_control_app(node: JarvisNode):
     async def cancel_task(task_id: str):
         return {"cancelled": await node.mesh.cancel_delegated(task_id)}
 
+    @app.get("/control")
+    def control():
+        """Approval answers, cancellations and emergency stops for other devices, and whether each device did it."""
+        names = {p.device_id: p.identity.name for p in node.trust.list(include_revoked=True)}
+        return [{**e, "device_name": names.get(e["device"], e["device"])} for e in node.mesh.control.entries()]
+
     @app.get("/projects")
     def projects():
         return {name: str(path) for name, path in node.projects().items()}
@@ -665,6 +791,23 @@ def build_control_app(node: JarvisNode):
             return {"name": node.add_project(req.path)}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/projects/rules")
+    def project_rules():
+        """How project commands are kept apart from the rest of this device."""
+        program, why = bubblewrap()
+        return {"isolated": program is not None, "why_not": why or None,
+                "projects": {name: asdict(node.project_rules(path)) for name, path in node.projects().items()}}
+
+    @app.put("/projects/{name}/rules")
+    def set_project_rules(name: str, req: ProjectRules):
+        try:
+            ok = node.set_project_rules(name, req.pin, network_in_tests=req.network_in_tests, memory_mb=req.memory_mb)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not ok:
+            raise HTTPException(403, "PIN missing, wrong or locked")
+        return {"ok": True}
 
     @app.post("/assist")
     async def assist(req: Assist):
@@ -686,6 +829,28 @@ def build_control_app(node: JarvisNode):
     @app.get("/runs/{run_id}/approvals")
     def run_approvals(run_id: str):
         return node.assistant.store.approvals(run_id)
+
+    @app.post("/runs/{run_id}/feedback")
+    def feedback(run_id: str, req: Feedback):
+        if not node.assistant.feedback(run_id, req.good, req.note):
+            raise HTTPException(404, "that task is not in the task history")
+        return {"ok": True}
+
+    @app.get("/history")
+    def history(limit: int = 50):
+        """Finished tasks, if the owner switched the history on."""
+        return node.assistant.history()[:max(1, min(limit, 500))]
+
+    @app.get("/settings")
+    def settings():
+        return node.settings
+
+    @app.put("/settings")
+    def change_settings(req: SettingsChange):
+        try:
+            return node.change_settings(**req.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/runs/{run_id}/repeat")
     async def repeat(run_id: str, req: Repeat):
@@ -709,15 +874,49 @@ def build_control_app(node: JarvisNode):
         return {"reply": result.content, "ok": result.ok, "error": result.error, "model": result.model,
                 "device": node.identity.device_id}
 
-    @app.post("/memory")
-    def learn(req: Learn):
+    def change_memory(change: Callable[[Any], Any]) -> Any:
         from intelligence.learning import KnowledgeRejected
 
         try:
-            rec = node.runtime.learning.learn(req.content, key=req.key, share=req.share)
+            return change(node.runtime.learning)
         except KnowledgeRejected as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/memory")
+    async def learn(req: Learn):
+        rec = await asyncio.to_thread(change_memory, lambda m: m.learn(req.content, key=req.key, share=req.share))
+        node.memory_changed()
         return rec.to_dict()
+
+    @app.get("/memory")
+    def memories(limit: int = 100):
+        return [{"id": r.id, "kind": r.kind, "key": r.key, "content": r.content, "source": r.source,
+                 "share_scope": r.share_scope, "device": r.origin_device, "updated_at": r.updated_at}
+                for r in node.runtime.memory.list(limit=max(1, min(limit, 500)))]
+
+    @app.get("/memory/conflicts")
+    def memory_conflicts():
+        """Changed on two devices at once. One version is shown until the owner decides."""
+        return node.runtime.memory.conflicts()
+
+    @app.post("/memory/{memory_id}/resolve")
+    async def resolve_memory(memory_id: str, req: Resolve):
+        await asyncio.to_thread(change_memory, lambda m: m.resolve(memory_id, req.content))
+        node.memory_changed()
+        return {"ok": True}
+
+    @app.post("/memory/{memory_id}/share")
+    async def share_memory(memory_id: str, req: Share):
+        new_id = await asyncio.to_thread(change_memory, lambda m: m.share(memory_id, req.share))
+        node.memory_changed()
+        return {"id": new_id}
+
+    @app.delete("/memory/{memory_id}")
+    async def forget_memory(memory_id: str):
+        if not await asyncio.to_thread(node.runtime.learning.forget, memory_id):
+            raise HTTPException(404, "unknown memory")
+        node.memory_changed()
+        return {"ok": True}
 
     @app.post("/peers/{device_id}/memory/sync")
     async def memory_sync(device_id: str):

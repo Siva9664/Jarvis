@@ -43,8 +43,9 @@ _CUT = re.compile(
     r"(?<=\bpanni)\s+|(?<=\bpannitu)\s+|(?<=\bpannittu)\s+|(?<=பண்ணி)\s+|(?<=பண்ணிட்டு)\s+", re.I)
 _LEAD = re.compile(r"^(?:(?:and|then|also|now|apram|appuram|piragu|அப்புறம்|பிறகு)\s+)+", re.I)
 # "... and report the errors": the reply always says how it went
-_REPORT = re.compile(r"^(?:please\s+)?(?:report|show|tell|give|send)\b(?:\s+(?:back|to|me|us|the|all|any|about|its|their|"
-                     r"how|it|went|errors?|results?|outcome|output|failures?|status))*$", re.I)
+_REPORT = re.compile(r"^(?:please\s+)?(?:(?:prepare|make|create|give me|send me)\s+(?:a|the)\s+(?:short\s+)?(?:report|summary)$|"
+                     r"(?:report|show|tell|give|send)\b(?:\s+(?:back|to|me|us|the|all|any|about|its|their|"
+                     r"how|it|went|errors?|results?|outcome|output|failures?|status))*$)", re.I)
 _DETAIL_WORDS = (GENERIC_WORDS - {"build", "test"}) | tanglish.FILLER | {"vidu"} | set(
     "a an any its their on in at of to with from using by via please thanks thank you ok okay da bro sir quickly "
     "first warnings warning failures failure issues issue problems problem device machine computer laptop pc phone "

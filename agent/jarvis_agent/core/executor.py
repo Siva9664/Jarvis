@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -33,6 +34,7 @@ from agent.jarvis_agent.coding.app_status import app_status
 from agent.jarvis_agent.coding.process import child_env, kill_tree
 from agent.jarvis_agent.coding.project_tools import PROJECT_TOOLS, START_SECONDS, complete_arguments, explain_failure
 from agent.jarvis_agent.coding.project_tools import run as run_project_tool
+from agent.jarvis_agent.coding.sandbox import Prepared, Rules, prepare
 from agent.jarvis_agent.coding.workspace import WorkspaceError, Workspaces
 from agent.jarvis_agent.core.ledger import TaskLedger
 from agent.jarvis_agent.tools.system_tools import launch
@@ -119,6 +121,7 @@ class TaskExecutor:
         # Shows an approval on this device's own screen (set by the node); called with every challenge.
         self.on_challenge: Optional[Callable[[ApprovalRequest], None]] = None
         self.on_challenge_closed: Optional[Callable[[str], None]] = None  # answered, timed out or cancelled
+        self.project_rules: Callable[[Path], Rules] = lambda folder: Rules()  # what the owner allows a project's tests
         self.projects: Optional[Callable[[], Dict[str, Path]]] = None  # project name -> folder on this device
         self._hub_approvals: set = set()  # approvals the hub may answer: only those of its own tasks
         self.hub: Optional[PublicIdentity] = None  # whose signature such an answer must carry
@@ -382,15 +385,24 @@ class TaskExecutor:
             else:
                 timeout = int(min(float(data.get("timeout_seconds") or 600), MAX_TASK_SECONDS))
                 starting = args.get("purpose") == "run" and tool_name == "run_project_command"
-                res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout,
-                                            START_SECONDS if starting else None)
+                box = None
                 if tool_name == "run_project_command":
-                    res["command"] = args["command"]
+                    box = await asyncio.to_thread(self._sandbox, args, timeout)
+                res = await self._run_shell(channel, task_id, args["command"], args.get("cwd"), timeout,
+                                            START_SECONDS if starting else None, box)
+                if box is not None:
+                    res["command"], res["isolation"] = args["command"], box.about
                     if args.get("purpose") == "test":
                         self.workspaces.tested(Path(args["cwd"]), res.get("exit_code") == 0)
                     res["failure"] = await asyncio.to_thread(explain_failure, args["cwd"], res)
             running.result(bool(res.get("success")), {k: res[k] for k in ("exit_code", "error") if res.get(k)})
         return res
+
+    def _sandbox(self, args: Dict[str, Any], timeout: float) -> Prepared:
+        cwd = Path(args["cwd"])
+        owner_path = self.gate.engine.workspaces.get(cwd.resolve(), cwd)  # a copy on a fix branch has its project's rules
+        return prepare(args["command"], cwd, purpose=args.get("purpose") or "test",
+                       rules=self.project_rules(owner_path), timeout=timeout)
 
     def _app_status(self, root: Path) -> Dict[str, Any]:
         copies = [w for w, project in list(self.gate.engine.workspaces.items()) if Path(project) == root]
@@ -427,7 +439,8 @@ class TaskExecutor:
 
         args = grant.action.arguments
         fixer = AutonomousFixer(project_path=args["project_path"], perform=self.gate.performer(grant, authorize),
-                                stop=stop, workspaces=self.workspaces)
+                                stop=stop, workspaces=self.workspaces,
+                                rules=self.project_rules(Path(args["project_path"])))
         try:
             return await asyncio.to_thread(fixer.fix_and_verify, command=args["command"],
                                            max_iterations=FIX_ITERATIONS, verbose=False,
@@ -489,10 +502,14 @@ class TaskExecutor:
                 await self._send(channel, {"type": "approval.closed", "approval_id": approval_id, "approved": approved})
 
     @staticmethod
-    async def _launch(command: str, cwd: str) -> asyncio.subprocess.Process:
-        creating = asyncio.ensure_future(asyncio.create_subprocess_shell(
-            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=cwd,
-            start_new_session=True, env=child_env()))
+    async def _launch(command: str, cwd: str, box: Optional[Prepared] = None) -> asyncio.subprocess.Process:
+        how: Dict[str, Any] = {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE, "cwd": cwd,
+                               "start_new_session": True, "env": box.env if box else child_env()}
+        if box is not None and os.name == "posix":
+            start = asyncio.create_subprocess_exec(*box.argv, **how)
+        else:
+            start = asyncio.create_subprocess_shell(command, **how)
+        creating = asyncio.ensure_future(start)
         try:
             return await asyncio.shield(creating)
         except asyncio.CancelledError:
@@ -502,11 +519,14 @@ class TaskExecutor:
             raise
 
     async def _run_shell(self, channel: Channel, task_id: str, command: str, cwd: Optional[str],
-                         timeout: int, started_after: Optional[float] = None) -> Dict[str, Any]:
+                         timeout: int, started_after: Optional[float] = None,
+                         box: Optional[Prepared] = None) -> Dict[str, Any]:
         """`started_after`: a program still running after this many seconds is left running and reported as started.
         It ends with `cancel(task_id)`, an emergency stop, or when this node stops."""
         await self._stream_output(channel, task_id, "stdout", f"$ {command}\n")
-        proc = await self._launch(command, cwd or str(self.work_dir if self.work_dir.exists() else Path.home()))
+        if box is not None and box.about.get("warning"):
+            await self._stream_output(channel, task_id, "stderr", f"Warning: {box.about['warning']}\n")
+        proc = await self._launch(command, cwd or str(self.work_dir if self.work_dir.exists() else Path.home()), box)
         tails: Dict[str, list] = {"stdout": [], "stderr": []}
 
         async def pump(stream, name):

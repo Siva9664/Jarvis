@@ -34,9 +34,9 @@ CHAT = "chat"
 CHAT_REPLY = "chat.reply"
 ESTOP = "estop"
 ERROR = "error"
-MEMORY_PULL = "memory.pull"  # ask a peer for its shared memory changes since a timestamp
-MEMORY_PUSH = "memory.push"  # offer our shared memory changes to a peer
-MEMORY_CHANGES = "memory.changes"  # reply to a pull (records) or a push (merge stats)
+MEMORY_PULL = "memory.pull"  # ask a peer for shared memory events we lack: {"have": {log: [upto, ...]}}
+MEMORY_PUSH = "memory.push"  # offer a peer shared memory events it lacks
+MEMORY_CHANGES = "memory.changes"  # reply to a pull (events, more, have) or a push (merge stats)
 
 CAPABILITIES = "capabilities"  # CapabilityAdvert
 
@@ -49,6 +49,10 @@ TASK_UPDATE = "task.update"
 TASK_RESULT = "task.result"
 APPROVAL_CHALLENGE = "approval.challenge"
 APPROVAL_RESOLVED = "approval.resolved"
+
+# The owner's decisions. They carry a `control_id`, are kept until confirmed and may arrive more than once.
+CONTROL_TYPES = {ESTOP, TASK_CANCEL, APPROVAL_RESOLVED}
+CONTROL_ACK = "control.ack"  # {control_id, ok, detail, state}: what the device did with such a decision
 
 # Scopes a peer must hold to *send* each request type. Any of the listed
 # scopes is enough (ADMIN always is, via TrustedPeer.has_scope).
@@ -68,8 +72,8 @@ REQUIRED_SCOPES: Dict[str, Set[Scope]] = {
 # Replies to requests *we* made: accepted from any trusted peer, but only
 # matched against our own outstanding requests, so they cannot trigger work.
 REPLY_TYPES = {PONG, CHAT_REPLY, CAPABILITIES, TASK_UPDATE, TASK_RESULT, TASK_STATE_REPLY, APPROVAL_CHALLENGE,
-               ERROR, MEMORY_CHANGES}
-MAX_SYNC_RECORDS = 500
+               ERROR, MEMORY_CHANGES, CONTROL_ACK}
+MAX_SYNC_EVENTS = 500
 
 
 def allowed(peer_scopes_check, msg_type: str) -> bool:

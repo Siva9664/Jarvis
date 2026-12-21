@@ -17,7 +17,8 @@ Resilience
 ----------
 * Outbound links to trusted peers redial forever with jittered backoff.
 * Submitted tasks for an unreachable device wait on disk until they expire
-  (`mesh.queue`). Small control messages wait in a bounded outbox in memory.
+  (`mesh.queue`). The owner's decisions (approval answers, cancellations, emergency stops) wait on disk until the
+  device confirms them (`mesh.control`). Other small messages wait in a bounded outbox in memory.
 * Unfinished tasks are sent again on reconnect and
   the remote executor's dedupe either ignores them (still running) or replays
   the stored completion (finished), so nothing runs twice.
@@ -46,6 +47,7 @@ from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from mesh import protocol as P
+from mesh.control import CONTROL_SECONDS, MAX_ID, ControlLog
 from mesh.queue import TaskQueue
 from mesh.selection import Need, Offer, rank
 from security.approvals import sign_approval
@@ -200,7 +202,7 @@ class PeerNode:
         on_advert: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         capabilities: Any = None,
         on_estop: Optional[Callable[[Dict[str, Any]], None]] = None,
-        memory_export: Optional[Callable[[str, float], List[Dict[str, Any]]]] = None,
+        memory_export: Optional[Callable[[str, Any], Dict[str, Any]]] = None,
         memory_apply: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, int]]] = None,
         live_status: Optional[Callable[[], Dict[str, Any]]] = None,
         estop_path: Optional[Path] = None,
@@ -218,9 +220,11 @@ class PeerNode:
         self.capabilities = capabilities or {}  # CapabilityAdvert fields, or a function that returns them
         self.advert_interval = advert_interval
         self.queue = TaskQueue(queue_path)
+        self.control = ControlLog(Path(queue_path).with_name("control.db") if queue_path else None)
         self.on_estop = on_estop
-        self.memory_export = memory_export  # (peer_id, since) -> shared records only
-        self.memory_apply = memory_apply  # (peer_id, records) -> merge stats (records are screened there)
+        self.on_connected: Optional[Callable[[str], None]] = None  # (peer_id), after every new connection
+        self.memory_export = memory_export  # (peer_id, have) -> {events, more, have}; shared only
+        self.memory_apply = memory_apply  # (peer_id, events) -> merge stats (events are screened there)
         self.pairing = PairingManager(identity, trust)
         self.links: Dict[str, List[Link]] = {}
         self.outbox: Dict[str, Deque[tuple]] = {}
@@ -237,6 +241,7 @@ class PeerNode:
         self._dialers: Dict[str, asyncio.Task] = {}
         self._background: Dict[int, tuple] = {}  # (peer, task id or "") and the asyncio task
         self._turns: Dict[str, asyncio.Lock] = {}
+        self._deciding: Set[tuple] = set()  # (peer, control id) being carried out; a second copy has to wait for it
         self._server = None
         self._connected_events: Dict[str, asyncio.Event] = {}
         self._last_advert = time.monotonic()
@@ -307,6 +312,7 @@ class PeerNode:
             await asyncio.sleep(min(self.advert_interval, 15.0))
             try:
                 self._expire_tasks()
+                self.control.tidy()
                 if time.monotonic() - self._last_advert >= self.advert_interval:
                     await self.advertise()
             except Exception:  # noqa: BLE001 - must keep running
@@ -459,6 +465,7 @@ class PeerNode:
     async def disconnect(self, peer_id: str, reason: str = "revoked") -> None:
         """Stop dialing a peer and close every open link to it now (used on revoke)."""
         self.forget(peer_id)
+        self.control.withdraw(f"the device was {reason}", peer=peer_id)
         for link in list(self.links.get(peer_id, [])):
             await link.ws.close(1008, reason)
         for task in list(self.delegated.values()):
@@ -522,6 +529,8 @@ class PeerNode:
         estop = body.get("estop")
         if isinstance(estop, dict) and peer.has_scope(Scope.APPROVE):
             await self._apply_estop(estop, from_peer=peer.device_id)
+        if self.on_connected is not None:
+            self.on_connected(peer.device_id)
 
     async def _run_link(self, link: Link) -> None:
         links = self.links.setdefault(link.peer_id, [])
@@ -545,6 +554,7 @@ class PeerNode:
                     about = None if msg_type == P.APPROVAL_RESOLVED else body.get("task_id")
                     await self.send(peer.device_id, P.ERROR, {"code": "forbidden", "request": msg_type,
                                                               "task_id": about, "rid": body.get("rid"),
+                                                              "control_id": body.get("control_id"),
                                                               "message": f"missing scope for {msg_type}"})
                     continue
                 if msg_type in _SLOW:  # an emergency stop must get through while the owner decides or a model writes
@@ -591,14 +601,91 @@ class PeerNode:
             if key == (peer_id, task_id):
                 task.cancel()
 
+    async def send_control(self, peer_id: str, msg_type: str, body: Dict[str, Any], *, about: str,
+                           expires_at: Optional[float] = None) -> bool:
+        """Send one of the owner's decisions, now or when the device is back. True if it was sent now; whether the
+        device did it is known when it confirms (`control.entries`)."""
+        if self.trust.get(peer_id) is None:
+            raise MeshError(f"{peer_id} is not a trusted peer")
+        control_id = self.control.add(peer_id, msg_type, body, about, expires_at or time.time() + CONTROL_SECONDS)
+        return await self._send_decision(peer_id, control_id, msg_type, body)
+
+    async def _send_decision(self, peer_id: str, control_id: str, msg_type: str, body: Dict[str, Any]) -> bool:
+        try:
+            await self.send(peer_id, msg_type, {**body, "control_id": control_id})
+        except MeshError:
+            return False
+        self.control.mark_sent(control_id)
+        return True
+
+    async def _handle_decision(self, peer: TrustedPeer, msg_type: str, body: Dict[str, Any]) -> None:
+        """Do it once, and say what came of it. Asked again, give the same answer."""
+        control_id = body.pop("control_id", None)
+        known = isinstance(control_id, str) and 0 < len(control_id) <= MAX_ID
+        answer = self.control.handled(peer.device_id, control_id) if known else None
+        if answer is None:
+            if known and (peer.device_id, control_id) in self._deciding:
+                return  # the same message came over a second link; the first one answers
+            self._deciding.add((peer.device_id, control_id))
+            about = str(body.get("id" if msg_type == P.ESTOP else "task_id") or "")
+            try:
+                if msg_type == P.TASK_CANCEL:
+                    answer = self._cancel_for(peer.device_id, about)
+                elif msg_type == P.ESTOP:
+                    answer = await self._estop_from(peer.device_id, body)
+                else:
+                    answer = await self._handle_approval_answer(peer, body)
+                if known:
+                    self.control.remember(peer.device_id, control_id, msg_type, about, answer)
+            finally:
+                self._deciding.discard((peer.device_id, control_id))
+        if known:
+            try:
+                await self.send(peer.device_id, P.CONTROL_ACK, {"control_id": control_id, **answer})
+            except MeshError:
+                pass  # it will ask again
+
+    def _cancel_for(self, peer_id: str, task_id: str) -> Dict[str, Any]:
+        if self.executor is None:
+            return {"ok": False, "detail": "this device does not run tasks"}
+        full_id = f"{peer_id}/{task_id}"
+        if self.executor.state_of(full_id)["state"] == "completed" and full_id not in self.executor.apps:
+            return {"ok": True, "state": "completed", "detail": "It had already finished."}
+        if self.executor.cancel(full_id):
+            return {"ok": True, "state": "cancelled", "detail": "Stopped."}
+        return {"ok": True, "state": "unknown", "detail": "It was not running."}
+
+    async def _estop_from(self, peer_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        await self._apply_estop(body, from_peer=peer_id)
+        if body.get("id") and body["id"] == self.estop_state.get("id"):
+            return {"ok": True, "detail": "Stopped." if self.estop_state["active"] else "Running again."}
+        return {"ok": False, "detail": "a later stop or resume already applies there, or its clock is wrong"}
+
+    async def _on_confirmation(self, peer_id: str, body: Dict[str, Any]) -> None:
+        settled = self.control.settle(peer_id, str(body.get("control_id")), body.get("ok") is True,
+                                      str(body.get("detail") or ""))
+        if settled is None or settled[0] != P.TASK_CANCEL:
+            return
+        task = self.delegated.get(settled[1])
+        if task is None or task.peer_id != peer_id or task.future.done():
+            return
+        if body.get("state") == "unknown":  # it never arrived there, or the device lost it
+            self._finish(task, _failed(settled[1], "cancelled"))
+        elif body.get("state") == "completed":  # the device knows this id: it answers with the stored result
+            await self._deliver(task)
+
     async def _flush(self, peer_id: str) -> None:
+        for control_id, msg_type, body in self.control.due(peer_id):  # before anything that could start work
+            if not await self._send_decision(peer_id, control_id, msg_type, body):
+                return
         box = self.outbox.get(peer_id)
         while box:
             msg_type, body = box.popleft()
             if not await self.send(peer_id, msg_type, body, queue_if_offline=True):
                 return
         for task in list(self.delegated.values()):
-            if task.peer_id == peer_id and not task.future.done() and (task.sent or not task.expired):
+            if task.peer_id == peer_id and not task.future.done() and (task.sent or not task.expired) \
+                    and not self.control.cancelled(peer_id, task.request.task_id):
                 await self._deliver(task)
 
     async def _deliver(self, task: DelegatedTask) -> bool:
@@ -637,13 +724,10 @@ class PeerNode:
             await self._handle_task_request(peer, body)
         elif msg_type == P.CAPABILITIES:
             self._store_advert(pid, body)
-        elif msg_type == P.TASK_CANCEL:
-            if self.executor is not None:
-                self.executor.cancel(f"{pid}/{body.get('task_id')}")
-        elif msg_type == P.APPROVAL_RESOLVED:
-            await self._handle_approval_answer(peer, body)
-        elif msg_type == P.ESTOP:
-            await self._apply_estop(body, from_peer=pid)
+        elif msg_type in P.CONTROL_TYPES:
+            await self._handle_decision(peer, msg_type, body)
+        elif msg_type == P.CONTROL_ACK:
+            await self._on_confirmation(pid, body)
         elif msg_type == P.MEMORY_PULL:
             await self._handle_memory_pull(peer, body)
         elif msg_type == P.MEMORY_PUSH:
@@ -682,6 +766,9 @@ class PeerNode:
         rid = body.get("rid")
         if rid and rid in self.pending and not self.pending[rid].done():
             self.pending.pop(rid).set_exception(MeshError(str(body.get("message"))))
+        if body.get("control_id"):  # it refused the cancellation; the task itself goes on
+            self.control.settle(pid, str(body["control_id"]), False, str(body.get("message")))
+            return
         task = self.delegated.get(str(body.get("task_id")))
         if task and task.peer_id == pid and not task.future.done():
             self._finish(task, _failed(task.request.task_id, f"{body.get('code')}: {body.get('message')}"))
@@ -718,6 +805,9 @@ class PeerNode:
         except ValidationError as exc:
             return await refuse("invalid", "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
                                                      for e in exc.errors()[:3]))
+        if self.control.was_cancelled_by(peer.device_id, request.task_id) \
+                and self.executor.state_of(f"{peer.device_id}/{request.task_id}")["state"] == "unknown":
+            return await refuse("cancelled", "it was cancelled before it arrived")
         problem = self._check_request(peer, request)
         if problem:
             return await refuse("invalid", problem)
@@ -776,22 +866,16 @@ class PeerNode:
         if self.memory_export is None:
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no memory here"})
             return
-        try:
-            since = float(body.get("since") or 0.0)
-        except (TypeError, ValueError):
-            since = 0.0
-        cursor = time.time()  # our clock: the peer hands it back next time, so clocks are never compared
-        records = await asyncio.to_thread(self.memory_export, peer.device_id, since)
-        await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "records": records[:P.MAX_SYNC_RECORDS],
-                                                           "cursor": cursor, "more": len(records) > P.MAX_SYNC_RECORDS})
+        reply = await asyncio.to_thread(self.memory_export, peer.device_id, body.get("have"))
+        await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, **reply})
 
     async def _handle_memory_push(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
         rid = body.get("rid")
-        records = body.get("records")
-        if self.memory_apply is None or not isinstance(records, list):
+        events = body.get("events")
+        if self.memory_apply is None or not isinstance(events, list):
             await self.send(peer.device_id, P.ERROR, {"rid": rid, "code": "unsupported", "message": "no memory here"})
             return
-        stats = await asyncio.to_thread(self.memory_apply, peer.device_id, records[:P.MAX_SYNC_RECORDS])
+        stats = await asyncio.to_thread(self.memory_apply, peer.device_id, events[:P.MAX_SYNC_EVENTS])
         await self.send(peer.device_id, P.MEMORY_CHANGES, {"rid": rid, "stats": stats})
 
     async def _request(self, peer_id: str, msg_type: str, body: Dict[str, Any], timeout: float) -> Dict[str, Any]:
@@ -804,21 +888,17 @@ class PeerNode:
         finally:
             self.pending.pop(rid, None)
 
-    async def pull_memory(self, peer_id: str, since: float = 0.0, timeout: float = 60.0) -> List[Dict[str, Any]]:
-        """A peer's shared memory changes (needs MEMORY_READ on that peer)."""
-        return (await self.pull_memory_page(peer_id, since, timeout))[0]
+    async def pull_memory(self, peer_id: str, have: Dict[str, List[int]], timeout: float = 60.0) -> Dict[str, Any]:
+        """{"events": what we lack, "more": whether there is more, "have": what the peer has}.
+        Needs MEMORY_READ on that peer."""
+        body = await self._request(peer_id, P.MEMORY_PULL, {"have": have}, timeout)
+        if not isinstance(body.get("events"), list):
+            raise MeshError("that device has an older version of JARVIS and cannot sync memory with this one")
+        return body
 
-    async def pull_memory_page(self, peer_id: str, since: float = 0.0,
-                               timeout: float = 60.0) -> tuple[List[Dict[str, Any]], Optional[float]]:
-        """(changes, cursor for the next pull). No cursor when the peer had more than fits in one reply."""
-        body = await self._request(peer_id, P.MEMORY_PULL, {"since": since}, timeout)
-        records, cursor = body.get("records"), body.get("cursor")
-        usable = isinstance(cursor, (int, float)) and not body.get("more")
-        return (records if isinstance(records, list) else []), (float(cursor) if usable else None)
-
-    async def push_memory(self, peer_id: str, records: List[Dict[str, Any]], timeout: float = 60.0) -> Dict[str, int]:
-        """Offer our shared changes to a peer (needs MEMORY_WRITE on that peer)."""
-        body = await self._request(peer_id, P.MEMORY_PUSH, {"records": records}, timeout)
+    async def push_memory(self, peer_id: str, events: List[Dict[str, Any]], timeout: float = 60.0) -> Dict[str, int]:
+        """Offer shared changes to a peer (needs MEMORY_WRITE on that peer)."""
+        body = await self._request(peer_id, P.MEMORY_PUSH, {"events": events}, timeout)
         return body.get("stats") or {}
 
     async def _handle_challenge(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
@@ -833,29 +913,37 @@ class PeerNode:
         if request.action_hash != action_hash(request.tool_name, request.payload, request.task_id):
             logger.warning("Ignoring approval request from %s: it does not describe what would run", peer.device_id)
             return
+        if request.error is None and self.control.answered(peer.device_id, request.approval_id):
+            # Asked again after a lost connection, while the owner's answer was on its way: do not ask the owner twice.
+            for control_id, msg_type, answer in self.control.due(peer.device_id):
+                if msg_type == P.APPROVAL_RESOLVED and answer["approval_id"] == request.approval_id:
+                    await self._send_decision(peer.device_id, control_id, msg_type, answer)
+            return
         decision = await self.approval_handler(peer.device_id, body)
         if decision is None:
             return
         approved, pin = decision if isinstance(decision, tuple) else (decision, None)
         response = sign_approval(self.identity, request, bool(approved), pin)
-        await self.send(peer.device_id, P.APPROVAL_RESOLVED, response.model_dump(), queue_if_offline=True)
+        await self.send_control(peer.device_id, P.APPROVAL_RESOLVED, response.model_dump(), about=request.approval_id,
+                                expires_at=request.expires_at)
 
-    async def _handle_approval_answer(self, peer: TrustedPeer, body: Dict[str, Any]) -> None:
+    async def _handle_approval_answer(self, peer: TrustedPeer, body: Dict[str, Any]) -> Dict[str, Any]:
         if self.executor is None:
-            return
+            return {"ok": False, "detail": "this device does not run tasks"}
         try:
             response = ApprovalResponse(**body)
         except ValidationError:
             logger.warning("Ignoring malformed approval answer from %s", peer.device_id)
-            return
+            return {"ok": False, "detail": "malformed answer"}
         ok, problem = await self.executor.answer(peer.identity, response)
         if ok:
-            return
+            return {"ok": True, "detail": "Accepted."}
         logger.warning("Approval answer from %s refused: %s", peer.device_id, problem)
         request = self.executor.open_request(response.approval_id)
         if request is not None and response.approved:  # still open, e.g. a mistyped PIN: ask again and say why
             await self._send_quiet(peer.device_id, P.APPROVAL_CHALLENGE, dict(request.model_dump(mode="json"),
                                                                              error=problem))
+        return {"ok": False, "detail": problem}
 
     async def _broadcast_challenge(self, requester_id: str, challenge: Dict[str, Any]) -> None:
         """Owner devices (APPROVE scope) other than the requester also see the challenge."""
@@ -908,12 +996,17 @@ class PeerNode:
         if self.executor is not None:
             self.executor.emergency_stop() if active else self.executor.resume()
         if active:
+            self.control.withdraw("the emergency stop came first", msg_type=P.APPROVAL_RESOLVED)
             for task in list(self.delegated.values()):  # running there, or still waiting here for an offline device
                 if not task.future.done():
                     await self.cancel_delegated(task.request.task_id)
         logger.warning("Emergency stop %s (by %s)", "ACTIVE" if active else "lifted", self.estop_state["by"])
         if self.on_estop:
             self.on_estop(dict(self.estop_state))
+        if from_peer is None:  # the owner decided it here: every device has to confirm, also those offline now
+            for peer in self.trust.list():
+                await self.send_control(peer.device_id, P.ESTOP, dict(self.estop_state), about="")
+            return True
         for pid in self.connected_peers():
             if pid != from_peer:
                 await self._send_quiet(pid, P.ESTOP, dict(self.estop_state))
@@ -1093,7 +1186,7 @@ class PeerNode:
         if not task.sent:  # it never left this device: just forget it
             self._finish(task, _failed(task_id, "cancelled"))
         else:
-            await self._send_quiet(task.peer_id, P.TASK_CANCEL, {"task_id": task_id})
+            await self._cancel_on(task.peer_id, task_id)
         return True
 
     async def _stop_app(self, task_id: str) -> bool:
@@ -1103,8 +1196,14 @@ class PeerNode:
             return False
         if device == self.device_id:
             return self.executor.cancel(f"{device}/{task_id}")
-        await self.send(device, P.TASK_CANCEL, {"task_id": task_id}, queue_if_offline=True)
+        await self._cancel_on(device, task_id)
         return True
+
+    async def _cancel_on(self, peer_id: str, task_id: str) -> None:
+        try:
+            await self.send_control(peer_id, P.TASK_CANCEL, {"task_id": task_id}, about=task_id)
+        except MeshError:
+            logger.warning("Task %s cannot be cancelled: %s is no longer paired", task_id, peer_id)
 
     # --- pairing (joiner side) ------------------------------------------------
     async def pair_with(self, address: str, code: str, issuer: Optional[PublicIdentity] = None) -> TrustedPeer:

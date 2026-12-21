@@ -25,7 +25,17 @@ from agent.jarvis_agent.coding.patching import (
 )
 from intelligence.memory.scrub import contains_secret
 from mesh.selection import Offer
-from planning.intents import Intent, IntentRouter, TaskType, Vocabulary
+from planning.history import AGAIN, PLACE, Past, find_reference
+from planning.intents import (
+    MAX_COMMAND_CHARS,
+    NEEDS_PROJECT,
+    Intent,
+    IntentRouter,
+    TaskType,
+    Vocabulary,
+    linked_device,
+    negated,
+)
 from planning.models import NEEDS, ModelChoice, ModelOption, choose_model
 from planning.plans import Plan, Step, make_plan
 from planning.requests import Part, Request, understand
@@ -61,6 +71,9 @@ class World(Protocol):
     async def converse(self, option: ModelOption, text: str) -> str: ...
     async def remember(self, text: str) -> str: ...
     async def recall(self, query: str) -> List[str]: ...
+    async def past(self, when: Optional[str], now: float) -> Past: ...
+    async def links(self) -> Dict[str, Dict[str, str]]: ...
+    async def link(self, project: str, device_id: str, service: str) -> None: ...
     def log(self, event: str, run_id: str, detail: Dict[str, Any]) -> None: ...
 
 
@@ -134,6 +147,13 @@ def judge_tests(result: Dict[str, Any]) -> Tuple[bool, str]:
     return True, f"{counts[-1]} passed, exit code 0" if counts else "exit code 0"
 
 
+def _warning(result: Dict[str, Any]) -> Dict[str, str]:
+    """Said by the device when it could not run a command in isolation."""
+    isolation = result.get("isolation")
+    text = isolation.get("warning") if isinstance(isolation, dict) else None
+    return {"warning": str(text)[:500]} if text else {}
+
+
 class PlanRunner:
     def __init__(self, world: World, router: IntentRouter,
                  on_change: Optional[Callable[[Run], None]] = None):
@@ -149,9 +169,22 @@ class PlanRunner:
             vocabulary = Vocabulary(
                 projects=sorted({p for o in offers for p in o.capabilities.get("projects") or []}),
                 devices={o.device_id: o.name or o.device_id for o in offers}, this_device=self.world.device_id,
+                systems={o.device_id: str(o.capabilities.get("os_name") or "") for o in offers},
+                links=await self.world.links(),
                 chosen=run.chosen)
+            text, last = await self._earlier_work(run, text, vocabulary)
             request = await asyncio.to_thread(understand, self.router, text, vocabulary)
+            for part in request.parts:
+                if part.intent and last and part.intent.project == last["project"] and part.intent.device is None \
+                        and any(o.device_id == last["device_id"] and last["project"] in (
+                            o.capabilities.get("projects") or []) for o in offers):
+                    part.intent.device, part.intent.device_why = last["device_id"], "you worked on it there"
+                elif part.intent and part.intent.device is None and part.intent.task_type in NEEDS_PROJECT:
+                    linked = linked_device(vocabulary.links, part.intent.project, part.text)
+                    if linked in vocabulary.devices:
+                        part.intent.device, part.intent.device_why = linked, f"you told me {part.intent.project} is there"
             run.parts = [{"text": p.text, "task_type": p.intent.task_type.value if p.intent else None,
+                          "project": p.intent.project if p.intent else None, "device_id": None,
                           "status": PENDING if p.intent else "unsupported",
                           "reply": "" if p.intent else "I can't do this, or did not understand it."}
                          for p in request.parts]
@@ -188,6 +221,42 @@ class PlanRunner:
             self.on_change(run)
         return run
 
+    async def _earlier_work(self, run: Run, text: str, vocabulary: Vocabulary) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """(the message with the project's name in place of "yesterday's project", the last task it was about)"""
+        meant = find_reference(text)
+        if meant is None or len(text) > MAX_COMMAND_CHARS or negated(text) or not (
+                meant.only_continue or self.router.is_action(meant.rest.replace(PLACE, "it"))):
+            return text, None  # only mentioned, for example in a question or a story
+        past = await self.world.past(meant.when, run.started_at)
+        when = f"from {meant.when}" if meant.when else "lately"
+        if not past.on and not run.chosen:
+            run.choices = list(vocabulary.projects)
+            raise _Stop("The task history is off, so I don't know what you worked on. You can switch it on under "
+                        "Projects. Which project do you mean?", "needs_input")
+        projects = past.projects() if meant.when else past.projects()[:1]
+        if run.chosen:
+            projects = [run.chosen]
+        if not projects:
+            run.choices = list(vocabulary.projects)
+            raise _Stop(f"I have no record of a project {when}. Known projects: "
+                        f"{', '.join(vocabulary.projects) or 'none yet'}. Which one do you mean?", "needs_input")
+        if len(projects) > 1:
+            run.choices = projects
+            raise _Stop(f"You worked on {', '.join(projects[:-1])} and {projects[-1]} ({meant.when}). Which one do you "
+                        "mean?", "needs_input")
+        project = projects[0]
+        if project not in vocabulary.projects:
+            raise _Stop(f"That was {project}, but no known device has it now.")
+        last = next((t for t in past.tasks if t["project"] == project), None)
+        vocabulary.chosen = project
+        if not meant.only_continue:
+            return meant.rest.replace(PLACE, project), last
+        if last is None or last["state"] == "done" or last["task_type"] not in AGAIN:
+            did = f" The last thing I did with it went well: {past.told(last)}." if last else ""
+            raise _Stop(f"That was {project}.{did} What shall I do with it? For example: “run the tests of {project}”.",
+                        "needs_input")
+        return AGAIN[last["task_type"]].format(project), last
+
     # --- several requests in one message ----------------------------------------------------------
     async def _part(self, run: Run, number: int, intent: Intent, plan: Plan, parts: List[Part],
                     offers: Optional[List[Offer]]) -> None:
@@ -197,7 +266,7 @@ class PlanRunner:
         if blocked:
             record.update(status="skipped", reply=blocked)
             return
-        queued = run.queued_task
+        queued, steps = run.queued_task, len(run.steps)
         run.reuse = any(p.intent and p.intent.project == intent.project and p.intent.task_type in ON_THE_BRANCH
                         for p in parts[number + 1:])
         try:
@@ -208,6 +277,10 @@ class PlanRunner:
             record.update(status="failed", reply=str(stop))
         except Exception as exc:  # noqa: BLE001 - the other parts still get their turn
             record.update(status="failed", reply=f"Something went wrong: {exc}")
+        warnings = dict.fromkeys(s["warning"] for s in run.steps[steps:] if s.get("warning"))
+        if warnings:
+            record["reply"] += "".join(f"\nWarning: {w}" for w in warnings)
+        record["device_id"] = next((s["device"] for s in reversed(run.steps[steps:]) if s.get("device")), None)
         self.on_change(run)
 
     @staticmethod
@@ -267,8 +340,8 @@ class PlanRunner:
 
     def _schedule(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer],
                   prefer: Optional[str] = None) -> Schedule:
-        choice = choose_device(offers, tools=plan.tools, project=intent.project, named=intent.device, prefer=prefer,
-                               can_queue=bool(plan.queue_as))
+        choice = choose_device(offers, tools=plan.tools, project=intent.project, named=intent.device,
+                               named_why=intent.device_why, prefer=prefer, can_queue=bool(plan.queue_as))
         run.schedule = choice.to_dict()
         self.world.log("schedule", run.id, run.schedule)
         if intent.project is not None:
@@ -442,7 +515,7 @@ class PlanRunner:
                     where: Optional[Dict[str, Any]] = None, **extra: Any):
         res = await self._tool(run, step, device, intent, {**step.arguments, **(where or {})})
         passed, evidence = judge_tests(res)
-        self._note(run, step.name, "done" if passed else "failed", evidence, device=device, **extra)
+        self._note(run, step.name, "done" if passed else "failed", evidence, device=device, **extra, **_warning(res))
         return passed, evidence, res
 
     async def _run_app(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
@@ -459,10 +532,11 @@ class PlanRunner:
         command = res.get("command")
         if res.get("running"):
             run.app_task = res["task_id"]
-            self._note(run, step.name, "done", f"running as process {res.get('pid')}", device=device)
+            self._note(run, step.name, "done", f"running as process {res.get('pid')}", device=device,
+                       **_warning(res))
             return f"{intent.project} is running (`{command}`, process {res.get('pid')}). {reason}"
         self._note(run, step.name, "done" if res["success"] else "failed", f"exit code {res.get('exit_code')}",
-                   device=device)
+                   device=device, **_warning(res))
         output = (res.get("stdout") if res["success"] else res.get("stderr") or res.get("stdout")) or ""
         tail = f"\n{output.strip()[-1200:]}" if output.strip() else ""
         if not res["success"]:
@@ -643,6 +717,16 @@ class PlanRunner:
         else:
             why = f"{why}; I stopped after {plan.max_attempts} attempts"
         raise _Stop(f"I could not fix {project}: {why}.")
+
+    async def _link_project(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
+        await self.world.link(intent.project, intent.device, intent.content)
+        offer = next(o for o in offers if o.device_id == intent.device)
+        name, part = offer.name or offer.device_id, f"the {intent.content} of " if intent.content else ""
+        self._note(run, "link_project", "done", f"{intent.project} -> {name}", device=intent.device)
+        missing = "" if intent.project in (offer.capabilities.get("projects") or []) else (
+            f" I can't work with it yet: {name} has not shared a project called {intent.project}. Add its folder there "
+            "under Projects.")
+        return f"Saved: {part}{intent.project} is on {name}. I will use that device for it.{missing}"
 
     async def _memory_store(self, run: Run, intent: Intent, plan: Plan, offers: List[Offer]) -> str:
         try:

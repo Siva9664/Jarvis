@@ -449,13 +449,14 @@ def slow_project(root):
     (folder / "calc.py").write_text(FIXED)
     (folder / "test_calc.py").write_text(
         "import time\nfrom pathlib import Path\n\n\ndef test_slow():\n"
-        f"    with Path({str(root / 'started')!r}).open('a') as fh:\n        fh.write('x')\n"
-        f"    while not Path({str(root / 'go')!r}).exists():\n        time.sleep(0.05)\n")
+        f"    with Path({str(folder / 'started')!r}).open('a') as fh:\n        fh.write('x')\n"
+        f"    while not Path({str(folder / 'go')!r}).exists():\n        time.sleep(0.05)\n")
     return folder
 
 
 def times_started(root):
-    return len((root / "started").read_text()) if (root / "started").exists() else 0
+    signal = root / "code" / "app-a" / "started"  # in the project: the command can't write anywhere else
+    return len(signal.read_text()) if signal.exists() else 0
 
 
 @pytest.mark.parametrize("both, again", [(False, None), (True, True), (True, False)])
@@ -494,7 +495,7 @@ def test_killing_the_devices_while_a_step_runs(tmp_path, both, again):
                 if again:
                     await phone.approve("run_project_command")  # the old approval is not used again
                     await until(lambda: times_started(tmp_path) == 2, timeout=20)
-            (tmp_path / "go").write_text("")
+            (tmp_path / "code" / "app-a" / "go").write_text("")
 
             async def finished():
                 found = await phone.run_of(work["id"])
@@ -506,7 +507,7 @@ def test_killing_the_devices_while_a_step_runs(tmp_path, both, again):
                 assert done["state"] == "done" and "1 passed, exit code 0" in done["reply"], done["reply"]
             assert times_started(tmp_path) == (2 if again else 1)
         finally:
-            (tmp_path / "go").write_text("")  # ends what a killed node left running
+            (tmp_path / "code" / "app-a" / "go").write_text("")  # ends what a killed node left running
             for n in (phone, gpu):
                 if n.proc:
                     n.kill()

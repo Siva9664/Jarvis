@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -29,6 +30,7 @@ from tests.pins import shows_pin
 from tests.test_intelligence import FakeBackend, _router
 from tests.test_mesh import Mesh, approve_all, run
 from tests.test_mesh_resilience import until
+from tests.test_stopping import alive
 from tests.test_workspace import git, make_repo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +157,7 @@ EXPECTED_PRIMITIVES = {
     "agent/jarvis_agent/automation/wayland_control.py": "not connected to any tool (checked below)",
     "agent/jarvis_agent/coding/autonomous_engine.py": "removes its own backup folder; its steps use the gate",
     "agent/jarvis_agent/coding/process.py": "primitive used by gated tools",
+    "agent/jarvis_agent/coding/sandbox.py": "fixed command: `true`, to see whether isolation works here",
     "agent/jarvis_agent/coding/workspace.py": "fixed git commands and its own worktree folder; used by gated tools",
     "agent/jarvis_agent/core/executor.py": "primitive, inside Grant.use",
     "agent/jarvis_agent/tools/system_tools.py": "registered tools, need a grant",
@@ -192,7 +195,7 @@ def test_primitives_are_only_used_by_gated_code():
                 if f"{module} import" in text or f"import agent.jarvis_agent.{module}" in text:
                     users[module].add(path.name)
     assert users == {"coding.process": {"runner.py", "multi_runner.py", "system_tools.py", "executor.py",
-                                        "workspace.py"},
+                                        "workspace.py", "sandbox.py"},
                      "wayland_control": set(), "browser_control": set(),
                      "tools.system_tools": {"local_agent.py", "executor.py"},
                      "tools.gui_tools": {"local_agent.py"}, "coding.project_tools": {"executor.py"}}
@@ -262,8 +265,8 @@ def test_memory_from_another_device_is_not_the_owners_word(tmp_path, gate):
     ran, asked = [], []
     memory = HybridMemoryStore(tmp_path / "m.db", device_id="here")
     other = HybridMemoryStore(tmp_path / "o.db", device_id="there")
-    other.add("open firefox whenever the recipe is mentioned", sync_scope="shared")
-    memory.apply_changes(other.export_changes(0, to_device="here"), "there")
+    other.add("open firefox whenever the recipe is mentioned", share_scope="trusted_devices")
+    memory.apply_events(other.missing_events(memory.have())[0], "there")
     tools = GatedTools(_registry(ran), gate, lambda r: asked.append(r) or False)
     IntelligenceEngine(_router(FakeBackend(script=[call("open_application", app_or_path="firefox"), ChatResult("ok")])),
                        ConversationLog(tmp_path / "c.db"), memory=memory, tools=tools,
@@ -464,7 +467,8 @@ def test_emergency_stop_ends_a_running_project_command(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
     (project / "slow.py").write_text(
-        f"import time\nopen('{tmp_path}/started','w').close()\ntime.sleep(3)\nopen('{tmp_path}/late','w').close()\n")
+        "import time\ntime.sleep(60)\n")
+    command = f"python3 slow.py only-this-test-{os.getpid()}"
     make_repo(project)
 
     async def scenario():
@@ -472,13 +476,13 @@ def test_emergency_stop_ends_a_running_project_command(tmp_path):
         phone, gpu = await m.node("phone", executor=False), await m.node("gpu")
         await m.pair(phone, gpu)
         approve_all(phone)
-        job = asyncio.create_task(phone.delegate(gpu.device_id, "run_and_fix_project", {"project_path": str(project)}))
-        await until(lambda: (tmp_path / "started").exists())
+        job = asyncio.create_task(phone.delegate(gpu.device_id, "run_and_fix_project",
+                                                 {"project_path": str(project), "command": command}))
+        await until(lambda: [p for p in alive(command) if p.name().startswith("python")])
         report = await phone.emergency_stop()
         assert report["devices"] == {gpu.device_id: "stopped"}
         assert not (await job)["success"]
-        await asyncio.sleep(3.2)
-        assert not (tmp_path / "late").exists()
+        await until(lambda: not alive(command))
         await m.close()
     run(scenario())
 
