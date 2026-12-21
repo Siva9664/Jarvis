@@ -77,6 +77,9 @@ class Recorder(OllamaBackend):
     def list_models(self) -> List[str]:
         return [MODEL] if self.scripted else [m for m in super().list_models() if m == MODEL]
 
+    def details(self) -> Dict[str, Dict[str, Any]]:
+        return {MODEL: {"fingerprint": "scripted"}} if self.scripted else super().details()
+
     def chat(self, messages, model, tools=None, options=None, cancel=None) -> ChatResult:
         call: Dict[str, Any] = {"model": model, "options": options, "prompt": messages, "started_at": time.time()}
         self.calls.append(call)
