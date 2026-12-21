@@ -1,8 +1,9 @@
 // src/pages/Node.tsx — this device's own JARVIS node: model, peers, approvals, memory, learning, safety.
 import React, { useCallback, useEffect, useState } from 'react'
 import { Dictate, Speak, Unlock } from '../components/DesktopTools'
+import { TaskHistory } from '../components/TaskHistory'
 import { LocalProjects, PeerPermissions, RunDecisions } from '../components/NodeControls'
-import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
+import { Approval, AssistantRun, AuditEntry, Candidate, Conflict, Memory, MemoryConflict, NodeError, NodeStatus, Peer, QueuedTask, Resources, TrainingRun, nodeApi, nodeToken } from '../services/node'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -36,6 +37,8 @@ function Workspace({ lock }: { lock: () => void }) {
   const [resources, setResources] = useState<Resources | null>(null)
   const [runs, setRuns] = useState<TrainingRun[]>([])
   const [conflicts, setConflicts] = useState<Conflict[]>([])
+  const [memories, setMemories] = useState<Memory[]>([])
+  const [memoryConflicts, setMemoryConflicts] = useState<MemoryConflict[]>([])
   const [pkgPath, setPkgPath] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -64,8 +67,9 @@ function Workspace({ lock }: { lock: () => void }) {
 
   const refreshSlow = useCallback(async () => {
     if (!nodeToken.get()) return
-    const [m, inv, res, tr, cf, au, po] = await Promise.allSettled([nodeApi.models(), nodeApi.discover(), nodeApi.resources(),
-      nodeApi.training(), nodeApi.conflicts(), nodeApi.audit(), nodeApi.policy()])
+    const [m, inv, res, tr, cf, au, po, me, mc] = await Promise.allSettled([nodeApi.models(), nodeApi.discover(), nodeApi.resources(),
+      nodeApi.training(), nodeApi.conflicts(), nodeApi.audit(), nodeApi.policy(),
+      nodeApi.memories(), nodeApi.memoryConflicts()])
     if (m.status === 'fulfilled') setModels(m.value)
     if (inv.status === 'fulfilled') setInventory(inv.value)
     if (res.status === 'fulfilled') setResources(res.value)
@@ -73,6 +77,8 @@ function Workspace({ lock }: { lock: () => void }) {
     if (cf.status === 'fulfilled') setConflicts(cf.value)
     if (au.status === 'fulfilled') setAudit(au.value)
     if (po.status === 'fulfilled') setPinSet(po.value.pin_set)
+    if (me.status === 'fulfilled') setMemories(me.value)
+    if (mc.status === 'fulfilled') setMemoryConflicts(mc.value)
   }, [])
 
   useEffect(() => {
@@ -102,6 +108,9 @@ function Workspace({ lock }: { lock: () => void }) {
     setError('')
     try { await fn(); await refresh() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
+
+  const changeMemory = (fn: () => Promise<unknown>) => run(async () => { await fn(); await refreshSlow() })
+  const deviceName = (id: string | null) => id === status?.device_id ? 'this device' : peers.find(p => p.device_id === id)?.name ?? id ?? 'another device'
 
   const estopActive = !!status?.estop?.active
 
@@ -197,6 +206,7 @@ function Workspace({ lock }: { lock: () => void }) {
         </Section>}
 
         {pane === 'Projects' && <LocalProjects />}
+        {pane === 'Projects' && status && <TaskHistory run={run} />}
         {pane === 'Devices' && status && <Section title="This device">
           <p>Peer port {status.mesh_port}</p>
           <p className="text-xs">Device ID <code>{status.device_id}</code></p>
@@ -360,13 +370,34 @@ function Workspace({ lock }: { lock: () => void }) {
           <div className="flex gap-2">
             <input className={input} placeholder="Teach JARVIS something" value={memory.fact} onChange={e => setMemory({ ...memory, fact: e.target.value })} />
             <label className="text-xs text-gray-400 flex items-center gap-1"><input type="checkbox" checked={memory.share} onChange={e => setMemory({ ...memory, share: e.target.checked })} /> share with my devices</label>
-            <button className={`${btn} bg-blue-600`} onClick={() => run(async () => { await nodeApi.learn(memory.fact, memory.share); setMemory(m => ({ ...m, fact: '' })) })}>Remember</button>
+            <button className={`${btn} bg-blue-600`} onClick={() => changeMemory(async () => { await nodeApi.learn(memory.fact, memory.share); setMemory(m => ({ ...m, fact: '' })) })}>Remember</button>
           </div>
           <div className="flex gap-2">
             <input className={input} placeholder="Search memory" value={memory.query} onChange={e => setMemory({ ...memory, query: e.target.value })} />
             <button className={`${btn} bg-gray-700`} onClick={() => run(async () => { const hits = await nodeApi.search(memory.query); setMemory(m => ({ ...m, hits })) })}>Search</button>
           </div>
           {memory.hits.map(h => <p key={h.id} className="text-sm text-gray-300">• {h.content}</p>)}
+          {memoryConflicts.map(c => (
+            <div key={c.memory_id} className="text-sm border border-amber-700 rounded p-2 space-y-1">
+              <p className="text-amber-400 text-xs">Changed on two devices at once. Which one is right?</p>
+              {c.versions.map(v => (
+                <div key={v.content} className="flex items-center gap-2">
+                  <button className={`${btn} bg-emerald-700`} disabled={busy} onClick={() => changeMemory(() => nodeApi.resolveMemory(c.memory_id, v.content))}>Keep this</button>
+                  <span>{v.content} <span className="text-xs text-gray-500">({deviceName(v.device)}, {new Date(v.changed_at * 1000).toLocaleString()}{v.shown ? ', used until you decide' : ''})</span></span>
+                </div>
+              ))}
+            </div>
+          ))}
+          <details>
+            <summary className="text-sm text-gray-400 cursor-pointer">Everything remembered ({memories.length})</summary>
+            {memories.map(m => (
+              <div key={m.id} className="flex items-center gap-2 text-sm py-1">
+                <span className="mr-auto">{m.content} <span className="text-xs text-gray-500">{m.share_scope === 'trusted_devices' ? 'shared with my devices' : 'only on this device'}</span></span>
+                <button className={`${btn} bg-gray-700`} disabled={busy} onClick={() => changeMemory(() => nodeApi.shareMemory(m.id, m.share_scope === 'local_only'))}>{m.share_scope === 'local_only' ? 'Share' : 'Stop sharing'}</button>
+                <button className={`${btn} bg-red-700`} disabled={busy} onClick={() => confirm(`Forget "${m.content}"${m.share_scope === 'trusted_devices' ? ' on all your devices' : ''}?`) && changeMemory(() => nodeApi.forgetMemory(m.id))}>Forget</button>
+              </div>
+            ))}
+          </details>
         </Section>}
 
         {(pane === 'Memory') && <Section title={`Learning — ${candidates.length} examples awaiting your approval`}>

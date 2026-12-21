@@ -203,6 +203,7 @@ class CapabilityAdvert(BaseModel):
     device_id: str
     name: str = ""
     os: str = ""
+    os_name: str = ""  # as people call it: "Ubuntu 24.04"
     cpu: Dict[str, Any] = Field(default_factory=dict)  # arch, cores, percent
     ram: Dict[str, Any] = Field(default_factory=dict)  # total_mb, available_mb
     gpu: Optional[Dict[str, Any]] = None  # memory_mb

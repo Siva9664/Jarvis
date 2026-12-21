@@ -58,6 +58,7 @@ _TEMPLATES: Dict[TaskType, Plan] = {p.task_type: p for p in (
         max_attempts=MAX_FIX_ATTEMPTS, queue_as=(("run_and_fix_project", {}),)),
     Plan(TaskType.RUN_APP, (LOCATE, Step("start_app", "run_project_command", RUN), REPORT),
          queue_as=(("run_project_command", RUN),)),
+    Plan(TaskType.LINK_PROJECT, (Step("link_project"), REPORT)),
     Plan(TaskType.MEMORY_STORE, (Step("store_memory"), REPORT)),
     Plan(TaskType.MEMORY_QUERY, (Step("search_memory"), REPORT)),
     Plan(TaskType.CHAT, (Step("answer", model="chat"), REPORT)),
