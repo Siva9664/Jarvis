@@ -120,7 +120,8 @@ def test_told_on_the_phone_then_checked_on_the_linked_device(tmp_path):
     async def scenario():
         phone, box = node(tmp_path, "phone", ["qwen3:0.6b"]), node(tmp_path, "priya-box", ["qwen3:0.6b"])
         own, mine = box.capabilities(), phone.capabilities()
-        phone.mesh.capabilities = lambda: {**mine, "os_name": "Android 16"}  # not that of the computer running this test
+        # Not the system of the computer running this test, which may be Ubuntu as well.
+        phone.capabilities = phone.mesh.capabilities = lambda: {**mine, "os_name": "Android 16"}
         box.mesh.capabilities = lambda: {**own, "projects": [PROJECT], "os_name": "Ubuntu 24.04"}
         await phone.start()
         await box.start()
